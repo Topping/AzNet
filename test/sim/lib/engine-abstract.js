@@ -1,0 +1,774 @@
+'use strict';
+// Abstract engine: a compact JavaScript model of the AzNet protocol state
+// machine (Sync.lua + Wire.lua) with no Lua VMs, no strings and no crypto.
+// It keeps the mechanisms that decide traffic and convergence:
+//
+//   * per-channel Trickle beacon timers, suppression on matching digests
+//   * slotted probabilistic sync election on digest mismatch
+//   * S (Bloom summary) exchange incl. per-peer cooldowns, the 24-item cap,
+//     Bloom false positives as a function of filter load, reciprocal S
+//   * envelope/cert push on publish, cert memoisation, W requests,
+//     pending-cert queue, dirty-bridge relay beacons, friend/BNet beacons
+//   * Wire: 3 priority queues, dedup keys, echo cancellation, chunking,
+//     600 B/s token bucket, combat pause
+//
+// What it abstracts away (see README "Modelling simplifications"): frame bytes
+// come from a calibrated size model, a listener's view of broadcast peers is
+// kept per channel instead of per listener, retention priority ignores trust
+// and vote score, per-author quotas / GC / TTL are not modelled.
+//
+// State is struct-of-arrays indexed by adopter slot so 10^5 nodes fit in RAM.
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { CH } = require('./world');
+const { TAG } = require('./metrics');
+const { substream } = require('./rng');
+
+const K_ENV = 1, K_CERT = 2, K_BEACON = 3, K_BEACON_BN = 4, K_BEACON_FR = 5, K_SYNC = 6, K_PROBE = 7;
+const PRI_HIGH = 0, PRI_NORMAL = 1, PRI_LOW = 2;
+
+const DEFAULT_CAL = {
+  B: 71, S: 194, W: 12, K_base: 95, V_base: 81,
+  P_base: 84, P_ratio: 0.93, R_base: 109, R_ratio: 0.93,
+  chunkHeader: 10,
+};
+
+function loadCalibration() {
+  const f = path.join(__dirname, 'calibration.json');
+  if (fs.existsSync(f)) { try { return { ...DEFAULT_CAL, ...JSON.parse(fs.readFileSync(f, 'utf8')).sizes }; } catch (_) { /* defaults */ } }
+  return { ...DEFAULT_CAL };
+}
+
+// Sliding 300 s "who spoke on this channel" tracker (Sync.lua's chanPeers), shared by all listeners.
+class ChanStat {
+  constructor() {
+    this.map = new Map();               // sender slot -> last time
+    this.ring = new Int32Array(32);     // senders per 10 s bucket
+    this.epoch = new Int32Array(32).fill(-1);
+    this.last = [];                     // most recent distinct senders [slot, at]
+  }
+  note(slot, now) {
+    const old = this.map.get(slot);
+    if (old !== undefined) {
+      const ob = Math.floor(old / 10), oi = ob & 31;
+      if (this.epoch[oi] === ob && this.ring[oi] > 0) this.ring[oi]--;
+    }
+    const nb = Math.floor(now / 10), ni = nb & 31;
+    if (this.epoch[ni] !== nb) { this.epoch[ni] = nb; this.ring[ni] = 0; }
+    this.ring[ni]++;
+    this.map.set(slot, now);
+    const L = this.last;
+    for (let k = 0; k < L.length; k++) if (L[k][0] === slot) { L.splice(k, 1); break; }
+    L.push([slot, now]);
+    if (L.length > 4) L.shift();
+    if (this.map.size > 4096 && this.map.size > 8 * this.count(now - 300, now)) {
+      for (const [k, at] of this.map) if (now - at > 300) this.map.delete(k);
+    }
+  }
+  count(since, now) {
+    const lo = Math.floor(Math.max(since, now - 300) / 10), hi = Math.floor(now / 10);
+    let n = 0;
+    for (let b = Math.max(lo, hi - 30); b <= hi; b++) { const i = b & 31; if (this.epoch[i] === b) n += this.ring[i]; }
+    return n;
+  }
+  heard(slot, since, now) {
+    const at = this.map.get(slot);
+    return at !== undefined && at >= since && now - at <= 300;
+  }
+}
+
+class AbstractEngine {
+  constructor(world, metrics, sc) {
+    this.name = 'abstract';
+    this.world = world; this.m = metrics; this.sc = sc;
+    this.rng = substream(sc.seed, 'abstract-engine');
+    this.cal = loadCalibration();
+    const P = sc.protocol || {};
+    this.BG = P.beaconGuildSec != null ? P.beaconGuildSec : 120;
+    this.BY = P.beaconYellSec != null ? P.beaconYellSec : 90;
+    this.BF = P.beaconFriendsSec != null ? P.beaconFriendsSec : 180;
+    this.COOL = P.syncPeerCooldown != null ? P.syncPeerCooldown : 45;
+    this.RATE = P.rateBytesPerSec != null ? P.rateBytesPerSec : 600;
+    this.BURST = P.burstBytes != null ? P.burstBytes : 1200;
+
+    const n = this.n = world.nAdopters;
+    const f64 = (fill) => { const a = new Float64Array(n); if (fill !== undefined) a.fill(fill); return a; };
+    this.nextGuild = f64(NaN); this.nextGroup = f64(NaN); this.nextYell = f64(NaN); this.nextFriends = f64(NaN);
+    this.lastProbe = f64(-999); this.dirtyAt = f64(NaN); this.dirtyFrom = new Int8Array(n); this.lastDirtySent = f64(-999);
+    this.tokens = f64(this.BURST); this.tokLast = f64(NaN);
+    this.certGuild = f64(-1e9); this.certGroup = f64(-1e9); this.certYell = f64(-1e9);
+    this.lastRx = f64(-1e9);
+    this.h1 = new Int32Array(n); this.h2 = new Int32Array(n);
+    this.envCount = new Int32Array(n);
+    this.annD1 = new Int32Array(n); this.annD2 = new Int32Array(n);
+    this.cursor = new Int32Array(n);
+    this.q = new Array(n).fill(null);
+    this.qn = new Int32Array(n);
+    this.isActive = new Uint8Array(n); this.active = [];
+    this.contacts = new Array(n).fill(null);
+    this.slots = new Array(n).fill(null);
+    this.pendCert = new Array(n).fill(null);
+    this.pend = [];
+    this.notFound = [];
+    this.nameLen = new Uint8Array(world.N);
+    for (let i = 0; i < world.N; i++) this.nameLen[i] = `P${i}-Realm${world.realm[i]}`.length;
+    this.itemLen = [];              // wire payload length of envelope items
+    this.itemRoot = [];             // for replies: root post item
+    this.guildStat = new Array(world.guilds.length).fill(null);
+    this.cellStat = new Map();
+    this.ticksEvery = Math.max(1, Math.round(2.0 / sc.step));
+    this.buckets = Array.from({ length: this.ticksEvery }, () => []);
+    this.bucketOf = new Int32Array(n).fill(-1); this.bucketPos = new Int32Array(n);
+    this.stepIdx = 0;
+    this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, bloomFalsePositives: 0, dropped: 0 };
+    for (let s = 0; s < n; s++) this._mixCert(s, world.adPlayer[s]);
+    this.warnedCap = false;
+  }
+
+  // ----------------------------------------------------------------- digest
+  static mix(x) {
+    x = Math.imul(x ^ (x >>> 16), 0x85ebca6b);
+    x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35);
+    return x ^ (x >>> 16);
+  }
+  _mixItem(s, item) { this.h1[s] ^= AbstractEngine.mix(item * 2 + 1); this.h2[s] ^= AbstractEngine.mix(item * 2654435761 + 97); }
+  _mixCert(s, author) { this.h1[s] ^= AbstractEngine.mix(author * 2 + 0x40000000); this.h2[s] ^= AbstractEngine.mix(author * 40503 + 0x1234567); }
+
+  // --------------------------------------------------------------- contacts
+  _rec(s, peer) {
+    let m = this.contacts[s];
+    if (!m) m = this.contacts[s] = new Map();
+    let r = m.get(peer);
+    if (!r) { r = { t: -Infinity, d1: 0, d2: 0, hasD: false, ch: CH.WHISPER, off: 0, syncAt: -999, sd1: 0, sd2: 0, hasSd: false, certU: -1e9, certP: -1e9 }; m.set(peer, r); }
+    return r;
+  }
+  _peek(s, peer) { const m = this.contacts[s]; return m ? m.get(peer) : undefined; }
+
+  _guildStat(g) { return this.guildStat[g] || (this.guildStat[g] = new ChanStat()); }
+  _chanStat(p, chan) {
+    const w = this.world;
+    if (chan === CH.GUILD) return w.guild[p] >= 0 ? this._guildStat(w.guild[p]) : null;
+    if (chan === CH.YELL) {
+      if (w.cell[p] < 0) return null;
+      const key = w.cellKey(p);
+      let st = this.cellStat.get(key);
+      if (!st) { st = new ChanStat(); this.cellStat.set(key, st); }
+      return st;
+    }
+    const g = w.groups.get(w.groupOf[p]);
+    if (!g) return null;
+    return g.stat || (g.stat = new ChanStat());
+  }
+  _crowd(s, p, chan, now) {
+    const st = this._chanStat(p, chan);
+    if (!st) return 1;
+    const since = chan === CH.YELL ? now - 300 : Math.max(now - 300, this.world.loginAt[p]);
+    let c = st.count(since, now);
+    if (st.heard(s, since, now)) c--;
+    return Math.max(1, c);
+  }
+  _guildHeard(p, f, now) {
+    const w = this.world, g = w.guild[p];
+    if (g < 0 || w.guild[f] !== g || !w.adopter[f]) return false;
+    const st = this.guildStat[g];
+    return !!st && st.heard(w.slot[f], w.loginAt[p], now);
+  }
+  _isBnetPeer(p, peer) {
+    const w = this.world;
+    return w.realm[p] === w.realm[peer] && w.bnetFriends[p].includes(peer);
+  }
+
+  // ------------------------------------------------------------------- wire
+  _enqueue(s, pri, e) {
+    let Q = this.q[s];
+    if (!Q) Q = this.q[s] = [[], [], []];
+    if (e.kT) {
+      for (let p = 0; p < 3; p++) {
+        const q = Q[p];
+        for (let k = 0; k < q.length; k++) { const x = q[k]; if (x.kT === e.kT && x.kR === e.kR && x.c === e.c && x.to === e.to) return true; }
+      }
+    }
+    const limit = e.c === CH.BNET ? 1000 : 250;
+    e.nf = e.len <= limit ? 1 : Math.ceil(e.len / 215);
+    e.sent = 0;
+    Q[pri].push(e);
+    this.qn[s]++;
+    if (!this.isActive[s]) { this.isActive[s] = 1; this.active.push(s); }
+    return true;
+  }
+
+  _cancelEcho(s, kT, kR, chan) {
+    const Q = this.q[s];
+    if (!Q || !this.qn[s]) return;
+    for (let p = PRI_NORMAL; p <= PRI_LOW; p++) {
+      const q = Q[p];
+      for (let k = q.length - 1; k >= 0; k--) {
+        const x = q[k];
+        if (x.kT === kT && x.kR === kR && x.sent === 0 && x.c === chan) { q.splice(k, 1); this.qn[s]--; this.st.suppressedEcho++; }
+      }
+    }
+  }
+
+  _beacon(s) { return { tag: TAG.B, len: this.cal.B + (this.envCount[s] > 9 ? (this.envCount[s] > 99 ? 2 : 1) : 0), d1: this.h1[s], d2: this.h2[s], cnt: this.envCount[s] }; }
+
+  _toPeer(s, p, peer, e, pri) {
+    e.c = this._isBnetPeer(p, peer) ? CH.BNET : CH.WHISPER;
+    e.to = peer;
+    return this._enqueue(s, pri, e);
+  }
+
+  _flush(s, now) {
+    const Q = this.q[s];
+    if (!Q) return;
+    const p = this.world.adPlayer[s];
+    if (this.tokLast[s] === this.tokLast[s]) this.tokens[s] = Math.min(this.BURST, this.tokens[s] + Math.max(0, now - this.tokLast[s]) * this.RATE);
+    this.tokLast[s] = now;
+    const maxPri = this.world.combat[p] ? PRI_HIGH : PRI_LOW;
+    let sent = 0;
+    for (let pri = 0; pri <= maxPri; pri++) {
+      const q = Q[pri];
+      while (q.length && sent < 6) {
+        const e = q[0];
+        const flen = e.nf === 1 ? e.len : (e.sent < e.nf - 1 ? 215 : e.len - 215 * (e.nf - 1)) + this.cal.chunkHeader;
+        const cost = flen + 16;
+        if (this.tokens[s] < Math.min(this.BURST, cost)) return;
+        if (!this._rawSend(s, p, e, flen, now)) { q.shift(); this.qn[s]--; this.st.dropped++; continue; }
+        this.tokens[s] -= cost;
+        sent++;
+        this.st.framesSent++;
+        if (++e.sent >= e.nf) { q.shift(); this.qn[s]--; }
+      }
+    }
+  }
+
+  _rawSend(s, p, e, flen, now) {
+    const w = this.world, m = this.m;
+    const tag = e.nf > 1 ? TAG.C : e.tag;
+    const last = e.sent === e.nf - 1;
+    if (e.c === CH.WHISPER) {
+      const dest = e.to;
+      let status = 0;
+      if (!w.online[dest]) status = 1;
+      else if (w.faction[dest] !== w.faction[p]) status = 3;
+      else if (!w.adopter[dest]) status = 2;
+      m.unicast(now, p, CH.WHISPER, tag, flen, dest, status);
+      if (status === 0) { if (last) this.pend.push({ e, s, to: dest, aud: null, st: null }); }
+      else if (status !== 2) this.notFound.push(s, dest);
+      return true;
+    }
+    if (e.c === CH.BNET) {
+      const dest = e.to;
+      if (!w.online[dest]) { m.unicast(now, p, CH.BNET, tag, flen, dest, 1); return false; }
+      const status = w.adopter[dest] ? 0 : 2;
+      m.unicast(now, p, CH.BNET, tag, flen, dest, status);
+      if (status === 0 && last) this.pend.push({ e, s, to: dest, aud: null, st: null });
+      return true;
+    }
+    const aud = w.audience(p, e.c);
+    if (!aud) return false;
+    m.broadcast(now, p, e.c, tag, flen, aud);
+    if (last) this.pend.push({ e, s, to: -1, aud: aud.slice(), st: this._chanStat(p, e.c) });
+    return true;
+  }
+
+  // ----------------------------------------------------------- sync actions
+  _certMemo(s, chan, rec, ttl, now) {
+    if (chan === CH.GUILD) { if (now - this.certGuild[s] < ttl) return false; this.certGuild[s] = now; return true; }
+    if (chan === CH.YELL) { if (now - this.certYell[s] < ttl) return false; this.certYell[s] = now; return true; }
+    if (chan === CH.PARTY || chan === CH.RAID) { if (now - this.certGroup[s] < ttl) return false; this.certGroup[s] = now; return true; }
+    if (now - rec.certU < ttl) return false;
+    rec.certU = now;
+    return true;
+  }
+
+  _envEntry(item) { return { tag: TAG[this.m.items[item].kind], len: this.itemLen[item], kT: K_ENV, kR: item, item }; }
+  _certEntry(author) { return { tag: TAG.K, len: this.cal.K_base + this.nameLen[author], kT: K_CERT, kR: author, a: author }; }
+
+  _broadcastEnvelope(s, p, item, now) {
+    const w = this.world;
+    const push = (chan, to, ttl) => {
+      const rec = to >= 0 ? this._rec(s, to) : null;
+      if (this._certMemo(s, chan, rec, ttl, now)) { const k = this._certEntry(p); k.c = chan; k.to = to; this._enqueue(s, PRI_HIGH, k); }
+      const e = this._envEntry(item); e.c = chan; e.to = to;
+      this._enqueue(s, PRI_HIGH, e);
+    };
+    if (w.guild[p] >= 0) push(CH.GUILD, -1, 600);
+    const gc = w.groupChan(p);
+    if (gc >= 0) push(gc, -1, 600);
+    if (!w.combat[p] && !w.instance[p]) push(CH.YELL, -1, 180);
+
+    const notified = [];
+    const bn = w.bnetFriends[p];
+    let bCount = 0;
+    for (let k = 0; k < bn.length && bCount < 2; k++) {
+      const f = bn[k];
+      if (!w.online[f] || w.realm[f] !== w.realm[p]) continue;
+      notified.push(f);
+      push(CH.BNET, f, 1800);
+      bCount++;
+    }
+    let whispered = 0;
+    const cf = this._onlineCharFriends(p);
+    const seen = [];
+    if (cf.length) {
+      this.cursor[s] = (this.cursor[s] % cf.length) + 1;
+      for (let k = 0; k < Math.min(2, cf.length); k++) {
+        const f = cf[(this.cursor[s] + k - 1) % cf.length];
+        if (!notified.includes(f) && !this._guildHeard(p, f, now)) {
+          seen.push(f);
+          push(CH.WHISPER, f, 1800);
+          if (++whispered >= 2) break;
+        }
+      }
+    }
+    if (whispered < 2) {
+      const peers = this._recentNonGuildPeers(s, p, now);
+      for (let k = 0; k < peers.length && whispered < 2; k++) {
+        const f = peers[k][0];
+        if (seen.includes(f) || notified.includes(f) || this._guildHeard(p, f, now)) continue;
+        push(peers[k][2] === CH.BNET && this._isBnetPeer(p, f) ? CH.BNET : CH.WHISPER, f, 1800);
+        seen.push(f);
+        whispered++;
+      }
+    }
+  }
+
+  _onlineCharFriends(p) {
+    const w = this.world, a = w.charFriends[p], out = [];
+    for (let k = 0; k < a.length; k++) if (w.online[a[k]]) out.push(a[k]);
+    return out;
+  }
+
+  // Sync.Peers() restricted to what BroadcastEnvelope uses: online, last heard off-guild, newest first.
+  _recentNonGuildPeers(s, p, now) {
+    const w = this.world, out = [];
+    const m = this.contacts[s];
+    if (m) for (const [peer, r] of m) if (now - r.t <= 600 && !(r.off > now)) out.push([peer, r.t, r.ch]);
+    const add = (st, chan, since) => {
+      if (!st) return;
+      for (const [slot, at] of st.last) if (slot !== s && at >= since && now - at <= 600) out.push([w.adPlayer[slot], at, chan]);
+    };
+    add(this._chanStat(p, CH.YELL), CH.YELL, w.cellAt[p]);
+    const gc = w.groupChan(p);
+    if (gc >= 0) add(this._chanStat(p, gc), gc, w.loginAt[p]);
+    out.sort((a, b) => b[1] - a[1]);
+    return out;
+  }
+
+  _sendSyncSummary(s, p, peer, d1, d2, hasHint, now) {
+    const rec = this._rec(s, peer);
+    const differs = hasHint && !(rec.hasSd && rec.sd1 === d1 && rec.sd2 === d2);
+    if (now - rec.syncAt < (differs ? 6.0 : this.COOL)) { this.st.sSkippedCooldown++; return false; }
+    rec.syncAt = now;
+    if (hasHint) { rec.sd1 = d1; rec.sd2 = d2; rec.hasSd = true; }
+    const sl = this.slots[s];
+    if (sl) sl.delete(peer);
+    if (now - rec.certP >= 1800) { rec.certP = now; this._toPeer(s, p, peer, this._certEntry(p), PRI_LOW); }
+    const m = this.m, W = m.W, base = s * W;
+    const snap = m.hold.slice(base, base + W);
+    this.st.sSent++;
+    return this._toPeer(s, p, peer, {
+      tag: TAG.S, len: this.cal.S, kT: K_SYNC, kR: peer, snap,
+      d1: this.h1[s], d2: this.h2[s], cnt: this.envCount[s], n: this.envCount[s] + m.certs[s].size,
+    }, PRI_LOW);
+  }
+
+  _beaconFriends(s, p, max, now) {
+    const w = this.world;
+    const visited = [];
+    const bn = w.bnetFriends[p];
+    let bCount = 0;
+    for (let k = 0; k < bn.length; k++) {
+      const f = bn[k];
+      if (!w.online[f] || w.realm[f] !== w.realm[p]) continue;
+      visited.push(f);
+      const r = this._peek(s, f);
+      if (!r || r.t === -Infinity || !r.hasD || r.d1 !== this.h1[s] || r.d2 !== this.h2[s] || now - r.t > 120) {
+        const b = this._beacon(s); b.c = CH.BNET; b.to = f; b.kT = K_BEACON_BN; b.kR = f;
+        this._enqueue(s, PRI_LOW, b);
+        if (++bCount >= max) break;
+      }
+    }
+    const cf = this._onlineCharFriends(p);
+    if (!cf.length) return;
+    this.cursor[s] = (this.cursor[s] % cf.length) + 1;
+    let fCount = 0;
+    for (let k = 0; k < cf.length; k++) {
+      const f = cf[(this.cursor[s] + k - 1) % cf.length];
+      if (visited.includes(f) || this._guildHeard(p, f, now)) continue;
+      const r = this._peek(s, f);
+      if (!r || r.t === -Infinity || !r.hasD || r.d1 !== this.h1[s] || r.d2 !== this.h2[s] || now - r.t > 180) {
+        const b = this._beacon(s); b.c = CH.WHISPER; b.to = f; b.kT = K_BEACON_FR; b.kR = f;
+        this._enqueue(s, PRI_LOW, b);
+        if (++fCount >= max) break;
+      }
+    }
+  }
+
+  _suppress(s, chan, ref) {
+    const r = this.rng;
+    if (chan === CH.GUILD) { const v = ref + this.BG * 0.85 + r() * this.BG * 0.65; if (!(this.nextGuild[s] >= v)) this.nextGuild[s] = v; }
+    else if (chan === CH.YELL) { const v = ref + this.BY * 0.85 + r() * this.BY * 0.65; if (!(this.nextYell[s] >= v)) this.nextYell[s] = v; }
+    else if (chan === CH.PARTY || chan === CH.RAID) { const v = ref + this.BG * 0.85 + r() * this.BG * 0.65; if (!(this.nextGroup[s] >= v)) this.nextGroup[s] = v; }
+  }
+
+  // ---------------------------------------------------------------- receive
+  _recv(r, rs, f, crowdBase, now) {
+    const e = f.e, ss = f.s, sp = this.world.adPlayer[ss], chan = e.c;
+    const unicast = f.to >= 0;
+    this.lastRx[rs] = now;
+    let rec = null;
+    if (unicast) { rec = this._rec(rs, sp); rec.t = now; rec.ch = chan; rec.off = 0; }
+    switch (e.tag) {
+      case TAG.B: {
+        if (rec) { rec.d1 = e.d1; rec.d2 = e.d2; rec.hasD = true; }
+        if (e.d1 === this.h1[rs] && e.d2 === this.h2[rs]) {
+          const sl = this.slots[rs];
+          if (sl) sl.delete(sp);
+          this._suppress(rs, chan, now);
+          return;
+        }
+        if (unicast) { this._sendSyncSummary(rs, r, sp, e.d1, e.d2, true, now); return; }
+        this._suppress(rs, chan, now - this.BY * 0.5);
+        let crowd = crowdBase;
+        if (chan !== CH.YELL && this.world.loginAt[r] > now - 300) crowd = f.st.count(this.world.loginAt[r], now);
+        if (f.st.heard(rs, now - 300, now)) crowd--;
+        if (crowd < 1) crowd = 1;
+        const target = this.envCount[rs] >= e.cnt ? 2.2 : 1.2;
+        const prob = Math.min(1, target / crowd);
+        if (this.rng() <= prob) {
+          let sl = this.slots[rs];
+          if (!sl) sl = this.slots[rs] = new Map();
+          if (!sl.has(sp)) sl.set(sp, { due: now + 0.6 + this.rng() * Math.min(10, 1.2 + crowd * 0.12), d1: e.d1, d2: e.d2 });
+        }
+        return;
+      }
+      case TAG.S: {
+        if (rec) { rec.d1 = e.d1; rec.d2 = e.d2; rec.hasD = true; }
+        const sl = this.slots[rs];
+        if (sl) sl.delete(sp);
+        if (e.d1 === this.h1[rs] && e.d2 === this.h2[rs]) return;
+        this._answerSummary(rs, r, sp, ss, e, now);
+        this._sendSyncSummary(rs, r, sp, e.d1, e.d2, true, now);
+        return;
+      }
+      case TAG.W: {
+        if (e.reqCert >= 0) {
+          if (this.m.hasCert(r, e.reqCert)) this._toPeer(rs, r, sp, this._certEntry(e.reqCert), PRI_LOW);
+        } else if (this.m.has(r, e.reqItem)) {
+          this._toPeer(rs, r, sp, this._certEntry(this.m.items[e.reqItem].author), PRI_LOW);
+          this._toPeer(rs, r, sp, this._envEntry(e.reqItem), PRI_LOW);
+        }
+        return;
+      }
+      case TAG.K: {
+        this._cancelEcho(rs, K_CERT, e.a, chan);
+        if (this.m.gainCert(r, e.a, now)) {
+          this._mixCert(rs, e.a);
+          const pc = this.pendCert[rs];
+          if (pc && pc.has(e.a)) {
+            const list = pc.get(e.a);
+            pc.delete(e.a);
+            for (const item of list) this._store(rs, r, item, chan, now);
+          }
+        }
+        return;
+      }
+      default: {                       // envelope (P / R / V)
+        const item = e.item;
+        this._cancelEcho(rs, K_ENV, item, chan);
+        const author = this.m.items[item].author;
+        if (!this.m.hasCert(r, author)) {
+          let pc = this.pendCert[rs];
+          if (!pc) pc = this.pendCert[rs] = new Map();
+          let list = pc.get(author);
+          if (!list) { list = []; pc.set(author, list); }
+          if (list.length < 6) list.push(item);
+          this.st.pendingCert++;
+          this._toPeer(rs, r, sp, { tag: TAG.W, len: this.cal.W, reqCert: author, reqItem: -1 }, PRI_NORMAL);
+          return;
+        }
+        if (this.m.has(r, item)) { this.st.duplicate++; return; }
+        this._store(rs, r, item, chan, now);
+        const root = this.itemRoot[item];
+        if (root >= 0 && !this.m.has(r, root)) {
+          this._toPeer(rs, r, sp, { tag: TAG.W, len: this.cal.W + 2, reqCert: -1, reqItem: root }, PRI_NORMAL);
+        }
+      }
+    }
+  }
+
+  // Store.IngestEnvelope success path + the dirty-bridge relay arming in Sync's E handler.
+  _store(rs, r, item, chan, now) {
+    if (!this.m.gain(r, item, now)) { this.st.duplicate++; return; }
+    this._mixItem(rs, item);
+    this.envCount[rs]++;
+    this.st.accepted++;
+    if (this.dirtyAt[rs] === this.dirtyAt[rs]) return;
+    const w = this.world;
+    const hasBridge = w.guild[r] >= 0 || w.bnetFriends[r].length > 0 || this._onlineCharFriends(r).length > 0;
+    if (!hasBridge) return;
+    const wait = this.m.items[item].kind === 'V' ? 12 + this.rng() * 8 : 2.5 + this.rng() * 2.5;
+    this.dirtyAt[rs] = Math.max(now + wait, this.lastDirtySent[rs] + 12);
+    this.dirtyFrom[rs] = chan;
+  }
+
+  // Store.MissingForBloom(bf, 24) + the enqueue loop in Sync's S handler.
+  _answerSummary(rs, r, sp, ss, e, now) {
+    const m = this.m, W = m.W, base = rs * W, snap = e.snap;
+    const fp = Math.pow(1 - Math.exp(-3 * e.n / 1024), 3);   // k=3 hashes, 1024 bits
+    const rng = this.rng, items = m.items;
+    const cands = [];
+    for (let k = 0; k < W; k++) {
+      let word = m.hold[base + k] & ~(k < snap.length ? snap[k] : 0);
+      while (word) {
+        const b = 31 - Math.clz32(word & -word);
+        word &= word - 1;
+        const item = (k << 5) + b;
+        if (m.itemCls[item] === 3) continue;                 // cert-tracking pseudo items
+        if (rng() < fp) { this.st.bloomFalsePositives++; continue; }
+        cands.push(item);
+      }
+    }
+    if (!cands.length) return;
+    if (cands.length > 24) {
+      // retentionPriority without trust/score terms: kind bonus + timestamp, newest first.
+      const pr = (i) => (items[i].kind === 'P' ? 7200 : items[i].kind === 'R' ? 3600 : 0) + items[i].t;
+      cands.sort((a, b) => pr(b) - pr(a));
+      cands.length = 24;
+    }
+    const certsSeen = [];
+    const peerCerts = m.certs[ss];
+    for (const item of cands) {
+      const a = items[item].author;
+      if (!certsSeen.includes(a)) {
+        const peerHas = peerCerts.has(a) || rng() < fp;
+        if (!peerHas) { certsSeen.push(a); this._toPeer(rs, r, sp, this._certEntry(a), PRI_LOW); }
+      }
+      this._toPeer(rs, r, sp, this._envEntry(item), PRI_LOW);
+    }
+  }
+
+  // ------------------------------------------------------------------- tick
+  _tick(s, now) {
+    const w = this.world, p = w.adPlayer[s], rng = this.rng;
+    if (w.combat[p]) return;
+    if (this.nextGuild[s] !== this.nextGuild[s]) this.nextGuild[s] = now + 4 + rng() * 18;
+    if (this.nextGroup[s] !== this.nextGroup[s]) this.nextGroup[s] = now + 5 + rng() * 15;
+    if (this.nextYell[s] !== this.nextYell[s]) this.nextYell[s] = now + 6 + rng() * 24;
+    if (this.nextFriends[s] !== this.nextFriends[s]) this.nextFriends[s] = now + 3 + rng() * 12;
+
+    const sl = this.slots[s];
+    if (sl && sl.size) {
+      let fired = 0;
+      for (const [peer, slot] of sl) {
+        if (now < slot.due) continue;
+        sl.delete(peer);
+        const ps = w.slot[peer];
+        if ((this.annD1[ps] !== this.h1[s] || this.annD2[ps] !== this.h2[s]) && fired < 2) {
+          if (this._sendSyncSummary(s, p, peer, slot.d1, slot.d2, true, now)) fired++;
+        }
+      }
+    }
+
+    const inGuild = w.guild[p] >= 0;
+    if (inGuild && now >= this.nextGuild[s]) {
+      this.nextGuild[s] = now + this.BG + rng() * Math.min(180, this._crowd(s, p, CH.GUILD, now) * 2.5);
+      const b = this._beacon(s); b.c = CH.GUILD; b.to = -1; b.kT = K_BEACON; b.kR = 0;
+      this._enqueue(s, PRI_LOW, b);
+    }
+    const gc = w.groupChan(p);
+    if (gc >= 0 && now >= this.nextGroup[s]) {
+      this.nextGroup[s] = now + this.BG + rng() * 30;
+      const b = this._beacon(s); b.c = gc; b.to = -1; b.kT = K_BEACON; b.kR = 0;
+      this._enqueue(s, PRI_LOW, b);
+    }
+    if (!w.instance[p] && now >= this.nextYell[s]) {
+      this.nextYell[s] = now + this.BY + rng() * Math.min(180, this._crowd(s, p, CH.YELL, now) * 2.5);
+      const b = this._beacon(s); b.c = CH.YELL; b.to = -1; b.kT = K_BEACON; b.kR = 0;
+      this._enqueue(s, PRI_LOW, b);
+    }
+    if (now >= this.nextFriends[s]) {
+      this.nextFriends[s] = now + this.BF + rng() * 60;
+      this._beaconFriends(s, p, 2, now);
+    }
+    if (this.dirtyAt[s] === this.dirtyAt[s] && now >= this.dirtyAt[s]) {
+      const from = this.dirtyFrom[s];
+      this.dirtyAt[s] = NaN;
+      this.lastDirtySent[s] = now;
+      const uni = from === CH.WHISPER || from === CH.BNET;
+      if (uni && inGuild) {
+        const b = this._beacon(s); b.c = CH.GUILD; b.to = -1; b.kT = K_BEACON; b.kR = 0;
+        this._enqueue(s, PRI_LOW, b);
+        this.nextGuild[s] = now + this.BG + rng() * 45;
+      }
+      if (uni || rng() <= Math.min(1, 3 / this._crowd(s, p, from, now))) this._beaconFriends(s, p, 1, now);
+    }
+    if (now - this.lastProbe[s] >= 120) {
+      this.lastProbe[s] = now;
+      if (now - this.lastRx[s] > 600) {
+        const m = this.contacts[s];
+        if (m) for (const [peer, r] of m) {
+          if (r.t > -Infinity && !(r.off > now) && now - r.t <= 6 * 3600) {
+            const b = this._beacon(s); b.c = CH.WHISPER; b.to = peer; b.kT = K_PROBE; b.kR = peer;
+            this._enqueue(s, PRI_LOW, b);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // --------------------------------------------------------- world callbacks
+  has(player, item) { return this.m.has(player, item) === 1; }
+
+  _payloadLen(a, author) {
+    const c = this.cal, nl = this.nameLen[author];
+    if (a.kind === 'P') return Math.round(c.P_base + nl + c.P_ratio * (a.titleLen + a.bodyLen));
+    if (a.kind === 'R') return Math.round(c.R_base + nl + c.R_ratio * a.bodyLen);
+    return c.V_base + nl + (a.val < 0 ? 1 : 0);
+  }
+
+  _newItem(a, author, target, t) {
+    const item = this.m.newItem(a.kind, author, t);
+    this.itemLen[item] = this._payloadLen(a, author);
+    this.itemRoot[item] = a.kind === 'R' ? target : -1;
+    if (!this.warnedCap && item > 1400) {
+      this.warnedCap = true;
+      process.stderr.write('\n[abstract] warning: >1400 items in play; Store GC/eviction (MAX_ENVS=1500) is not modelled.\n');
+    }
+    return item;
+  }
+
+  preseed(list) {
+    const w = this.world, m = this.m;
+    for (const it of list) {
+      let author = it.author;
+      if (w.cold[author]) continue;
+      if (it.kind !== 'P' && !(it.seedPost.item >= 0)) continue;
+      const item = this._newItem(it, author, it.kind === 'P' ? -1 : it.seedPost.item, -1);
+      it.item = item;
+      for (let s = 0; s < this.n; s++) {
+        const p = w.adPlayer[s];
+        if (w.cold[p]) continue;
+        if (m.gainCert(p, author, -1)) this._mixCert(s, author);
+        m.gain(p, item, -1);
+        this._mixItem(s, item);
+        this.envCount[s]++;
+      }
+    }
+  }
+
+  publish(a, actor, target, t) {
+    const s = this.world.slot[actor];
+    const item = this._newItem(a, actor, target, t);
+    this.m.gain(actor, item, t);
+    this._mixItem(s, item);
+    this.envCount[s]++;
+    this.m.trackCert(actor, t);
+    this._broadcastEnvelope(s, actor, item, t);
+    this._flush(s, t);
+    return item;
+  }
+
+  onLogin(i, cold, t) {
+    const s = this.world.slot[i], rng = this.rng;
+    // Fresh Lua session: queues, timers and per-session memos reset; the peer table (SavedVariables) survives.
+    this.q[s] = null; this.qn[s] = 0;
+    this.slots[s] = null; this.pendCert[s] = null;
+    this.tokens[s] = this.BURST; this.tokLast[s] = NaN;
+    this.certGuild[s] = this.certGroup[s] = this.certYell[s] = -1e9;
+    this.dirtyAt[s] = NaN; this.lastDirtySent[s] = -999; this.lastProbe[s] = -999;
+    const m = this.contacts[s];
+    if (m) for (const r of m.values()) { r.syncAt = -999; r.hasSd = false; r.certU = -1e9; r.certP = -1e9; }
+    this.nextGuild[s] = t + 4 + rng() * 16;
+    this.nextYell[s] = t + 6 + rng() * 20;
+    this.nextFriends[s] = t + 3 + rng() * 10;
+    this.nextGroup[s] = NaN;
+    const b = (this.stepIdx + Math.floor(rng() * this.ticksEvery)) % this.ticksEvery;
+    this.bucketOf[s] = b; this.bucketPos[s] = this.buckets[b].length; this.buckets[b].push(s);
+  }
+
+  onLogout(i) {
+    const s = this.world.slot[i], b = this.bucketOf[s];
+    if (b >= 0) {
+      const list = this.buckets[b], pos = this.bucketPos[s], last = list.pop();
+      if (last !== s) { list[pos] = last; this.bucketPos[last] = pos; }
+      this.bucketOf[s] = -1;
+    }
+    this.q[s] = null; this.qn[s] = 0;
+  }
+
+  onRoster(i) {
+    const s = this.world.slot[i], v = this.world.t + 3 + this.rng() * 6;
+    if (!(this.nextGroup[s] <= v)) this.nextGroup[s] = v;
+  }
+  onFriendOnline(i) {
+    const s = this.world.slot[i], v = this.world.t + 2 + this.rng() * 4;
+    if (!(this.nextFriends[s] <= v)) this.nextFriends[s] = v;
+  }
+  onCombat() {}
+
+  // -------------------------------------------------------------------- step
+  step(t) {
+    const w = this.world;
+    // 1. deliver what was sent during the previous step
+    const batch = this.pend; this.pend = [];
+    const nf = this.notFound; this.notFound = [];
+    for (let k = 0; k < nf.length; k += 2) {
+      // "No player named X": Sync marks the peer offline for 30 minutes.
+      if (w.online[w.adPlayer[nf[k]]]) this._rec(nf[k], nf[k + 1]).off = t + 1800;
+    }
+    for (let k = 0; k < batch.length; k++) {
+      const f = batch[k], e = f.e;
+      if (e.tag === TAG.B || e.tag === TAG.S) { this.annD1[f.s] = e.d1; this.annD2[f.s] = e.d2; }
+      if (f.aud) {
+        const st = f.st, sp = w.adPlayer[f.s];
+        st.note(f.s, t);
+        const crowdBase = e.tag === TAG.B ? st.count(t - 300, t) : 1;
+        const aud = f.aud;
+        for (let j = 0; j < aud.length; j++) {
+          const r = aud[j];
+          if (r !== sp && w.online[r]) this._recv(r, w.slot[r], f, crowdBase, t);
+        }
+      } else if (w.online[f.to]) {
+        this._recv(f.to, w.slot[f.to], f, 1, t);
+      }
+    }
+    // 2. Wire.Flush for every node with queued frames
+    const act = this.active;
+    let keep = 0;
+    for (let k = 0; k < act.length; k++) {
+      const s = act[k];
+      if (this.qn[s] > 0 && w.online[w.adPlayer[s]]) { this._flush(s, t); }
+      if (this.qn[s] > 0 && w.online[w.adPlayer[s]]) act[keep++] = s; else this.isActive[s] = 0;
+    }
+    act.length = keep;
+    // 3. Sync.Tick for the nodes whose 2 s heartbeat lands on this step
+    const bucket = this.buckets[this.stepIdx % this.ticksEvery];
+    for (let k = 0; k < bucket.length; k++) this._tick(bucket[k], t);
+    this.stepIdx++;
+  }
+
+  digestStats() {
+    const on = this.world.onlineAd, slot = this.world.slot, counts = new Map();
+    let best = 0;
+    for (let k = 0; k < on.length; k++) {
+      const s = slot[on[k]];
+      const key = (this.h1[s] >>> 0) * 2097152 + ((this.h2[s] >>> 0) & 0x1fffff);
+      const c = (counts.get(key) || 0) + 1;
+      counts.set(key, c);
+      if (c > best) best = c;
+    }
+    return { modalShare: on.length ? best / on.length : 1, distinct: counts.size };
+  }
+
+  stats() {
+    let depth = 0;
+    for (let s = 0; s < this.n; s++) depth += this.qn[s];
+    return { ...this.st, queueDepthAtEnd: depth };
+  }
+}
+
+module.exports = { AbstractEngine, DEFAULT_CAL };
