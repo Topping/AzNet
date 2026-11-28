@@ -28,7 +28,7 @@ All frames are `<= 250` bytes, tab-delimited, printable ASCII (URL-safe Base64 `
 | Frame | Format | Purpose |
 | :--- | :--- | :--- |
 | `B` | `B \t ver \t kid \t topDigest \t count \t maxTs64 \t pub` | Live presence beacon (`GUILD`, `PARTY`/`RAID`, `BNET`, `C_FriendList` `WHISPER`) + store digest over envelopes (16 hex chars; certs are not part of it) + the sender's public key (pins the key) |
-| `S` | `S \t topDigest \t salt:bloom1024_b64` | 3-hash 1,024-bit Bloom filter anti-entropy summary over `BNET` / `WHISPER` |
+| `S` | `S \t Q\|A \t digest \t shard \t salt:bloom_b64` | Bloom-filter anti-entropy summary over `BNET` / `WHISPER`. `Q` = request, `A` = response to a request (never answered with another `S`). `shard` = `<index>.<bits>`, the slice of the id space the summary covers (`0.0` = everything) |
 | `W` | `W \t id1,id2,...` | Pull request for missing root envelopes or `K_<kid>` certs |
 | `K` | `K \t author \t kid \t ts64 \t pub \t sig` | Self-signed public-key certificate |
 | `E` | `E \t kind \t author \t kid \t ts64 \t pow \t sig \t wire` | Signed CRDT envelope (`P` post, `R` reply, `V` vote, `D` delete) |

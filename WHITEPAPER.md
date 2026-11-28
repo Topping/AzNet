@@ -90,18 +90,19 @@ sequenceDiagram
 
     Note over B,C: Hours later, Carol logs in out in Tanaris
     C->>B: B Beacon (digest = 00000000, GUILD)
-    Note over B: Digest mismatch! Sends salted Bloom filter
-    B->>C: S Summary (1024-bit Bloom filter, WHISPER)
-    C->>B: S Summary (Carol's empty Bloom filter, WHISPER)
+    Note over C: Digest mismatch and Bob holds more: Carol pulls
+    C->>B: S request (Carol's empty Bloom summary, WHISPER)
     Note over B: Computes set difference (Alice's Cert + Post missing)
     B->>C: K (Alice Cert, LOW priority trickle)
     B->>C: E (Alice's Post, LOW priority trickle)
+    Note over B: Carol's store is a subset of Bob's: no response summary needed
     Note over C: Verifies Alice's original Schnorr signature!
     C->>B: E (Signed +1 Vote CRDT on Alice's Post)
 ```
 
 ### Why Sync Doesn't Flood the Server
 * **O(1) Idle Equality Check:** Every `B` beacon carries an order-independent store digest (`topDigest`): four 16-bit words, each the sum mod 65521 of a slice of `SHA-256(id:ts)` over all stored **envelopes**. It is maintained incrementally (one hash per accepted envelope). When two peers have matching digests, **zero sync packets are sent**.
+* **Request / response summaries that terminate:** an `S` frame is a request (`Q`) or a response (`A`). The receiver of a request sends the envelopes the requester lacks and then **at most one** response summary, so the requester can return what the responder lacks. A response is never answered with another summary: one exchange is `Q -> envelopes -> [A -> envelopes]` and then it is over. The response is skipped altogether when the requester provably holds nothing new: the digest is additive, so the responder subtracts the envelopes it is about to send from its own digest and, if the remainder equals the digest in the request, the requester's store is a subset of its own.
 * **Certs are not reconciled on their own.** A cert is only needed to verify an envelope, so it is not part of the digest or of the Bloom summary: a `K` frame accompanies an envelope only when the receiver cannot be shown to hold that key already (it announced the key itself, relayed the cert or an envelope signed by it, its summary contains an envelope signed by it, or the sender already gave it the cert). A receiver that still lacks a cert parks the envelope and asks for it with `W K_<kid>`. Reconciling every cert with every peer would cost N certs x N clients and could never converge beyond the cert cache (500).
 * **Key pinning without certs:** a beacon carries the sender's public key and the chat server authenticates the sender name, so every beacon pins `(name -> key)` locally. A pinned name refuses gossip certs with any other key, and the matching cert is trusted as `TRUST_DIRECT` whoever relays it.
 * **Salted 1,024-bit Bloom Filters:** When digests differ, peers exchange a 128-byte (171 Base64 char) 3-hash Bloom filter (`S` frame). For $n = 150$ items across $m = 1024$ bits with $k = 3$ hashes, the false-positive rate is:

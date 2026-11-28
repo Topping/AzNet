@@ -16,7 +16,11 @@
 --       which certs each peer demonstrably holds, so a K frame only accompanies
 --       content whose key the receiver cannot have yet. Certs are not reconciled
 --       on their own and are not part of the store digest.
---    4. Scoped Cross-Bridge Relay: Forwards new gossip only to *other* network
+--    4. Terminating Anti-Entropy: an S summary is a request (Q) or a response
+--       (A). A request is answered with the envelopes the requester lacks and,
+--       only if the requester may hold something we lack, ONE response summary.
+--       A response is never answered with another summary.
+--    5. Scoped Cross-Bridge Relay: Forwards new gossip only to *other* network
 --       pipes (never echoing back onto the broadcast channel it arrived from).
 -------------------------------------------------------------------------------
 local A = AzNet
@@ -417,6 +421,17 @@ function Y.BroadcastEnvelope(env, cert, priority)
     end
 end
 
+-- S \t Q|A \t digest \t shard \t salt:bloom
+--   Q = request ("send me what this summary lacks, then tell me what you lack"), A = the response to a Q.
+--   shard = "<index>.<bits>": which slice of the id space the summary covers ("0.0" = all of it).
+function Y.MakeSummary(kind)
+    state.syncSaltSeq = (state.syncSaltSeq + 1) % 4096
+    local salt = A.EncodeInt((A.Now() % 4096) * 64 + (state.syncSaltSeq % 64))
+    local bf = Store.BuildBloom(salt)
+    local digest = Store.Digest()
+    return concat({ "S", kind == "A" and "A" or "Q", digest, "0.0", Crypto.BloomEncode(bf) }, "\t")
+end
+
 function Y.SendSyncSummary(targetPeer, peerDigestHint)
     if not A.DB().cfg.whisperSync or not targetPeer then return false end
     local mNow = A.MonoTime()
@@ -427,12 +442,7 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint)
     if peerDigestHint then state.peerSyncDigest[targetPeer] = peerDigestHint end
     state.slottedSync[targetPeer] = nil
 
-    state.syncSaltSeq = (state.syncSaltSeq + 1) % 4096
-    local salt = A.EncodeInt((A.Now() % 4096) * 64 + (state.syncSaltSeq % 64))
-    local bf = Store.BuildBloom(salt)
-    local digest = Store.Digest()
-    local line = concat({ "S", digest, Crypto.BloomEncode(bf) }, "\t")
-    return Y.EnqueueToPeer(targetPeer, line, Wire.PRI_LOW, "SYNC_" .. targetPeer)
+    return Y.EnqueueToPeer(targetPeer, Y.MakeSummary("Q"), Wire.PRI_LOW, "SQ_" .. targetPeer)
 end
 
 -- Queue one stored envelope for a peer, preceded by its cert only if the peer cannot be shown to hold it.
@@ -580,20 +590,24 @@ local function handlePayload(line, chan, sender)
     end
 
     if tag == "S\t" then
-        local peerDigest, bfEnc = string.match(line, "^S\t([%x]+)\t(.+)$")
-        if not peerDigest or not bfEnc then return end
+        local sKind, peerDigest, shard, bfEnc = string.match(line, "^S\t([QA])\t(%x+)\t(%d+%.%d+)\t(.+)$")
+        if not sKind or shard ~= "0.0" then return end
         Y.TouchPeer(sender, nil, chan, peerDigest, nil)
         state.slottedSync[sender] = nil
         local myDigest = Store.Digest()
         if peerDigest == myDigest then return end
         local bf = Crypto.BloomDecode(bfEnc)
         if not bf then return end
-        local missing, peerHasKey = Store.MissingForBloom(bf, 24)
+        local missing, peerHasKey, _, commonDigest = Store.MissingForBloom(bf, 24)
         for i = 1, #missing do
             sendEnvelopeTo(sender, missing[i], peerHasKey)
         end
-        -- Reciprocal summary ONLY if we haven't already sent S to this peer recently
-        Y.SendSyncSummary(sender, peerDigest)
+        -- Termination: only a request is answered with a summary, exactly once, and only if the requester may
+        -- hold something we lack (commonDigest == peerDigest proves its store is a subset of ours). It is queued
+        -- behind the envelopes, so its arrival marks the end of the batch. A response is never answered.
+        if sKind == "Q" and commonDigest ~= peerDigest and A.DB().cfg.whisperSync then
+            Y.EnqueueToPeer(sender, Y.MakeSummary("A"), Wire.PRI_LOW, "SA_" .. sender)
+        end
         if #missing > 0 and type(iZeroth) == "table" and type(iZeroth.SetIsland) == "function" then
             pcall(iZeroth.SetIsland, "aznet", {
                 app = "scrolls",

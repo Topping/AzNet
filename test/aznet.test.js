@@ -614,3 +614,52 @@ test('7. Quota accounting and negative cache: votes do not use up the quota; ref
   assert.equal(after.quota, 3, 'no second quota evaluation');
   assert.equal(after.cached, 3, 'answered from the negative cache');
 });
+
+test('8. S termination: a request gets at most one response summary; a response is never answered with a summary', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: null });
+  const bob = bus.addNode('Bob', { guild: null });
+  const sFrames = (from, kind) => bus.wireLog.filter(f => f.from === from + '-Forever' && f.text.startsWith('S\t' + kind + '\t'));
+  const eFrames = (from) => bus.wireLog.filter(f => f.from === from + '-Forever' && /^[EC]\t/.test(f.text));
+  const digest = (n) => n.exec(`return (AzNet.Store.Digest())`);
+  const post = (n, title) => n.exec(`return AzNet.PublishPost({ app = "scrolls", board = "tavern", title = ${JSON.stringify(title)}, body = "x" }).id`);
+  const deliver = (to, from, line) => to.deliverAddon('AzNet1', line, 'WHISPER', from + '-Forever');
+
+  // Guildless strangers: nothing travels unless the test hands a frame over.
+  const postA = post(alice, 'only Alice has this');
+  bus.tickAll(8, 0.25);
+  assert.equal(bus.wireLog.length, 0, 'no channel, no traffic');
+
+  // (1) Request from a peer whose store is a subset of ours: envelopes, and NO response summary.
+  deliver(alice, 'Bob', bob.exec(`return AzNet.Sync.MakeSummary("Q")`));
+  bus.tickAll(40, 0.25);
+  assert.ok(bob.json(`AzNet.GetPost(${JSON.stringify(postA)})`), 'the request was served');
+  assert.equal(sFrames('Alice', 'A').length, 0, 'requester holds nothing new => no response summary');
+  assert.equal(sFrames('Alice', 'Q').length + sFrames('Bob', 'Q').length + sFrames('Bob', 'A').length, 0, 'and no other summary');
+  assert.equal(digest(alice), digest(bob));
+
+  // (2) Both sides hold something the other lacks: request -> envelopes + ONE response -> envelopes -> silence.
+  // (they know each other now and would push live, so each posts while the other is away)
+  const apart = (n, other, title) => { other.online = false; const id = post(n, title); bus.tickAll(8, 0.25); other.online = true; return id; };
+  const postA2 = apart(alice, bob, 'second from Alice');
+  const postB = apart(bob, alice, 'only Bob has this');
+  const mark = bus.wireLog.length;
+  deliver(alice, 'Bob', bob.exec(`return AzNet.Sync.MakeSummary("Q")`));
+  bus.tickAll(400, 0.25);    // 100 simulated seconds: well beyond every cooldown of the old ping-pong
+  const since = bus.wireLog.slice(mark).filter(f => f.text.startsWith('S\t'));
+  assert.deepEqual(since.map(f => f.from + ' ' + f.text.slice(2, 3)), ['Alice-Forever A'], 'exactly one response summary, nothing after it');
+  assert.ok(bob.json(`AzNet.GetPost(${JSON.stringify(postA2)})`), 'requester got what it lacked');
+  assert.ok(alice.json(`AzNet.GetPost(${JSON.stringify(postB)})`), 'responder got what it lacked, driven by its response');
+  assert.equal(digest(alice), digest(bob), 'one exchange reconciles both directions');
+
+  // (3) A response frame out of the blue is served but never answered with a summary.
+  const postA3 = apart(alice, bob, 'third from Alice');
+  const postB2 = apart(bob, alice, 'second from Bob');
+  const mark2 = bus.wireLog.length;
+  deliver(alice, 'Bob', bob.exec(`return AzNet.Sync.MakeSummary("A")`));
+  bus.tickAll(400, 0.25);
+  assert.equal(bus.wireLog.slice(mark2).filter(f => f.text.startsWith('S\t')).length, 0, 'a response is never answered with a summary');
+  assert.ok(bob.json(`AzNet.GetPost(${JSON.stringify(postA3)})`), 'the response was still served');
+  assert.equal(alice.json(`AzNet.GetPost(${JSON.stringify(postB2)}) == nil`), true, 'nothing flowed back: that needs a request');
+  assert.ok(eFrames('Bob').length >= 1);
+});

@@ -1003,8 +1003,11 @@ end
 
 -- Returns (1) the prioritized envelopes missing from a peer's Bloom summary, at most maxItems, (2) the set of
 -- author:kid keys the peer demonstrably holds a cert for (it holds an envelope signed by that key), and (3) how
--- many envelopes were missing in total. Summaries cover envelopes only; certs are shipped by the caller with the
--- envelopes that need them.
+-- many envelopes were missing in total, and (4) the digest of our store WITHOUT the missing envelopes. The digest
+-- is additive, so if (4) equals the digest the peer advertised, the peer's store is a subset of ours: it holds
+-- nothing we lack and need not be asked for its own missing-list. (A Bloom false positive or an item only the
+-- peer holds makes the two differ, which errs on the side of asking.) Summaries cover envelopes only; certs are
+-- shipped by the caller with the envelopes that need them.
 function S.MissingForBloom(bf, maxItems)
     ensureIndex()
     maxItems = maxItems or 24
@@ -1026,7 +1029,15 @@ function S.MissingForBloom(bf, maxItems)
     sort(cands, function(a, b) return retentionPriority(a, now) > retentionPriority(b, now) end)
     local out = {}
     for i = 1, min(maxItems, #cands) do out[i] = cands[i] end
-    return out, peerHasKey, #cands
+    local c1, c2, c3, c4 = idx.dg[1], idx.dg[2], idx.dg[3], idx.dg[4]
+    for i = 1, #cands do
+        local h = idx.hk[cands[i].id]
+        if h then
+            local w1, w2, w3, w4 = digestWords(h)
+            c1, c2, c3, c4 = (c1 - w1) % DIGEST_MOD, (c2 - w2) % DIGEST_MOD, (c3 - w3) % DIGEST_MOD, (c4 - w4) % DIGEST_MOD
+        end
+    end
+    return out, peerHasKey, #cands, string.format("%04x%04x%04x%04x", c1, c2, c3, c4)
 end
 
 function S.BuildBloom(salt)
