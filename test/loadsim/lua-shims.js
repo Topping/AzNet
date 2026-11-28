@@ -2,7 +2,7 @@
 // Lua source the harness injects into every simulated client VM (kept free of backslash escapes on purpose).
 
 // Minimal WoW frame/event runtime + API shims for one player. Runs before the addon files are loaded.
-function preamble(p, rngMode, legacyGroupRouting, clientLimits) {
+function preamble(p, rngMode, legacyGroupRouting, api = {}) {
   const rngSetup = rngMode === 'shared'
     // Legacy: the runtime's own math.random. In fengari its state is module-global, i.e. ONE stream shared
     // by every VM of the process (re-seeded by each VM's creation; the last player's seed wins).
@@ -73,7 +73,7 @@ function preamble(p, rngMode, legacyGroupRouting, clientLimits) {
           return { name = full, connected = connected, mobile = false }
         end,
       }
-      ${clientLimits && clientLimits !== 'none' ? `
+      ${api.systemMessages ? `
       -- CHAT_MSG_SYSTEM filters (the addon uses one to swallow "No player named ..." after its own whispers)
       __sysFilters = {}
       function ChatFrame_AddMessageEventFilter(ev, fn)
@@ -86,8 +86,9 @@ function preamble(p, rngMode, legacyGroupRouting, clientLimits) {
         end
         return hidden and "1" or "0"
       end
-      C_ChatInfo.InChatMessagingLockdown = __hostLockdown
       ` : ''}
+      ${api.messagingLockdownApi ? 'C_ChatInfo.InChatMessagingLockdown = __hostLockdown' : ''}
+      ${api.encounters ? 'IsEncounterInProgress = __hostLockdown -- the --lockdown scenario is an encounter' : ''}
       function __fire(ev, a1, a2, a3, a4)
         for i = 1, #__frames do
           local f = __frames[i]

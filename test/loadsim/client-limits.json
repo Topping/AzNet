@@ -1,0 +1,248 @@
+{
+  "_comment": "Client / server limits of C_ChatInfo.SendAddonMessage as named profiles for the load simulator (--client-limits <name>). Every value carries a 'verified' flag: true = confirmed in game on that client, false = taken from documentation of another client or assumed. Unverified values of the active profile are listed at the end of every run. Result codes are Enum.SendAddonMessageResult values: 0 Success, 3 AddonMessageThrottle, 4 InvalidChatType, 9 General, 11 AddOnMessageLockdown, 12 TargetOffline.",
+  "default": "forever",
+  "profiles": {
+    "forever": {
+      "description": "World of Warcraft Forever (_forever_ install, product wowf, client 1.60.1, interface 16001) - the addon's target client. Despite the 1.x version it runs the retail 12.1.5 UI/API (warcraft.wiki.gg Patch 1.60.1 API notes), so the retail rules apply; only the YELL result has been confirmed in game by the owner.",
+      "enforce": true,
+      "validChatTypes": {
+        "value": [
+          "GUILD",
+          "OFFICER",
+          "PARTY",
+          "RAID",
+          "INSTANCE_CHAT",
+          "WHISPER"
+        ],
+        "verified": false,
+        "note": "PARTY/GUILD/WHISPER: one developer report; RAID/INSTANCE_CHAT/OFFICER: inferred; CHANNEL is unusable (reports of result 7 or success-but-undelivered) - the addon must not use it"
+      },
+      "yell": {
+        "delivers": false,
+        "result": 4,
+        "throttle": null,
+        "verified": true,
+        "note": "C_ChatInfo.SendAddonMessage('AzNet1', 't', 'YELL') returns 4 (InvalidChatType) on 1.60.1 - checked in game by the owner"
+      },
+      "say": {
+        "delivers": false,
+        "result": 4,
+        "throttle": null,
+        "verified": false,
+        "note": "two developer reports of result 4; not checked by the owner"
+      },
+      "prefixThrottle": {
+        "burst": 10,
+        "perSec": 1,
+        "exemptChatTypes": [
+          "WHISPER"
+        ],
+        "exemptionLiftedInInstances": true,
+        "result": 3,
+        "verified": false,
+        "note": "inferred from the retail lineage (per-prefix throttle since 10.2.7); not measured on Forever"
+      },
+      "offlineWhisper": {
+        "result": 12,
+        "systemMessage": true,
+        "verified": false,
+        "note": "TargetOffline (12) exists on Forever; the exact behaviour was not tested"
+      },
+      "lockdown": {
+        "applies": true,
+        "result": 11,
+        "verified": false,
+        "note": "AddOnMessageLockdown (11) exists on Forever; conditions assumed as in retail: active encounter, unfinished Mythic Keystone run, unfinished PvP match (simulated only with --lockdown)"
+      },
+      "restrictedAccounts": {
+        "result": 9,
+        "verified": false,
+        "note": "trial / veteran accounts cannot send addon messages but can receive them (simulated only with --send-restricted); the result code is a guess"
+      },
+      "maxFrameBytes": {
+        "value": 255,
+        "verified": false
+      }
+    },
+    "retail": {
+      "description": "Retail 12.x as documented on warcraft.wiki.gg (C_ChatInfo.SendAddonMessage, Enum.SendAddonMessageResult, C_ChatInfo.InChatMessagingLockdown). Documentation values; not checked in game by this project.",
+      "enforce": true,
+      "validChatTypes": {
+        "value": [
+          "GUILD",
+          "OFFICER",
+          "PARTY",
+          "RAID",
+          "INSTANCE_CHAT",
+          "WHISPER"
+        ],
+        "verified": false
+      },
+      "yell": {
+        "delivers": false,
+        "result": 4,
+        "throttle": null,
+        "verified": false,
+        "note": "SAY/YELL addon messages are Classic-only"
+      },
+      "say": {
+        "delivers": false,
+        "result": 4,
+        "throttle": null,
+        "verified": false
+      },
+      "prefixThrottle": {
+        "burst": 10,
+        "perSec": 1,
+        "exemptChatTypes": [
+          "WHISPER"
+        ],
+        "exemptionLiftedInInstances": true,
+        "result": 3,
+        "verified": false
+      },
+      "offlineWhisper": {
+        "result": 12,
+        "systemMessage": true,
+        "verified": false
+      },
+      "lockdown": {
+        "applies": true,
+        "result": 11,
+        "verified": false,
+        "note": "active encounter, unfinished Mythic Keystone run or PvP match (12.0.0)"
+      },
+      "maxFrameBytes": {
+        "value": 255,
+        "verified": false
+      },
+      "restrictedAccounts": {
+        "result": 9,
+        "verified": false
+      }
+    },
+    "classic-yell": {
+      "description": "Study variant only: like 'forever', but SAY/YELL addon messages are delivered to the sender's zone (Classic Era behaviour) under a strict per-client throttle. The owner has decided AzNet does not need a proximity transport; this profile exists to quantify what YELL would contribute.",
+      "enforce": true,
+      "validChatTypes": {
+        "value": [
+          "GUILD",
+          "OFFICER",
+          "PARTY",
+          "RAID",
+          "INSTANCE_CHAT",
+          "WHISPER",
+          "SAY",
+          "YELL"
+        ],
+        "verified": false
+      },
+      "yell": {
+        "delivers": true,
+        "result": 0,
+        "throttle": {
+          "burst": 3,
+          "perSec": 0.1,
+          "result": 3
+        },
+        "verified": false,
+        "note": "throttle numbers are placeholders - set them to whatever the client under study enforces"
+      },
+      "say": {
+        "delivers": true,
+        "result": 0,
+        "throttle": {
+          "burst": 3,
+          "perSec": 0.1,
+          "result": 3
+        },
+        "verified": false
+      },
+      "prefixThrottle": {
+        "burst": 10,
+        "perSec": 1,
+        "exemptChatTypes": [
+          "WHISPER"
+        ],
+        "exemptionLiftedInInstances": true,
+        "result": 3,
+        "verified": false
+      },
+      "offlineWhisper": {
+        "result": 12,
+        "systemMessage": true,
+        "verified": false
+      },
+      "lockdown": {
+        "applies": true,
+        "result": 11,
+        "verified": false
+      },
+      "maxFrameBytes": {
+        "value": 255,
+        "verified": false
+      },
+      "restrictedAccounts": {
+        "result": 9,
+        "verified": false
+      }
+    },
+    "none": {
+      "description": "No limits enforced: the simulator as it was before client limits were modelled (YELL delivers, a whisper to an offline character just fails with 9, nothing is throttled). Sends beyond the prefix throttle are still COUNTED against the values below.",
+      "enforce": false,
+      "validChatTypes": {
+        "value": [
+          "GUILD",
+          "OFFICER",
+          "PARTY",
+          "RAID",
+          "INSTANCE_CHAT",
+          "WHISPER",
+          "SAY",
+          "YELL"
+        ],
+        "verified": true
+      },
+      "yell": {
+        "delivers": true,
+        "result": 0,
+        "throttle": null,
+        "verified": true
+      },
+      "say": {
+        "delivers": true,
+        "result": 0,
+        "throttle": null,
+        "verified": true
+      },
+      "prefixThrottle": {
+        "burst": 10,
+        "perSec": 1,
+        "exemptChatTypes": [
+          "WHISPER"
+        ],
+        "exemptionLiftedInInstances": true,
+        "result": 3,
+        "verified": true
+      },
+      "offlineWhisper": {
+        "result": 9,
+        "systemMessage": false,
+        "verified": true
+      },
+      "lockdown": {
+        "applies": false,
+        "result": 11,
+        "verified": true
+      },
+      "maxFrameBytes": {
+        "value": 255,
+        "verified": true
+      },
+      "restrictedAccounts": {
+        "result": 9,
+        "verified": true
+      }
+    }
+  }
+}

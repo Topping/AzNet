@@ -432,7 +432,7 @@ function maxWindow(matrix, n, secs, lastSec, w) {
   return out;
 }
 
-function clientLimits(m, opts, n, secs, lastSec) {
+function clientLimits(m, profile, n, secs, lastSec) {
   const nw60 = maxWindow(m.nodeSecTxPktsNW, n, secs, lastSec, 60);
   const nw10 = maxWindow(m.nodeSecTxPktsNW, n, secs, lastSec, 10);
   const wh60 = maxWindow(m.nodeSecTxPktsWh, n, secs, lastSec, 60);
@@ -454,7 +454,11 @@ function clientLimits(m, opts, n, secs, lastSec) {
   let rejectedTotal = 0;
   for (const k of Object.keys(m.rejected)) rejectedTotal += m.rejected[k];
   return {
-    mode: opts.clientLimits,
+    profile: profile.name,
+    profileDescription: profile.description,
+    profileValues: profile.values,
+    // values of the active profile that nobody has confirmed in game yet
+    unverified: profile.unverified,
     // sends the API refused, by result and chat type (nothing was transmitted for these)
     rejected: sortedObj(m.rejected),
     rejectedTotal,
@@ -565,12 +569,12 @@ function buildResult({ cfg, opts, world, raw, publishedIds, steadyWindowSec, tim
     },
 
     // ---- client limits: what the real API would refuse, and the per-client windows the budgets use ----
-    clientLimits: clientLimits(m, opts, n, secs, lastSec),
+    clientLimits: clientLimits(m, raw.limitsProfile, n, secs, lastSec),
     // ---- per-prefix addon message throttle ----
     throttlesHit: m.throttlesHit,
     throttle: {
-      model: raw.throttleModel,
-      enforced: opts.clientLimits !== 'none',
+      model: `${raw.limitsProfile.values.throttleBurst}-message burst, +${raw.limitsProfile.values.throttlePerSec} message/s per client per prefix (profile ${raw.limitsProfile.name})`,
+      enforced: raw.limitsProfile.enforce,
       byChannel: sortedObj(m.throttleByChan),
       throttlesHit: m.throttlesHit,
       clientsThrottled,

@@ -49,6 +49,7 @@ const MICRO_EVENTS = {
   coldlogin: 'control-absent', offline: 'control-absent', syncedlogin: 'control-leave',
 };
 const MICRO_STANDALONE = ['idle'];
+const IDLE_DURATION_SEC = 900;
 
 // Worker threads used inside one run. Results do not depend on this (see load-sim.js), only wall time does.
 function workersForTier(tier, threadBudget) {
@@ -207,7 +208,8 @@ async function runMatrix(opts, log = () => {}) {
       const variants = new Set();
       for (const v of opts.micro) { variants.add(v); if (MICRO_EVENTS[v]) variants.add(MICRO_EVENTS[v]); }
       const seeds = opts.microSeeds ? opts.seeds.slice(0, opts.microSeeds) : opts.seeds;
-      for (const seed of seeds) for (const v of variants) jobs.push({ tier, seed, workers, micro: v });
+      // the idle network is observed for 15 minutes so that "after a 10-minute settle" can be measured
+      for (const seed of seeds) for (const v of variants) jobs.push({ tier, seed, workers, micro: v, duration: v === 'idle' ? IDLE_DURATION_SEC : undefined });
     }
   }
   jobs.sort((a, b) => b.tier - a.tier || a.seed - b.seed);
@@ -388,6 +390,21 @@ const MICRO_FIELDS = [
   ['deliveredBytes', r => r.avgServerBytesPerSec * r.durationSec],
 ];
 
+// Idle traffic after a 10-minute settle: frames per client per 5 minutes in [600 s, end) and its trend
+// (last 150 s over the first 150 s after the settle; <= 1 means non-increasing).
+function idleSettled(tr, n) {
+  const from = Math.floor(600 / tr.binSec);
+  const bins = tr.framesPerSec.slice(from);
+  if (bins.length < 2) return {};
+  const avg = (a) => a.reduce((s, x) => s + x, 0) / a.length;
+  const half = Math.max(1, Math.floor(bins.length / 2));
+  const head = avg(bins.slice(0, half)), tail = avg(bins.slice(bins.length - half));
+  return {
+    after10MinFramesPerClientPer5Min: 300 * avg(bins) / n,
+    after10MinTrend: head > 0 ? tail / head : (tail > 0 ? Infinity : 0),
+  };
+}
+
 function microSummary(microRuns) {
   const key = (r) => `${r.numPlayers}:${r.seed}:${r.micro.variant}`;
   const byKey = new Map(microRuns.map(r => [key(r), r]));
@@ -407,6 +424,7 @@ function microSummary(microRuns) {
         bytesPerClientPerSec: r.avgClientTxBps,
         lastThirdFramesPerClientPer5Min: 300 * tr.lastThirdFramesPerClientPerSec,
         lastOverFirst: tr.lastOverFirst,
+        ...idleSettled(tr, tier),
         digestsDistinct: r.convergence.digest.distinct,
       });
       continue;
@@ -464,12 +482,12 @@ function renderMicro(micro, markdown) {
   for (const tier of Object.keys(micro).map(Number).sort((a, b) => a - b)) {
     const e = micro[tier].idle;
     if (!e) continue;
-    idleBody.push([String(tier), String(e.seeds), fmtStat(e.framesPerSec, 2), fmtStat(e.framesPerClientPer5Min, 1), fmtStat(e.lastThirdFramesPerClientPer5Min, 1),
+    idleBody.push([String(tier), String(e.seeds), fmtStat(e.framesPerSec, 2), fmtStat(e.framesPerClientPer5Min, 1), fmtStat(e.after10MinFramesPerClientPer5Min, 1), fmtStat(e.after10MinTrend, 2),
                    fmtStat(e.bytesPerClientPerSec, 1), fmtStat(e.lastOverFirst, 2), fmtStat(e.digestsDistinct, 0)]);
   }
   if (idleBody.length) {
     lines.push('');
-    lines.push(renderCells({ header: ['tier', 'seeds', 'idle frames/s (network)', 'frames/client/5 min', '... in last third', 'B/s/client', 'last third / first third', 'distinct digests at end'], body: idleBody }, markdown));
+    lines.push(renderCells({ header: ['tier', 'seeds', 'idle frames/s (network)', 'frames/client/5 min', '... after 10 min settle', 'trend after settle', 'B/s/client', 'last third / first third', 'distinct digests at end'], body: idleBody }, markdown));
   }
   return lines.join('\n');
 }
@@ -554,7 +572,16 @@ function checkBudgets(file, matrix) {
   const spec = JSON.parse(fs.readFileSync(path.resolve(file), 'utf8'));
   const tiersHave = [...new Set(matrix.runs.map(r => r.numPlayers).concat(Object.keys(matrix.micro).map(Number)))].sort((a, b) => a - b);
   const rows = [];
-  for (const b of spec.budgets) {
+  // Limits derived from the active client-limits profile: { "maxFromProfile": { "value": "throttlePerSec", "factor": 0.25 } }
+  const any = matrix.runs[0] || matrix.microRuns[0];
+  const profileValues = any ? any.clientLimits.profileValues : {};
+  for (const raw of spec.budgets) {
+    const b = { ...raw };
+    if (b.maxFromProfile) {
+      const base = profileValues[b.maxFromProfile.value];
+      if (typeof base !== 'number') continue;
+      b.max = Number((base * b.maxFromProfile.factor).toPrecision(6));
+    }
     const tiers = b.metric.startsWith('scaling:') ? [null] : (!b.tiers || b.tiers === 'all' ? tiersHave : b.tiers.filter(t => tiersHave.includes(t)));
     for (const tier of tiers) {
       const value = measureBudget(b, matrix, tier);
@@ -661,6 +688,11 @@ async function main(argv) {
   matrix.summary = summarize(matrix.runs);
   console.log(renderAll(matrix, false));
   console.log('\n' + renderFooter(matrix.meta));
+  const anyRun = matrix.runs[0] || matrix.microRuns[0];
+  if (anyRun && anyRun.clientLimits.unverified.length) {
+    console.log(`\nWARNING: client-limits profile "${anyRun.clientLimits.profile}" has ${anyRun.clientLimits.unverified.length} value(s) not verified in game:`);
+    for (const u of anyRun.clientLimits.unverified) console.log(`  ${u}`);
+  }
   for (const f of matrix.failures) console.log(`FAILED tier ${f.tier} seed ${f.seed}${f.micro ? ' micro ' + f.micro : ''}: ${f.error}`);
 
   let budgetFailures = 0;
