@@ -82,8 +82,12 @@ class U8Buf {
 // replicated), so a single slot suffices: the writer of e waits until all readers acked e - 1.
 // Header (Int32): [0] last event written, [1] acks for it, [2] change counter (wait/notify), [3] length.
 class SyncChan {
-  constructor(sab, n) { this.h = new Int32Array(sab, 0, 4); this.buf = new Uint8Array(sab, 16); this.n = n; this.e = 0; }
+  constructor(sab, n) { this.h = new Int32Array(sab, 0, 4); this.buf = new Uint8Array(sab, 16); this.n = n; this.e = 0; this.waitMs = 0; }
   _wait(cond) {
+    const h = this.h, t0 = performance.now();
+    try { this._spin(cond); } finally { this.waitMs += performance.now() - t0; }
+  }
+  _spin(cond) {
     const h = this.h;
     for (;;) {
       const v = Atomics.load(h, 2);
@@ -223,6 +227,7 @@ class PartLuaEngine extends LuaEngine {
     this.created = null;   // items created by the publish in progress: [index, cls, id]
     this.lastLine = null;
     this.inbound = null;
+    this.fromArr = new Array(world.N); this.chanArr = [];   // sender / chat-type byte strings by index
   }
 
   _cause(cls, cause) { this.hi = cls * SPAN + cause; this.sub = 0; this.m.cause(this.hi); }
@@ -386,7 +391,10 @@ class PartLuaEngine extends LuaEngine {
       const vm = this.vms[dest], kind = m[p + 3], from = m[p + 4];
       if (kind === KIND_NOTFOUND) vm.notFound(latin1(tb));
       else if (kind === KIND_BNET) vm.bnet(tb, 1000 + from);
-      else vm.addon(tb, this._bytesOf(this.chanB, CH_NAMES[kind]), this._bytesOf(this.fromB, this.fullName(from)));
+      else {
+        const fb = this.fromArr[from] || (this.fromArr[from] = this._bytesOf(this.fromB, this.fullName(from)));
+        vm.addon(tb, this.chanArr[kind] || (this.chanArr[kind] = this._bytesOf(this.chanB, CH_NAMES[kind])), fb);
+      }
     }
     const on = w.onlineAd;
     for (let k = 0; k < on.length; k++) {
@@ -447,12 +455,15 @@ async function workerMain(parentPort, d) {
     for (const o of out) transfer.push(o.meta.buffer, o.pay.buffer);
     parentPort.postMessage({ type: 'out', sends, out, log, segs, ...extra }, transfer);
   };
+  const busy = { A: 0, B: 0 };
+  const sync = engine.sync;
   parentPort.on('message', (m) => {
+    const t0 = performance.now();
     try {
       if (m.cmd === 'start') { world.start(); reply(); }
-      else if (m.cmd === 'A') { world.advance(m.t); reply(); }
-      else if (m.cmd === 'B') { engine.inbound = m.inbound; engine.step(m.t, m.dt); reply(m.digest ? { digest: engine.digests() } : {}); }
-      else if (m.cmd === 'final') parentPort.postMessage({ type: 'final', stats: engine.stats(), limits: limits.counts, digest: engine.digests() });
+      else if (m.cmd === 'A') { world.advance(m.t); busy.A += performance.now() - t0; reply(); }
+      else if (m.cmd === 'B') { engine.inbound = m.inbound; engine.step(m.t, m.dt); const extra = m.digest ? { digest: engine.digests() } : {}; extra.ms = performance.now() - t0; busy.B += extra.ms; reply(extra); }
+      else if (m.cmd === 'final') parentPort.postMessage({ type: 'final', stats: engine.stats(), limits: limits.counts, digest: engine.digests(), busy: { ...busy, syncWait: sync.waitMs } });
     } catch (e) {
       parentPort.postMessage({ type: 'error', error: e.stack || String(e) });
     }
@@ -646,6 +657,7 @@ async function runSimParallel(sc, opts = {}) {
     for (const L of aLogs) while (L.cur < L.segs.length && L.segs[L.cur] < 0) { metrics.replay(L.log, L.segs[L.cur + 1], L.segs[L.cur + 2], onOther); L.cur += 3; }
     world.start();
     checkALogs();
+    const prof = { replay: 0, waitA: 0, route: 0, waitB: 0, slowestB: 0 };
     let carry = startRep;                // sends not yet delivered (start, then each phase B)
     let pendingB = null, prevT = 0;
     const dt = sc.step, steps = Math.round(sc.duration / dt);
@@ -653,15 +665,24 @@ async function runSimParallel(sc, opts = {}) {
     for (let k = 1; k <= steps; k++) {
       t = k * dt;
       const aP = all(() => [{ cmd: 'A', t }, []]);
+      let c0 = performance.now();
       if (pendingB) { replayB(pendingB); metrics.clock(prevT, eng); }
+      prof.replay += performance.now() - c0; c0 = performance.now();
       const aRep = await aP;
+      prof.waitA += performance.now() - c0; c0 = performance.now();
       const inbound = route([...carry, ...aRep]);
+      prof.route += performance.now() - c0;
       const want = t >= metrics.nextSample;
       const bP = all((p) => [{ cmd: 'B', t, dt, inbound: inbound[p][0], digest: want }, inbound[p][1]]);
       setALogs(aRep);
+      c0 = performance.now();
       world.advance(t);
       checkALogs();
+      prof.replay += performance.now() - c0; c0 = performance.now();
       const bRep = await bP;
+      prof.waitB += performance.now() - c0;
+      let mx = 0; for (const r of bRep) if (r.ms > mx) mx = r.ms;
+      prof.slowestB += mx;
       eng.digest = want ? bRep.map(r => r.digest) : null;
       carry = bRep; pendingB = bRep; prevT = t;
       if (progressEvery && k % progressEvery === 0) {
@@ -693,6 +714,10 @@ async function runSimParallel(sc, opts = {}) {
       cpuSec: Math.round((cpu.user + cpu.system) / 1e4) / 100,   // main thread + workers (process-wide)
       luaWorkers: nParts, bootSec: Math.round(bootMs / 10) / 100,
       workerBootMs: ready.map(r => r.bootMs),
+      // Where the wall time went: coordinator (replaying metrics, routing, waiting for each phase) and
+      // per worker (busy in each phase, of which blocked on another worker's publish).
+      coordinatorSec: Object.fromEntries(Object.entries(prof).map(([k, v]) => [k, Math.round(v / 10) / 100])),
+      workerSec: ['A', 'B', 'syncWait'].reduce((o, k) => { o[k] = fin.map(f => Math.round(f.busy[k] / 10) / 100); return o; }, {}),
     };
     const budgets = require('./budgets');
     summary.shared = budgets.sharedMetrics(summary);
