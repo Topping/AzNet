@@ -126,7 +126,8 @@ another scenario. Every field can be overridden from the CLI with `--set`.
                 "inInstanceShare": 0.8, "crossRealm": true, "crossFaction": false,
                 "scheduled": [ { "at": [40, 90], "kind": "raid", "size": [15, 25], "count": 3, "guild": "top" } ] },
   "world":    { "hubsPerFaction": 2, "hubCells": 3, "zones": 12, "cellsPerZone": 6, "hubShare": 0.45,
-                "dwellHubSec": 300, "dwellWorldSec": 120, "transitShare": 0.25, "transitDwellSec": [3, 15] },
+                "dwellHubSec": 300, "dwellWorldSec": 120, "transitShare": 0.25, "transitDwellSec": [3, 15],
+                "cellCap": 150 },                 // layering: max players expected in one yell-range cell
   "sessions": { "initialOnline": 0.9, "meanSessionMin": 0,          // 0 = no login/logout churn
                 "diurnal": { "amplitude": 0, "startHour": 20, "peakHour": 21 },
                 "coldJoin": { "share": 0, "window": [0.1, 0.5] }, "afkShare": 0.08 },
@@ -195,17 +196,95 @@ Message events are down-sampled by stride doubling to `trace.maxMessages`.
 are the abstract model's error on this machine; the raw files are in
 `test/sim/results/*.calibration.{md,json}`.
 
-<!-- CALIBRATION -->
+Error of the abstract model relative to the real addon (negative = abstract is lower). Columns are
+`--list-metrics` names: server deliveries/s, frames sent/s, mean and p99 client TX, mean client RX,
+deliveries/s on GUILD and WHISPER, `B` and `S` frame deliveries/s, final coverage, median time for a post
+to reach 90% of online clients, median cold-join catch-up time.
+
+| scenario | AzNet clients | sim s | seeds | Lua wall s | abstract wall s | srv.deliv/s | srv.frames/s | tx.avg | tx.p99 | rx.avg | GUILD/s | WHISPER/s | B/s | S/s | conv.posts | conv.votes | conv.certs | post.t90.p50 | cold.p50 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| tiny-friends | 8 | 600 | 3 | 2 | 0.00 | +1.0% | +1.0% | +1.9% | -6.1% | +1.8% | – | +0.5% | +1.5% | +3.4% | +0.0% | +0.5% | +0.0% | +2.2% | – |
+| single-guild | 60 | 600 | 3 | 49 | 0.02 | +1.2% | +3.8% | +4.1% | +13.0% | +1.8% | -1.1% | +4.1% | -3.2% | +4.8% | +0.0% | +0.0% | +0.0% | +25.0% | +4.8% |
+| bnet-bridge | 120 | 900 | 2 | 144 | 0.07 | +4.6% | +1.9% | +2.3% | -7.0% | +4.2% | +5.7% | +1.8% | +6.0% | +4.1% | +0.2% | +0.3% | +0.2% | -14.5% | – |
+| backlog-catchup | 150 | 900 | 2 | 297 | 0.08 | +8.6% | +11.2% | +10.3% | +16.0% | +11.0% | +3.6% | +13.7% | +2.7% | +3.8% | +0.0% | +0.0% | -0.0% | +12.3% | +56.2% |
+| capital-rush | 180 | 600 | 2 | 205 | 0.07 | +0.8% | +2.0% | +1.5% | -14.8% | +1.5% | -1.9% | +2.8% | -2.0% | +2.8% | +1.2% | +2.6% | +2.0% | -5.9% | +23.0% |
+| raid-night | 192 | 900 | 1 | 373 | 0.11 | -0.0% | +0.1% | -0.4% | -10.9% | -0.3% | +0.1% | +0.2% | -0.1% | -2.0% | -0.1% | +0.2% | +0.1% | -3.0% | – |
+| launch-day-390 | 390 | 600 | 1 | 529 | 0.18 | -8.6% | -15.3% | -15.3% | -3.5% | -9.6% | -0.0% | -17.9% | -0.3% | -14.3% | +0.1% | +0.3% | -0.7% | +11.6% | -2.4% |
+
+How to read this:
+
+* **Traffic** (deliveries, frames, client TX/RX): within about 5% for the five scenarios up to 192
+  clients, about +10% for `backlog-catchup`, and 9-18% **low** for the 390-client cold start. The
+  shortfall there is whisper traffic: Bloom summaries (`S`) and the certs/envelopes they pull. Most
+  `S` frames are reciprocal replies to another `S`, so that loop amplifies any small bias; expect the
+  abstract model to *under*-state whisper-driven load in dense, churning meshes, and treat its
+  large-scale traffic numbers as a floor rather than a ceiling.
+* **Convergence**: final coverage of posts, replies, votes and certs is within 3 percentage points
+  everywhere.
+* **Latency**: medians are within roughly 15% in most rows but individual ones are off by more
+  (cold-join catch-up +56% in `backlog-catchup`, +23% in `capital-rush`; first hop into another
+  guild is sub-second in `raid-night` so its -75% is 0.6 s). Use latency from the abstract model
+  for trends, not absolute values.
+* **Tail metrics**: worst-second TX is within 5%; per-client p99 RX rate is off by up to 34%.
+* Digest agreement is near zero in both engines beyond a handful of nodes, so its relative
+  error is noise.
+* Rows with one seed carry no error bar. `lua sd across seeds` in the per-scenario files shows the
+  addon's own run-to-run spread, which for several metrics is as large as the model error.
+
+The per-scenario files have every compared metric (channels, frame types, percentiles, whispers).
 
 ## Measured scale and runtime
 
-<!-- SCALE -->
+Measured on this machine (Ryzen 9 7900, 31 GB RAM, Node 26, single thread per run; several runs
+were sharing the machine, so treat wall times as upper-ish bounds, not benchmarks).
+
+Full-fidelity engine (real Lua)
+
+| AzNet clients (VMs) | scenario | sim time | wall time | RSS | note |
+|---|---|---|---|---|---|
+| 8 | tiny-friends | 600 s | 2 s | – | |
+| 60 | single-guild | 600 s | 31-49 s | – | |
+| 120 | bnet-bridge | 900 s | ~144 s | – | |
+| 192 | raid-night | 900 s | 373 s | – | |
+| 390 | launch-day, 1,300 players | 600 s | 529 s | 1.2 GB | **largest complete Lua run** |
+| 1,020 | launch-day, 3,400 players | 20 s | 32 s (10 s boot) | 2.5 GB | boots and runs; a full 600 s run was not attempted |
+
+Lua cost grows with traffic as well as VM count (every delivered frame is a Lua call), roughly
+0.2-0.5 s of wall time per VM per 100 simulated seconds. A few hundred clients is the practical
+ceiling for routine use.
+
+Abstract engine
+
+| players | AzNet clients | scenario | sim time | wall time | RSS |
+|---|---|---|---|---|---|
+| 8 | 8 | tiny-friends | 600 s | 0.01 s | 48 MB |
+| 1,000 | 200 | large-realm | 900 s | 0.13 s | 72 MB |
+| 10,000 | 2,000 | large-realm | 900 s | 4.5 s | 371 MB |
+| 20,000 | 3,000 | multi-realm (5 realms) | 900 s | 2.5 s | 306 MB |
+| 30,000 | 6,000 | large-realm | 900 s | 23 s | 0.9 GB |
+| 100,000 | 20,000 | large-realm | 900 s | 97 s | 2.5 GB |
+| 100,000 | **100,000** | large-realm, `--adoption 1` | 600 s | **1,007 s (16.8 min)** | **16.6 GB** |
+
+The last row is the largest run made: 100,000 protocol nodes (55,100 online on average),
+93.5 million frames sent, 157 million server deliveries, 1x real time
+(`test/sim/results/large-realm.100k-adopters.summary.json`). It needs
+`node --max-old-space-size=24000`. Memory, not time, is the limit on this machine: at 100% adoption
+every client's low-priority queue backs up behind the 600 B/s token bucket (15 million frames were
+still queued at the end), and those queued frames are what fill RAM. Nothing larger was attempted.
+
+Cost grows faster than linearly in clients because guild and proximity broadcasts fan out.
+
+Trace sizes: 60-node Lua trace 0.24 MB; 5,000-node trace 1.5 MB (45,000 sampled messages);
+100,000-player trace aggregated to 1,200 clusters 1.4 MB. The viewer renders the 5,000-node trace
+and the 1,200-cluster trace in about 4-5 ms per frame (measured with `window.__step` in Chromium).
 
 ## Modelling simplifications (read before trusting a number)
 
 World
 * Yell range is a set membership ("same cell"), not geometry; cells are
-  realm-local (no sharding / cross-realm zones); YELL is faction-local.
+  realm-local and YELL is faction-local. Crowded cells are split into layers so
+  the busiest one holds about `world.cellCap` (150) players; that cap is an
+  assumption, and YELL load at large scale scales with it.
 * Whispers do not cross factions; cross-faction contact is BNet only.
 * All groups use `PARTY` / `RAID` (never `INSTANCE_CHAT`).
 * Non-adopters have sessions, guild seats, friend edges and group seats but no
