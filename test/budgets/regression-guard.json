@@ -58,9 +58,9 @@
       "tiers": [
         80
       ],
-      "min": 69,
+      "min": 68.99,
       "agg": "mean",
-      "measured": 100
+      "measured": 99.987
     },
     {
       "id": "convergence.postsPct @200",
@@ -68,9 +68,9 @@
       "tiers": [
         200
       ],
-      "min": 68.93,
+      "min": 68.95,
       "agg": "mean",
-      "measured": 99.906
+      "measured": 99.928
     },
     {
       "id": "convergence.postsPct @500",
@@ -78,9 +78,9 @@
       "tiers": [
         500
       ],
-      "min": 68.17,
+      "min": 67.59,
       "agg": "mean",
-      "measured": 98.81
+      "measured": 97.991
     },
     {
       "id": "convergence.repliesPct @20",
@@ -98,9 +98,9 @@
       "tiers": [
         80
       ],
-      "min": 69,
+      "min": 68.96,
       "agg": "mean",
-      "measured": 100
+      "measured": 99.938
     },
     {
       "id": "convergence.repliesPct @200",
@@ -108,9 +108,9 @@
       "tiers": [
         200
       ],
-      "min": 68.82,
+      "min": 68.88,
       "agg": "mean",
-      "measured": 99.746
+      "measured": 99.83
     },
     {
       "id": "convergence.repliesPct @500",
@@ -118,9 +118,9 @@
       "tiers": [
         500
       ],
-      "min": 67.67,
+      "min": 65.25,
       "agg": "mean",
-      "measured": 98.099
+      "measured": 94.643
     },
     {
       "id": "convergence.votesPct @20",
@@ -138,9 +138,9 @@
       "tiers": [
         80
       ],
-      "min": 68.98,
+      "min": 68.95,
       "agg": "mean",
-      "measured": 99.978
+      "measured": 99.931
     },
     {
       "id": "convergence.votesPct @200",
@@ -148,9 +148,9 @@
       "tiers": [
         200
       ],
-      "min": 68.56,
+      "min": 68.72,
       "agg": "mean",
-      "measured": 99.371
+      "measured": 99.598
     },
     {
       "id": "convergence.votesPct @500",
@@ -158,9 +158,9 @@
       "tiers": [
         500
       ],
-      "min": 65.5,
+      "min": 60.99,
       "agg": "mean",
-      "measured": 95.005
+      "measured": 88.563
     },
     {
       "id": "convergence.authorCertsPct @20",
@@ -178,9 +178,9 @@
       "tiers": [
         80
       ],
-      "min": 68.99,
+      "min": 68.97,
       "agg": "mean",
-      "measured": 99.989
+      "measured": 99.952
     },
     {
       "id": "convergence.authorCertsPct @200",
@@ -188,9 +188,9 @@
       "tiers": [
         200
       ],
-      "min": 68.75,
+      "min": 68.85,
       "agg": "mean",
-      "measured": 99.64
+      "measured": 99.781
     },
     {
       "id": "convergence.authorCertsPct @500",
@@ -198,9 +198,9 @@
       "tiers": [
         500
       ],
-      "min": 66.68,
+      "min": 63.46,
       "agg": "mean",
-      "measured": 96.682
+      "measured": 92.084
     },
     {
       "id": "convergence.digest.largestGroupPct @20",
@@ -218,9 +218,9 @@
       "tiers": [
         80
       ],
-      "min": 68.74,
+      "min": 68.91,
       "agg": "mean",
-      "measured": 99.625
+      "measured": 99.875
     },
     {
       "id": "convergence.digest.largestGroupPct @200",
@@ -228,9 +228,9 @@
       "tiers": [
         200
       ],
-      "min": 67,
+      "min": 66.97,
       "agg": "mean",
-      "measured": 97.15
+      "measured": 97.1
     },
     {
       "id": "convergence.digest.largestGroupPct @500",
@@ -238,9 +238,9 @@
       "tiers": [
         500
       ],
-      "min": 53.78,
+      "min": 44.12,
       "agg": "mean",
-      "measured": 78.26
+      "measured": 64.46
     },
     {
       "id": "avgClientTxBps @20",
@@ -248,9 +248,9 @@
       "tiers": [
         20
       ],
-      "max": 16.39,
+      "max": 16.48,
       "agg": "mean",
-      "measured": 11.072
+      "measured": 11.135
     },
     {
       "id": "avgClientTxBps @80",
@@ -258,9 +258,9 @@
       "tiers": [
         80
       ],
-      "max": 41.74,
+      "max": 41.36,
       "agg": "mean",
-      "measured": 30.569
+      "measured": 30.275
     },
     {
       "id": "avgClientTxBps @200",
@@ -268,9 +268,9 @@
       "tiers": [
         200
       ],
-      "max": 52.29,
+      "max": 52.74,
       "agg": "mean",
-      "measured": 38.682
+      "measured": 39.034
     },
     {
       "id": "avgClientTxBps @500",
@@ -278,9 +278,9 @@
       "tiers": [
         500
       ],
-      "max": 91.55,
+      "max": 94.15,
       "agg": "mean",
-      "measured": 68.888
+      "measured": 70.884
     },
     {
       "id": "maxClientTxBps @20",
@@ -288,9 +288,9 @@
       "tiers": [
         20
       ],
-      "max": 1724,
+      "max": 1738,
       "agg": "mean",
-      "measured": 1287.9
+      "measured": 1298.5
     },
     {
       "id": "maxClientTxBps @80",
@@ -298,9 +298,9 @@
       "tiers": [
         80
       ],
-      "max": 1957,
+      "max": 1953,
       "agg": "mean",
-      "measured": 1466.6
+      "measured": 1463.6
     },
     {
       "id": "maxClientTxBps @200",
@@ -308,9 +308,9 @@
       "tiers": [
         200
       ],
-      "max": 1959,
+      "max": 1966,
       "agg": "mean",
-      "measured": 1468.2
+      "measured": 1473.6
     },
     {
       "id": "maxClientTxBps @500",
@@ -318,9 +318,9 @@
       "tiers": [
         500
       ],
-      "max": 1974,
+      "max": 1975,
       "agg": "mean",
-      "measured": 1479.7
+      "measured": 1481.1
     },
     {
       "id": "maxClientRxBps @20",
@@ -328,9 +328,9 @@
       "tiers": [
         20
       ],
-      "max": 2551,
+      "max": 2649,
       "agg": "mean",
-      "measured": 1808.2
+      "measured": 1883.6
     },
     {
       "id": "maxClientRxBps @80",
@@ -338,9 +338,9 @@
       "tiers": [
         80
       ],
-      "max": 3929,
+      "max": 3741,
       "agg": "mean",
-      "measured": 2868.1
+      "measured": 2724.1
     },
     {
       "id": "maxClientRxBps @200",
@@ -348,9 +348,9 @@
       "tiers": [
         200
       ],
-      "max": 6476,
+      "max": 5959,
       "agg": "mean",
-      "measured": 4828
+      "measured": 4430
     },
     {
       "id": "maxClientRxBps @500",
@@ -358,9 +358,9 @@
       "tiers": [
         500
       ],
-      "max": 12000,
+      "max": 14800,
       "agg": "mean",
-      "measured": 9080.4
+      "measured": 11232
     },
     {
       "id": "perClient.txBytesPerSec.avg.p99 @20",
@@ -368,9 +368,9 @@
       "tiers": [
         20
       ],
-      "max": 54.76,
+      "max": 54.18,
       "agg": "mean",
-      "measured": 38.28
+      "measured": 37.83
     },
     {
       "id": "perClient.txBytesPerSec.avg.p99 @80",
@@ -378,9 +378,9 @@
       "tiers": [
         80
       ],
-      "max": 158.4,
+      "max": 161.7,
       "agg": "mean",
-      "measured": 118.03
+      "measured": 120.51
     },
     {
       "id": "perClient.txBytesPerSec.avg.p99 @200",
@@ -388,9 +388,9 @@
       "tiers": [
         200
       ],
-      "max": 225.2,
+      "max": 240.3,
       "agg": "mean",
-      "measured": 169.39
+      "measured": 180.98
     },
     {
       "id": "perClient.txBytesPerSec.avg.p99 @500",
@@ -398,9 +398,9 @@
       "tiers": [
         500
       ],
-      "max": 412.9,
+      "max": 419.5,
       "agg": "mean",
-      "measured": 313.74
+      "measured": 318.85
     },
     {
       "id": "perClient.txMsgsPerSec.avg.p99 @20",
@@ -408,9 +408,9 @@
       "tiers": [
         20
       ],
-      "max": 0.4734,
+      "max": 0.4756,
       "agg": "mean",
-      "measured": 0.3257
+      "measured": 0.3274
     },
     {
       "id": "perClient.txMsgsPerSec.avg.p99 @80",
@@ -418,9 +418,9 @@
       "tiers": [
         80
       ],
-      "max": 1.378,
+      "max": 1.395,
       "agg": "mean",
-      "measured": 1.0218
+      "measured": 1.0347
     },
     {
       "id": "perClient.txMsgsPerSec.avg.p99 @200",
@@ -428,9 +428,9 @@
       "tiers": [
         200
       ],
-      "max": 1.955,
+      "max": 2.074,
       "agg": "mean",
-      "measured": 1.4655
+      "measured": 1.5569
     },
     {
       "id": "perClient.txMsgsPerSec.avg.p99 @500",
@@ -438,9 +438,9 @@
       "tiers": [
         500
       ],
-      "max": 3.508,
+      "max": 3.498,
       "agg": "mean",
-      "measured": 2.66
+      "measured": 2.6524
     },
     {
       "id": "perClient.rxBytesPerSec.avg.p99 @20",
@@ -448,9 +448,9 @@
       "tiers": [
         20
       ],
-      "max": 88.63,
+      "max": 86.34,
       "agg": "mean",
-      "measured": 52.79
+      "measured": 51.03
     },
     {
       "id": "perClient.rxBytesPerSec.avg.p99 @80",
@@ -458,9 +458,9 @@
       "tiers": [
         80
       ],
-      "max": 248.6,
+      "max": 242,
       "agg": "mean",
-      "measured": 175.84
+      "measured": 170.74
     },
     {
       "id": "perClient.rxBytesPerSec.avg.p99 @200",
@@ -468,9 +468,9 @@
       "tiers": [
         200
       ],
-      "max": 463.1,
+      "max": 421.6,
       "agg": "mean",
-      "measured": 340.82
+      "measured": 308.96
     },
     {
       "id": "perClient.rxBytesPerSec.avg.p99 @500",
@@ -478,9 +478,9 @@
       "tiers": [
         500
       ],
-      "max": 827.9,
+      "max": 695.5,
       "agg": "mean",
-      "measured": 621.48
+      "measured": 519.61
     },
     {
       "id": "avgServerDeliveriesPerSec @20",
@@ -488,9 +488,9 @@
       "tiers": [
         20
       ],
-      "max": 8.611,
+      "max": 8.511,
       "agg": "mean",
-      "measured": 5.0854
+      "measured": 5.0088
     },
     {
       "id": "avgServerDeliveriesPerSec @80",
@@ -498,9 +498,9 @@
       "tiers": [
         80
       ],
-      "max": 97.8,
+      "max": 91.36,
       "agg": "mean",
-      "measured": 73.693
+      "measured": 68.741
     },
     {
       "id": "avgServerDeliveriesPerSec @200",
@@ -508,9 +508,9 @@
       "tiers": [
         200
       ],
-      "max": 434.2,
+      "max": 402.6,
       "agg": "mean",
-      "measured": 332.44
+      "measured": 308.13
     },
     {
       "id": "avgServerDeliveriesPerSec @500",
@@ -518,9 +518,9 @@
       "tiers": [
         500
       ],
-      "max": 2037,
+      "max": 1784,
       "agg": "mean",
-      "measured": 1565.4
+      "measured": 1371.1
     },
     {
       "id": "txPackets @20",
@@ -528,9 +528,9 @@
       "tiers": [
         20
       ],
-      "max": 666.6,
+      "max": 671.5,
       "agg": "mean",
-      "measured": 474.3
+      "measured": 478.1
     },
     {
       "id": "txPackets @80",
@@ -538,9 +538,9 @@
       "tiers": [
         80
       ],
-      "max": 6645,
+      "max": 6596,
       "agg": "mean",
-      "measured": 5073
+      "measured": 5035
     },
     {
       "id": "txPackets @200",
@@ -548,9 +548,9 @@
       "tiers": [
         200
       ],
-      "max": 21070,
+      "max": 21330,
       "agg": "mean",
-      "measured": 16170
+      "measured": 16372
     },
     {
       "id": "txPackets @500",
@@ -558,9 +558,9 @@
       "tiers": [
         500
       ],
-      "max": 91050,
+      "max": 93610,
       "agg": "mean",
-      "measured": 70000
+      "measured": 71969
     },
     {
       "id": "steadyState.avgClientTxBps @20",
@@ -568,9 +568,9 @@
       "tiers": [
         20
       ],
-      "max": 6.79,
+      "max": 6.972,
       "agg": "mean",
-      "measured": 1.916
+      "measured": 1.989
     },
     {
       "id": "steadyState.avgClientTxBps @80",
@@ -578,9 +578,9 @@
       "tiers": [
         80
       ],
-      "max": 14.2,
+      "max": 14.49,
       "agg": "mean",
-      "measured": 4.881
+      "measured": 4.998
     },
     {
       "id": "steadyState.avgClientTxBps @200",
@@ -588,9 +588,9 @@
       "tiers": [
         200
       ],
-      "max": 53.74,
+      "max": 52.56,
       "agg": "mean",
-      "measured": 20.695
+      "measured": 20.223
     },
     {
       "id": "steadyState.avgClientTxBps @500",
@@ -598,9 +598,9 @@
       "tiers": [
         500
       ],
-      "max": 185.5,
+      "max": 238.6,
       "agg": "mean",
-      "measured": 73.381
+      "measured": 94.645
     },
     {
       "id": "throttlesHit @20",
@@ -628,9 +628,9 @@
       "tiers": [
         200
       ],
-      "max": 43.01,
+      "max": 39.11,
       "agg": "mean",
-      "measured": 17.7
+      "measured": 14.7
     },
     {
       "id": "throttlesHit @500",
@@ -638,9 +638,9 @@
       "tiers": [
         500
       ],
-      "max": 175.9,
+      "max": 141.3,
       "agg": "mean",
-      "measured": 119.9
+      "measured": 93.3
     },
     {
       "id": "whisper.toOfflinePackets @20",
@@ -688,9 +688,9 @@
       "tiers": [
         20
       ],
-      "max": 2.201,
+      "max": 1.906,
       "agg": "mean",
-      "measured": 1.616
+      "measured": 1.389
     },
     {
       "id": "amplification.redundancy.posts.redundancyFactor.mean @80",
@@ -698,9 +698,9 @@
       "tiers": [
         80
       ],
-      "max": 2.599,
+      "max": 1.888,
       "agg": "mean",
-      "measured": 1.922
+      "measured": 1.375
     },
     {
       "id": "amplification.redundancy.posts.redundancyFactor.mean @200",
@@ -708,9 +708,9 @@
       "tiers": [
         200
       ],
-      "max": 2.874,
+      "max": 1.851,
       "agg": "mean",
-      "measured": 2.134
+      "measured": 1.347
     },
     {
       "id": "amplification.redundancy.posts.redundancyFactor.mean @500",
@@ -718,9 +718,9 @@
       "tiers": [
         500
       ],
-      "max": 3.349,
+      "max": 1.895,
       "agg": "mean",
-      "measured": 2.499
+      "measured": 1.381
     },
     {
       "id": "amplification.redundancy.replies.redundancyFactor.mean @20",
@@ -728,9 +728,9 @@
       "tiers": [
         20
       ],
-      "max": 1.832,
+      "max": 1.721,
       "agg": "mean",
-      "measured": 1.332
+      "measured": 1.247
     },
     {
       "id": "amplification.redundancy.replies.redundancyFactor.mean @80",
@@ -738,9 +738,9 @@
       "tiers": [
         80
       ],
-      "max": 2.254,
+      "max": 1.715,
       "agg": "mean",
-      "measured": 1.657
+      "measured": 1.242
     },
     {
       "id": "amplification.redundancy.replies.redundancyFactor.mean @200",
@@ -748,9 +748,9 @@
       "tiers": [
         200
       ],
-      "max": 2.567,
+      "max": 1.696,
       "agg": "mean",
-      "measured": 1.898
+      "measured": 1.228
     },
     {
       "id": "amplification.redundancy.replies.redundancyFactor.mean @500",
@@ -758,9 +758,9 @@
       "tiers": [
         500
       ],
-      "max": 2.909,
+      "max": 1.628,
       "agg": "mean",
-      "measured": 2.161
+      "measured": 1.175
     },
     {
       "id": "amplification.redundancy.votes.redundancyFactor.mean @20",
@@ -768,9 +768,9 @@
       "tiers": [
         20
       ],
-      "max": 1.648,
+      "max": 1.659,
       "agg": "mean",
-      "measured": 1.191
+      "measured": 1.199
     },
     {
       "id": "amplification.redundancy.votes.redundancyFactor.mean @80",
@@ -778,9 +778,9 @@
       "tiers": [
         80
       ],
-      "max": 1.698,
+      "max": 1.719,
       "agg": "mean",
-      "measured": 1.229
+      "measured": 1.245
     },
     {
       "id": "amplification.redundancy.votes.redundancyFactor.mean @200",
@@ -788,9 +788,9 @@
       "tiers": [
         200
       ],
-      "max": 1.703,
+      "max": 1.725,
       "agg": "mean",
-      "measured": 1.233
+      "measured": 1.25
     },
     {
       "id": "amplification.redundancy.votes.redundancyFactor.mean @500",
@@ -798,9 +798,9 @@
       "tiers": [
         500
       ],
-      "max": 1.646,
+      "max": 1.546,
       "agg": "mean",
-      "measured": 1.189
+      "measured": 1.112
     },
     {
       "id": "amplification.redundancy.certs.redundancyFactor.mean @20",
@@ -808,9 +808,9 @@
       "tiers": [
         20
       ],
-      "max": 1.784,
+      "max": 1.787,
       "agg": "mean",
-      "measured": 1.295
+      "measured": 1.298
     },
     {
       "id": "amplification.redundancy.certs.redundancyFactor.mean @80",
@@ -818,9 +818,9 @@
       "tiers": [
         80
       ],
-      "max": 1.75,
+      "max": 1.76,
       "agg": "mean",
-      "measured": 1.269
+      "measured": 1.277
     },
     {
       "id": "amplification.redundancy.certs.redundancyFactor.mean @200",
@@ -828,9 +828,9 @@
       "tiers": [
         200
       ],
-      "max": 1.745,
+      "max": 1.763,
       "agg": "mean",
-      "measured": 1.265
+      "measured": 1.279
     },
     {
       "id": "amplification.redundancy.certs.redundancyFactor.mean @500",
@@ -838,9 +838,9 @@
       "tiers": [
         500
       ],
-      "max": 1.693,
+      "max": 1.624,
       "agg": "mean",
-      "measured": 1.225
+      "measured": 1.172
     },
     {
       "id": "amplification.redundancy.posts.transmissionsPerItem.mean @20",
@@ -848,9 +848,9 @@
       "tiers": [
         20
       ],
-      "max": 18.92,
+      "max": 18.18,
       "agg": "mean",
-      "measured": 10.71
+      "measured": 10.14
     },
     {
       "id": "amplification.redundancy.posts.transmissionsPerItem.mean @80",
@@ -858,9 +858,9 @@
       "tiers": [
         80
       ],
-      "max": 50.14,
+      "max": 47.08,
       "agg": "mean",
-      "measured": 34.72
+      "measured": 32.37
     },
     {
       "id": "amplification.redundancy.posts.transmissionsPerItem.mean @200",
@@ -868,9 +868,9 @@
       "tiers": [
         200
       ],
-      "max": 88.92,
+      "max": 85.13,
       "agg": "mean",
-      "measured": 64.55
+      "measured": 61.64
     },
     {
       "id": "amplification.redundancy.posts.transmissionsPerItem.mean @500",
@@ -878,9 +878,9 @@
       "tiers": [
         500
       ],
-      "max": 214.7,
+      "max": 234.7,
       "agg": "mean",
-      "measured": 161.31
+      "measured": 176.67
     },
     {
       "id": "amplification.duplicates.duplicateRatio @20",
@@ -888,9 +888,9 @@
       "tiers": [
         20
       ],
-      "max": 0.3331,
+      "max": 0.3,
       "agg": "mean",
-      "measured": 0.23319
+      "measured": 0.20772
     },
     {
       "id": "amplification.duplicates.duplicateRatio @80",
@@ -898,9 +898,9 @@
       "tiers": [
         80
       ],
-      "max": 0.3878,
+      "max": 0.3064,
       "agg": "mean",
-      "measured": 0.27523
+      "measured": 0.21264
     },
     {
       "id": "amplification.duplicates.duplicateRatio @200",
@@ -908,9 +908,9 @@
       "tiers": [
         200
       ],
-      "max": 0.414,
+      "max": 0.3064,
       "agg": "mean",
-      "measured": 0.2954
+      "measured": 0.21258
     },
     {
       "id": "amplification.duplicates.duplicateRatio @500",
@@ -918,9 +918,9 @@
       "tiers": [
         500
       ],
-      "max": 0.4469,
+      "max": 0.3059,
       "agg": "mean",
-      "measured": 0.32069
+      "measured": 0.21224
     },
     {
       "id": "amplification.overhead.wireBytesPerContentByte @20",
@@ -928,9 +928,9 @@
       "tiers": [
         20
       ],
-      "max": 95.95,
+      "max": 96.32,
       "agg": "mean",
-      "measured": 58.42
+      "measured": 58.71
     },
     {
       "id": "amplification.overhead.wireBytesPerContentByte @80",
@@ -938,9 +938,9 @@
       "tiers": [
         80
       ],
-      "max": 273.5,
+      "max": 271,
       "agg": "mean",
-      "measured": 194.99
+      "measured": 193.11
     },
     {
       "id": "amplification.overhead.wireBytesPerContentByte @200",
@@ -948,9 +948,9 @@
       "tiers": [
         200
       ],
-      "max": 478.5,
+      "max": 482.5,
       "agg": "mean",
-      "measured": 352.66
+      "measured": 355.76
     },
     {
       "id": "amplification.overhead.wireBytesPerContentByte @500",
@@ -958,9 +958,9 @@
       "tiers": [
         500
       ],
-      "max": 1203,
+      "max": 1237,
       "agg": "mean",
-      "measured": 909.98
+      "measured": 936.41
     },
     {
       "id": "amplification.fanOut.maxDirectFanOut @20",
@@ -968,9 +968,9 @@
       "tiers": [
         20
       ],
-      "max": 21.38,
+      "max": 21.12,
       "agg": "mean",
-      "measured": 12.6
+      "measured": 12.4
     },
     {
       "id": "amplification.fanOut.maxDirectFanOut @80",
@@ -1018,9 +1018,9 @@
       "tiers": [
         80
       ],
-      "max": 34.41,
+      "max": 37.01,
       "agg": "mean",
-      "measured": 22.625
+      "measured": 24.625
     },
     {
       "id": "propagation.posts.to90pct.p50 @200",
@@ -1028,9 +1028,9 @@
       "tiers": [
         200
       ],
-      "max": 41.92,
+      "max": 41.3,
       "agg": "mean",
-      "measured": 28.4
+      "measured": 27.925
     },
     {
       "id": "propagation.posts.to90pct.p50 @500",
@@ -1038,9 +1038,9 @@
       "tiers": [
         500
       ],
-      "max": 52.48,
+      "max": 71.14,
       "agg": "mean",
-      "measured": 36.525
+      "measured": 50.875
     },
     {
       "id": "coldJoiners.catchUpAllSec.p50 @20",
@@ -1058,9 +1058,9 @@
       "tiers": [
         80
       ],
-      "max": 31.31,
+      "max": 30.62,
       "agg": "mean",
-      "measured": 20.241
+      "measured": 19.708
     },
     {
       "id": "coldJoiners.catchUpAllSec.p50 @200",
@@ -1068,9 +1068,9 @@
       "tiers": [
         200
       ],
-      "max": 50.85,
+      "max": 50.3,
       "agg": "mean",
-      "measured": 35.267
+      "measured": 34.847
     },
     {
       "id": "coldJoiners.catchUpAllSec.p50 @500",
@@ -1078,9 +1078,9 @@
       "tiers": [
         500
       ],
-      "max": 81.36,
+      "max": 81.8,
       "agg": "mean",
-      "measured": 58.742
+      "measured": 59.075
     },
     {
       "id": "micro:post.frames @20",
@@ -1088,10 +1088,10 @@
       "tiers": [
         20
       ],
-      "max": 42.17,
+      "max": 45.36,
       "agg": "mean",
-      "measured": 16.2,
-      "se": 3.99,
+      "measured": 16.8,
+      "se": 4.64,
       "seeds": 5,
       "horizonSec": 30
     },
@@ -1101,10 +1101,10 @@
       "tiers": [
         80
       ],
-      "max": 123.9,
+      "max": 185.7,
       "agg": "mean",
-      "measured": 62.2,
-      "se": 12.9,
+      "measured": 77.4,
+      "se": 24.6,
       "seeds": 5,
       "horizonSec": 30
     },
@@ -1114,10 +1114,10 @@
       "tiers": [
         200
       ],
-      "max": 195.6,
+      "max": 184.3,
       "agg": "mean",
-      "measured": 108.2,
-      "se": 19.4,
+      "measured": 87.2,
+      "se": 21.8,
       "seeds": 5,
       "horizonSec": 30
     },
@@ -1127,10 +1127,10 @@
       "tiers": [
         500
       ],
-      "max": 328,
+      "max": 458.3,
       "agg": "mean",
-      "measured": 207.2,
-      "se": 27.7,
+      "measured": 280.4,
+      "se": 42,
       "seeds": 5,
       "horizonSec": 30
     },
@@ -1140,10 +1140,10 @@
       "tiers": [
         20
       ],
-      "max": 42.17,
+      "max": 45.36,
       "agg": "mean",
-      "measured": 16.2,
-      "se": 3.99,
+      "measured": 16.8,
+      "se": 4.64,
       "seeds": 5,
       "horizonSec": 30
     },
@@ -1153,10 +1153,10 @@
       "tiers": [
         80
       ],
-      "max": 123.9,
+      "max": 185.7,
       "agg": "mean",
-      "measured": 62.4,
-      "se": 12.9,
+      "measured": 77.4,
+      "se": 24.6,
       "seeds": 5,
       "horizonSec": 30
     },
@@ -1166,10 +1166,10 @@
       "tiers": [
         200
       ],
-      "max": 199.2,
+      "max": 171.8,
       "agg": "mean",
-      "measured": 108.8,
-      "se": 20.1,
+      "measured": 79.2,
+      "se": 20.6,
       "seeds": 5,
       "horizonSec": 30
     },
@@ -1179,10 +1179,10 @@
       "tiers": [
         500
       ],
-      "max": 344.8,
+      "max": 473.6,
       "agg": "mean",
-      "measured": 208,
-      "se": 31.7,
+      "measured": 305.2,
+      "se": 39.6,
       "seeds": 5,
       "horizonSec": 30
     },
@@ -1192,10 +1192,10 @@
       "tiers": [
         20
       ],
-      "max": 40.23,
+      "max": 41.12,
       "agg": "mean",
       "measured": 14.6,
-      "se": 3.91,
+      "se": 4.13,
       "seeds": 5,
       "horizonSec": 30
     },
@@ -1205,23 +1205,10 @@
       "tiers": [
         80
       ],
-      "max": 71.28,
+      "max": 73.36,
       "agg": "mean",
-      "measured": 31.2,
-      "se": 7.52,
-      "seeds": 5,
-      "horizonSec": 30
-    },
-    {
-      "id": "micro:vote.frames @200",
-      "metric": "micro:vote.frames",
-      "tiers": [
-        200
-      ],
-      "max": 113.8,
-      "agg": "mean",
-      "measured": 53.8,
-      "se": 12.5,
+      "measured": 39,
+      "se": 6.09,
       "seeds": 5,
       "horizonSec": 30
     },
@@ -1231,10 +1218,10 @@
       "tiers": [
         500
       ],
-      "max": 271.2,
+      "max": 345.7,
       "agg": "mean",
-      "measured": 172.4,
-      "se": 22.2,
+      "measured": 223.8,
+      "se": 25.5,
       "seeds": 5,
       "horizonSec": 30
     },
@@ -1244,10 +1231,10 @@
       "tiers": [
         20
       ],
-      "max": 42.87,
+      "max": 42.38,
       "agg": "mean",
-      "measured": 17.4,
-      "se": 3.87,
+      "measured": 17.6,
+      "se": 3.7,
       "seeds": 5,
       "horizonSec": 30
     },
@@ -1257,10 +1244,10 @@
       "tiers": [
         80
       ],
-      "max": 83.37,
+      "max": 118.3,
       "agg": "mean",
-      "measured": 42,
-      "se": 7.84,
+      "measured": 47.6,
+      "se": 15.2,
       "seeds": 5,
       "horizonSec": 30
     },
@@ -1270,10 +1257,10 @@
       "tiers": [
         200
       ],
-      "max": 95.12,
+      "max": 90.02,
       "agg": "mean",
-      "measured": 50.4,
-      "se": 8.68,
+      "measured": 43.2,
+      "se": 9.21,
       "seeds": 5,
       "horizonSec": 30
     },
@@ -1283,10 +1270,10 @@
       "tiers": [
         500
       ],
-      "max": 351.1,
+      "max": 397.6,
       "agg": "mean",
-      "measured": 211.4,
-      "se": 32.4,
+      "measured": 258.4,
+      "se": 25.6,
       "seeds": 5,
       "horizonSec": 30
     },
@@ -1296,10 +1283,10 @@
       "tiers": [
         20
       ],
-      "max": 76.6,
+      "max": 76,
       "agg": "mean",
-      "measured": 44.4,
-      "se": 4.91,
+      "measured": 44,
+      "se": 4.85,
       "seeds": 5,
       "horizonSec": 75
     },
@@ -1309,10 +1296,10 @@
       "tiers": [
         80
       ],
-      "max": 218.5,
+      "max": 219.4,
       "agg": "mean",
-      "measured": 139,
-      "se": 3.27,
+      "measured": 139.6,
+      "se": 3.71,
       "seeds": 5,
       "horizonSec": 75
     },
@@ -1322,23 +1309,10 @@
       "tiers": [
         200
       ],
-      "max": 407.2,
+      "max": 358,
       "agg": "mean",
-      "measured": 264.8,
-      "se": 2.67,
-      "seeds": 5,
-      "horizonSec": 75
-    },
-    {
-      "id": "micro:coldlogin.frames @500",
-      "metric": "micro:coldlogin.frames",
-      "tiers": [
-        500
-      ],
-      "max": 904,
-      "agg": "mean",
-      "measured": 596,
-      "se": 64.1,
+      "measured": 232,
+      "se": 20.8,
       "seeds": 5,
       "horizonSec": 75
     },
@@ -1356,28 +1330,15 @@
       "horizonSec": 75
     },
     {
-      "id": "micro:offline.frames @200",
-      "metric": "micro:offline.frames",
-      "tiers": [
-        200
-      ],
-      "max": 69.19,
-      "agg": "mean",
-      "measured": 21.4,
-      "se": 9.45,
-      "seeds": 5,
-      "horizonSec": 75
-    },
-    {
       "id": "micro:syncedlogin.frames @20",
       "metric": "micro:syncedlogin.frames",
       "tiers": [
         20
       ],
-      "max": 13.6,
+      "max": 14.3,
       "agg": "mean",
-      "measured": 2.4,
-      "se": 0.245,
+      "measured": 2.8,
+      "se": 0.374,
       "seeds": 5,
       "horizonSec": 30
     },
@@ -1424,48 +1385,75 @@
   ],
   "notGuarded": [
     {
+      "id": "micro:vote.frames @200",
+      "metric": "micro:vote.frames",
+      "tier": 200,
+      "reason": "not distinguishable from 0: 42.6 ± 23.8 [-4.0..122.0] over 5 seeds",
+      "mean": 42.6,
+      "se": 23.8,
+      "seeds": 5
+    },
+    {
+      "id": "micro:coldlogin.frames @500",
+      "metric": "micro:coldlogin.frames",
+      "tier": 500,
+      "reason": "not distinguishable from 0: -91.0 ± 428.0 [-1,788.0..494.0] over 5 seeds",
+      "mean": -91,
+      "se": 428,
+      "seeds": 5
+    },
+    {
       "id": "micro:offline.frames @80",
       "metric": "micro:offline.frames",
       "tier": 80,
-      "reason": "not distinguishable from 0: 5.0 ± 4.1 [0.0..21.0] over 5 seeds",
-      "mean": 5,
-      "se": 4.07,
+      "reason": "not distinguishable from 0: 4.6 ± 4.1 [0.0..21.0] over 5 seeds",
+      "mean": 4.6,
+      "se": 4.12,
+      "seeds": 5
+    },
+    {
+      "id": "micro:offline.frames @200",
+      "metric": "micro:offline.frames",
+      "tier": 200,
+      "reason": "not distinguishable from 0: 12.6 ± 16.1 [-36.0..54.0] over 5 seeds",
+      "mean": 12.6,
+      "se": 16.1,
       "seeds": 5
     },
     {
       "id": "micro:offline.frames @500",
       "metric": "micro:offline.frames",
       "tier": 500,
-      "reason": "not distinguishable from 0: 241.6 ± 137.7 [5.0..716.0] over 5 seeds",
-      "mean": 241.6,
-      "se": 138,
+      "reason": "not distinguishable from 0: -346.8 ± 395.2 [-1,914.0..208.0] over 5 seeds",
+      "mean": -346.8,
+      "se": 395,
       "seeds": 5
     },
     {
       "id": "micro:syncedlogin.frames @80",
       "metric": "micro:syncedlogin.frames",
       "tier": 80,
-      "reason": "not distinguishable from 0: 17.0 ± 11.8 [2.0..63.0] over 5 seeds",
-      "mean": 17,
-      "se": 11.8,
+      "reason": "not distinguishable from 0: 10.0 ± 7.0 [3.0..38.0] over 5 seeds",
+      "mean": 10,
+      "se": 7,
       "seeds": 5
     },
     {
       "id": "micro:syncedlogin.frames @200",
       "metric": "micro:syncedlogin.frames",
       "tier": 200,
-      "reason": "not distinguishable from 0: 16.6 ± 12.6 [3.0..67.0] over 5 seeds",
-      "mean": 16.6,
-      "se": 12.6,
+      "reason": "not distinguishable from 0: 35.0 ± 19.6 [3.0..91.0] over 5 seeds",
+      "mean": 35,
+      "se": 19.6,
       "seeds": 5
     },
     {
       "id": "micro:syncedlogin.frames @500",
       "metric": "micro:syncedlogin.frames",
       "tier": 500,
-      "reason": "not distinguishable from 0: 63.8 ± 48.3 [-74.0..215.0] over 5 seeds",
-      "mean": 63.8,
-      "se": 48.3,
+      "reason": "not distinguishable from 0: 55.8 ± 26.5 [1.0..146.0] over 5 seeds",
+      "mean": 55.8,
+      "se": 26.5,
       "seeds": 5
     }
   ]
