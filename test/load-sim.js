@@ -167,6 +167,26 @@ function aggregateLuaProfile(dumps, everyInstructions) {
   };
 }
 
+// Micro-scenarios: network-wide traffic from the injection on, in MICRO_BIN_SEC bins, so run-sims.js can take the
+// test-minus-control difference over a window (T, T + horizon] instead of over the whole run. Bin k covers the
+// per-second slots [T + k*bin, T + (k+1)*bin) (slot s = traffic sent in simulated second [s, s+1) of the run; the
+// event fires in slot T, so nothing it causes lands earlier). `before` is the traffic in slots [0, T): a test run
+// and its control must agree on it exactly, since they are bit-identical until the injection.
+const MICRO_BIN_SEC = 5;
+function microSeries(m, micro, durationSec) {
+  const from = Math.floor(micro.injectAtSec);
+  const end = Math.ceil(durationSec);
+  const sum = (arr, a, b) => { let s = 0; for (let i = a; i < b; i++) s += arr[i]; return s; };
+  const pick = (a, b) => ({ frames: sum(m.secTxPkts, a, b), bytes: sum(m.secTxBytes, a, b),
+                            deliveries: sum(m.secDeliveries, a, b), deliveredBytes: sum(m.secDeliveredBytes, a, b) });
+  const after = { binSec: MICRO_BIN_SEC, fromSec: from, frames: [], bytes: [], deliveries: [], deliveredBytes: [] };
+  for (let a = from; a < end; a += MICRO_BIN_SEC) {
+    const v = pick(a, Math.min(end, a + MICRO_BIN_SEC));
+    for (const k of Object.keys(v)) after[k].push(v[k]);
+  }
+  return { before: pick(0, from), after };
+}
+
 async function runScenario(cfg, runOpts = {}) {
   const { label, numPlayers, durationSec } = cfg;
   const opts = {
@@ -281,7 +301,7 @@ async function runScenario(cfg, runOpts = {}) {
     rng: opts.rng,
     crypto: opts.crypto,
     clientLimitsMode: opts.clientLimits,
-    micro: world.micro ? { ...world.micro, servedByPeers: fin.metrics.microServedByPeers } : null,
+    micro: world.micro ? { ...world.micro, servedByPeers: fin.metrics.microServedByPeers, ...microSeries(fin.metrics, world.micro, durationSec) } : null,
     luaProfile: fin.luaProfile ? aggregateLuaProfile(fin.luaProfile, Number(opts.luaProfile) || 1000) : undefined,
     ...result,
   };
