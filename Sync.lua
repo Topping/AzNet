@@ -726,11 +726,11 @@ local function sendEnvelopeTo(peer, env, peerHasKey, allowOverflow, frameCap, vi
         return 0, true
     end
     if needCert then
-        Wire.Enqueue(Wire.EncodeCert(needCert), chan, target, Wire.PRI_LOW, "K_" .. env.kid)
+        Wire.Enqueue(Wire.EncodeCert(needCert), chan, target, Wire.PRI_LOW, "K_" .. env.kid, true)
         notePeerCert(peer, env.kid)
         if viaGuild then state.certSentAt[certChanKey("GUILD", nil, env.kid)] = A.MonoTime() end
     end
-    Wire.Enqueue(eLine, chan, target, Wire.PRI_LOW, env.id)
+    Wire.Enqueue(eLine, chan, target, Wire.PRI_LOW, env.id, true)
     return totalFrames, false
 end
 
@@ -849,6 +849,7 @@ local function handlePayload(line, chan, sender)
 
         if digest == myDigest then
             peer.inSync = true
+            if chan == "WHISPER" or chan == "BNET" then Wire.DropServeTo(Y.PeerChannel(sender)) end
             if state.servingPeers[sender] or state.catchUpChosen[sender] then clearCatchUp() end
             state.slottedSync[sender] = nil
             state.peerFollowUp[sender] = nil
@@ -913,6 +914,8 @@ local function handlePayload(line, chan, sender)
                 Y.TouchPeer(sender, nil, chan, peerDigest, nil)
                 return
             end
+        else
+            Wire.DropServeTo(Y.PeerChannel(sender))
         end
         local sIdxS, sBitsS = string.match(shard, "^(%d+)%.(%d+)$")
         local sIdx, sBits = tonumber(sIdxS), tonumber(sBitsS)

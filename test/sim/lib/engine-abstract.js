@@ -117,6 +117,8 @@ class AbstractEngine {
     this.RATE = P.rateBytesPerSec != null ? P.rateBytesPerSec : 160;
     this.BURST = P.burstBytes != null ? P.burstBytes : 600;
     this.MSG_OVERHEAD = 40; this.MSG_BURST = 3; this.MSG_PER_SEC = 0.19; this.WH_TARGETS = 5;
+    this.LOW_TTL_UNICAST = 30; this.LOW_TTL_BCAST = 60;   // Wire.LOW_TTL_*
+    this._now = 0;
 
     const n = this.n = world.nAdopters;
     const f64 = (fill) => { const a = new Float64Array(n); if (fill !== undefined) a.fill(fill); return a; };
@@ -163,7 +165,7 @@ class AbstractEngine {
     this.bucketOf = new Int32Array(n).fill(-1); this.bucketPos = new Int32Array(n);
     this.stepIdx = 0;
     this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, rejectedCached: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, sSkippedStale: 0, sFollowUpTried: 0, sFollowUpSent: 0, sDeferredTried: 0, sDeferredSent: 0, sShardWalkTried: 0, sShardWalkSent: 0, sServingRefused: 0, catchUps: 0, servingChosen: 0, beaconReplies: 0, guildRelayed: 0, guildRelayCancelled: 0, bloomFalsePositives: 0, dropped: 0, throttled: 0,
-      unreachableDropped: 0, sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sResponseSent: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
+      unreachableDropped: 0, expired: 0, superseded: 0, sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sResponseSent: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
     this.warnedCap = false;
   }
 
@@ -270,6 +272,7 @@ class AbstractEngine {
     const limit = 250;                       // Wire.MAX_FRAME (Battle.net frames too)
     e.nf = e.len <= limit ? 1 : Math.ceil(e.len / 215);
     e.sent = 0;
+    e.at = this._now;                    // Wire entry.at (phase 3: LOW entries expire)
     Q[pri].push(e);
     this.qn[s]++;
     if (!this.isActive[s]) { this.isActive[s] = 1; this.active.push(s); }
@@ -319,6 +322,12 @@ class AbstractEngine {
     this.tokLast[s] = now;
     const wt = this.whTargets[s];
     if (wt) for (const [t, at] of wt) if (now - at >= 60) wt.delete(t);
+    // Wire's expireLow: unsent sync entries that waited too long are stale.
+    { const q = Q[PRI_LOW];
+      for (let k = q.length - 1; k >= 0; k--) {
+        const x = q[k], ttl = x.c === CH.WHISPER || x.c === CH.BNET ? this.LOW_TTL_UNICAST : this.LOW_TTL_BCAST;
+        if (x.sent === 0 && now - x.at > ttl) { q.splice(k, 1); this.qn[s]--; this._unkey(s, x); this.st.expired++; }
+      } }
     if (this.world.combat[p]) return;            // Wire: nothing goes out in lockdown, own posts included (phase 3)
     const maxPri = PRI_LOW;
     const inst = !!this.world.instance[p];
@@ -359,6 +368,19 @@ class AbstractEngine {
     if (w.charFriends[p].includes(dest)) return true;
     const g = w.groupOf[p];
     return g >= 0 && w.groupOf[dest] === g;
+  }
+
+  // Wire.DropServeTo(PeerChannel(peer)): drop the unsent serve entries (item / cert batch) queued for a peer.
+  _dropServeTo(s, peer) {
+    const Q = this.q[s];
+    if (!Q || !this.qn[s]) return;
+    for (let pri = PRI_NORMAL; pri <= PRI_LOW; pri++) {
+      const q = Q[pri];
+      for (let k = q.length - 1; k >= 0; k--) {
+        const x = q[k];
+        if (x.serve && x.sent === 0 && x.to === peer && (x.c === CH.WHISPER || x.c === CH.BNET)) { q.splice(k, 1); this.qn[s]--; this._unkey(s, x); this.st.superseded++; }
+      }
+    }
   }
 
   // Wire's msgBudgetOk / spendMsgBudget.
@@ -784,6 +806,7 @@ class AbstractEngine {
         // Pinning the announced key counts as the cert being sent on a broadcast channel: cancel our queued copy.
         if (!unicast) this._cancelEcho(rs, K_CERT, sp, chan);
         if (e.d1 === this.h1[rs] && e.d2 === this.h2[rs]) {
+          if (unicast) this._dropServeTo(rs, sp);
           if (this._isServing(rs, sp)) this._clearCatchUp(rs);
           this._slotDel(rs, sp);
           this._fuDel(rs, sp);
@@ -844,7 +867,7 @@ class AbstractEngine {
         if (viaG) {
           if (chan !== CH.GUILD || e.addr !== r) { const pr = this._peek(rs, sp); if (pr) { pr.d1 = e.d1; pr.d2 = e.d2; pr.hasD = true; } return; }
           rec = this._rec(rs, sp); rec.t = now; rec.ch = chan; rec.off = 0;
-        }
+        } else this._dropServeTo(rs, sp);
         rec.d1 = e.d1; rec.d2 = e.d2; rec.hasD = true; rec.lastIn = now;
         this._slotDel(rs, sp);
         if (e.d1 === this.h1[rs] && e.d2 === this.h2[rs]) {
@@ -1167,13 +1190,13 @@ class AbstractEngine {
     if (frames > frameCap) return -1;
     if (needCert) {
       this.st.sAnswerCerts++;
-      const k = this._certEntry(a);
+      const k = this._certEntry(a); k.serve = true;
       if (viaG) { k.c = CH.GUILD; k.to = -1; this._enqueue(rs, PRI_LOW, k); this._guildCertMark(rs, r, a, now); }
       else this._toPeer(rs, r, sp, k, PRI_LOW);
       this._notePeerCert(rec, a);
     }
     this.st.sAnswerEnvs++;
-    const en = this._envEntry(item);
+    const en = this._envEntry(item); en.serve = true;
     if (viaG) { en.c = CH.GUILD; en.to = -1; this._enqueue(rs, PRI_LOW, en); }
     else this._toPeer(rs, r, sp, en, PRI_LOW);
     return frames;
@@ -1346,6 +1369,7 @@ class AbstractEngine {
   }
 
   publish(a, actor, target, t) {
+    this._now = t;
     const s = this.world.slot[actor];
     const item = this._newItem(a, actor, target, t);
     this.m.gain(actor, item, t);
@@ -1402,6 +1426,7 @@ class AbstractEngine {
 
   // -------------------------------------------------------------------- step
   step(t) {
+    this._now = t;
     const w = this.world;
     // 1. deliver what was sent during the previous step
     const batch = this.pend; this.pend = [];

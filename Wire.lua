@@ -35,6 +35,8 @@ W.MSG_OVERHEAD = 40          -- ChatThrottleLib's per-message overhead, charged 
 W.MSG_BURST = 3              -- per message class (broadcast chat types / whispers)
 W.MSG_PER_SEC = 0.19         -- 3 + 0.19 * 60 < 15 messages in any minute, < 5 in any 10 s
 W.WHISPER_TARGETS_PER_MIN = 5
+W.LOW_TTL_UNICAST = 30       -- an unsent LOW (sync) entry for WHISPER / BNET is stale after this many seconds
+W.LOW_TTL_BCAST = 60         -- ... and for a broadcast channel
 W.INBOUND_WINDOW = 10        -- seconds
 W.INBOUND_MAX_BYTES = 8000   -- max 8 KB / 10s accepted from any single peer
 
@@ -45,7 +47,7 @@ W.PRI_LOW = 3
 W.stats = {
     framesSent = 0, bytesSent = 0, framesRecv = 0, bytesRecv = 0,
     throttledOut = 0, droppedInFlood = 0, droppedSecret = 0,
-    chunksReassembled = 0, suppressedEcho = 0, sendErrors = 0, unreachableDropped = 0,
+    chunksReassembled = 0, suppressedEcho = 0, sendErrors = 0, unreachableDropped = 0, expired = 0, superseded = 0,
 }
 
 local queues = { [1] = {}, [2] = {}, [3] = {} }
@@ -126,7 +128,8 @@ function W.FrameCount(payload, chatType)
     return floor((#payload + W.CHUNK_SLICE - 1) / W.CHUNK_SLICE)
 end
 
-function W.Enqueue(payload, chatType, target, priority, dedupKey)
+-- serve: the entry answers a peer's summary or request (an item or cert batch); see W.DropServeTo.
+function W.Enqueue(payload, chatType, target, priority, dedupKey, serve)
     if not A.DB().cfg.enabled then return false, "disabled" end
     if type(payload) ~= "string" or payload == "" then return false, "empty" end
     priority = priority or W.PRI_NORMAL
@@ -138,7 +141,8 @@ function W.Enqueue(payload, chatType, target, priority, dedupKey)
     local frames, err = splitFrames(payload, limit)
     if not frames then return false, err end
     local q = queues[priority] or queues[W.PRI_NORMAL]
-    local entry = { frames = frames, idx = 1, chatType = chatType, target = target, key = key, dedupKey = dedupKey }
+    local entry = { frames = frames, idx = 1, chatType = chatType, target = target, key = key, dedupKey = dedupKey,
+        at = A.MonoTime(), serve = serve }
     q[#q + 1] = entry
     if key then queuedByKey[key] = entry end
     return true
@@ -156,6 +160,36 @@ function W.CancelEcho(dedupKey, chan)
                 remove(q, i)
                 W.stats.suppressedEcho = W.stats.suppressedEcho + 1
             end
+        end
+    end
+end
+
+-- A fresh summary from a peer supersedes the batch still queued for it (the new answer is computed from the newer
+-- Bloom), and a peer that announces our digest needs nothing: drop the unsent serve entries for (chatType, target).
+function W.DropServeTo(chatType, target)
+    for p = W.PRI_NORMAL, W.PRI_LOW do
+        local q = queues[p]
+        for i = #q, 1, -1 do
+            local it = q[i]
+            if it.serve and it.idx == 1 and it.chatType == chatType and it.target == target then
+                if it.key then queuedByKey[it.key] = nil end
+                remove(q, i)
+                W.stats.superseded = W.stats.superseded + 1
+            end
+        end
+    end
+end
+
+-- Sync traffic that waited too long is stale (the peer got it elsewhere, or asks again with a newer summary).
+local function expireLow(now)
+    local q = queues[W.PRI_LOW]
+    for i = #q, 1, -1 do
+        local it = q[i]
+        local ttl = (it.chatType == "WHISPER" or it.chatType == "BNET") and W.LOW_TTL_UNICAST or W.LOW_TTL_BCAST
+        if it.idx == 1 and it.at and now - it.at > ttl then
+            if it.key then queuedByKey[it.key] = nil end
+            remove(q, i)
+            W.stats.expired = W.stats.expired + 1
         end
     end
 end
@@ -262,6 +296,7 @@ function W.Flush(now)
     W.DrainDeferred()
     now = now or A.MonoTime()
     refillBucket(now)
+    expireLow(now)
     -- Nothing at all goes out in lockdown (12.0 refuses addon comms during an encounter, result 11): our own
     -- posts wait in the HIGH queue too and leave first once it ends.
     if A.InLockdown() then return end
