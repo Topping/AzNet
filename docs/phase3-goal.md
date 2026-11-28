@@ -13,16 +13,20 @@ Phase 3 changes the protocol until the same harness says **go**.
 
 ## The goal
 
-**The launch gate passes on the addon at the end of the phase:**
+**The launch gate passes on a committed state of the addon:**
 
 ```
-node test/sim/run.js -s entangled-realm --set engine=lua --sweep adoption.rate=0.01,0.05,0.1,0.15 --seeds 3 --check test/budgets/targets.json
-node test/sim/run.js -s entangled-realm --sweep adoption.rate=0.2,0.5,1 --seeds 3 --check test/budgets/targets.json
-node test/sim/run.js --profile standard --check test/budgets/targets.json
+npm run gate        # = node test/gate.js, about 30 min on 24 cores
 ```
 
-All three exit 0, the `-low` and `-high` friend-degree presets pass too, and the result is written up as a
-new `test/baselines/viability-<commit>.md` that supersedes the `fd5e957` one.
+It must print `GATE: PASS (exit 0)` as its last line. [`test/gate.js`](../test/gate.js) runs, in order:
+unit and sim tests, the abstract-vs-Lua calibration gate, the adoption ladder on real Lua (1-15%) and on the
+abstract engine (20-100%), the 5- and 25-friends-online variants, the realm sim's standard profile against
+`targets.json`, and load-sim's full profile against the regression guard (the profile the guard is
+generated from). It prints a fixed digest (one
+line per step, the plateau numbers against their limits, the adoption exponents, the real-Lua ladder) and
+keeps the full logs and JSON in `test/gate-out/`. The result is then written up as a new
+`test/baselines/viability-<commit>.md` that supersedes the `fd5e957` one.
 
 ### What "pass" means, against where we are
 
@@ -41,7 +45,7 @@ Limits are from [`test/budgets/targets.json`](../test/budgets/targets.json).
 | | R3 / R4 TX bytes per client, p99 / mean | <= 200 / 50 B/s | 272 / 95 |
 | | R5 / R5b whispers per second over 60 s, p99 (all / bridges) | <= 0.25 | 4.24 / 4.37 |
 | | R6 / R6b distinct whisper targets per minute, p99 | <= 6 | 11.3 / 12.3 |
-| **Scaling** | S8 / S8b / S8c per-client cost exponent against adoption | <= 0.15 | 0.84 / 0.72 / 0.73 |
+| **Scaling** | S8 / S8b / S8c per-client cost exponent against adoption, 20-100% (as the gate measures) | <= 0.15 | 0.38 / 0.34 / 0.22 (over 1-100%: 0.84 / 0.72 / 0.73) |
 | | S1 per-client cost exponent against realm size | <= 0.15 | ~0.21 |
 | **Events** | S6 frames per online client for one post / reply / vote | <= 2 | 2.5 / 2.7 / 2.5 |
 | | S7 / S7b idle frames per client per 5 min / idle trend | <= 1 / <= 1 | 6.8 / 2.2 (rising) |
@@ -75,19 +79,35 @@ These are leads, not a prescribed design:
   in the same change, and `node test/sim/run.js --calibrate-all` must keep passing its gate. The abstract
   engine is the only way to measure adoption above 15%, and phase 2 showed what happens when it drifts.
 * Each change is its own commit, so a regression can be reverted alone.
-* Regression guard: `node test/run-sims.js --profile standard --check test/budgets/regression-guard.json`
-  stays green, or the guard is regenerated deliberately in its own commit with the reason.
-* Turnaround stays a requirement: the quick profiles run in well under a minute.
+* Regression guard: `node test/run-sims.js --profile full --check test/budgets/regression-guard.json` (part
+  of the gate) stays green, or the guard is regenerated deliberately in its own commit with the reason. A
+  protocol change that improves things will often trip it in the "better" direction too (minimums such as
+  convergence are guarded, maximums with headroom): regenerate it then, and say so.
+* Turnaround stays a requirement: the simulators' quick profiles run in well under a minute.
 
 ## Working loop
 
 1. Measure first: break down the traffic at the 50-100% plateau by frame type, channel and trigger, and find
    what produces the throttle results, the offline whispers and the 5 KB busiest seconds.
 2. Make one change at a time, in the addon Lua and the abstract engine together.
-3. `node test/sim/run.js --profile quick --check test/budgets/targets.json` and
-   `node test/run-sims.js --profile quick --check test/budgets/regression-guard.json` for every change.
-4. Re-run the adoption ladder (commands above) for changes that move the plateau.
-5. Commit each change with its before and after numbers.
+3. `npm run gate:quick` for every change (about 4 min, set by the unit tests; the simulator part takes well
+   under a minute). Its digest is the before/after record.
+4. `npm run gate` for changes that move the plateau, and before calling the phase done.
+5. Commit each change with its before and after numbers, copied from the digests.
+
+**Keeping the orchestrating context small.** Never read simulator output directly in the main
+conversation: the gate's digest is the pass/fail record, and the full logs and JSON stay in `test/gate-out/`.
+Questions that need the detail ("which frame types make up the whispers at 100% adoption?", "what changed
+between these two runs?") go to the `sim-analyst` sub-agent (`.claude/agents/sim-analyst.md`, a cheaper
+model), which reads the output and returns a short report with its numbers and commands.
+
+### Running it unattended
+
+In a fresh Claude Code session in this repo, in auto mode:
+
+```
+/goal Work through docs/phase3-goal.md until the launch gate passes. Done when, on a committed state, the transcript shows the full digest of `npm run gate` ending in "GATE: PASS (exit 0)", and a new test/baselines/viability-<commit>.md is committed. Rules: never edit test/budgets/targets.json or test/loadsim/client-limits.json to make a check pass; port every Lua protocol change to test/sim/lib/engine-abstract.js in the same commit; one commit per change, with before/after digest numbers in the message; regenerate test/budgets/regression-guard.json only in its own commit with the reason; use `npm run gate:quick` per change and the sim-analyst sub-agent for any analysis of simulator output, never reading that output yourself; never push. Start by having sim-analyst break down what causes the whispers, throttle results and peak seconds at 50-100% adoption. Stop and report where things stand after 30 turns, or after three changes in a row that don't reduce whispers or throttle results at 100% adoption.
+```
 
 ## Open questions
 

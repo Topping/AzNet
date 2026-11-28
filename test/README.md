@@ -16,6 +16,7 @@ node test/run-sims.js --profile quick      # load-sim smoke for the dev loop (~2
 | `load-sim.js` | discrete-event load simulator, one process, one or more tiers |
 | `run-sims.js` | parallel runner: tiers x seeds x micro-scenarios, summary tables, scaling, budget check |
 | `loadsim/` | simulator internals: `world.js` (topology, schedule, micro-scenarios), `partition.js` (VMs, step phases, raw measurements), `report.js` (derived metrics), `runtime-*.js` (Lua runtimes), `worker.js`, `lua-shims.js`, `scenarios.js` |
+| `gate.js` | the phase-3 launch gate in one command (`npm run gate`, `npm run gate:quick`): runs the tests, calibration, adoption ladders and both simulators' budget checks, keeps the full output in `gate-out/` and prints a short digest ending in `GATE: PASS` / `GATE: FAIL` (see `docs/phase3-goal.md`) |
 | `harness-env.js` | where the addon Lua, fengari and `wow-mock.lua` are loaded from |
 | `budgets/` | `targets.json` (where the protocol must get to) and `regression-guard.json` (no worse than the baseline) |
 | `baselines/` | reference results: the `.md` summaries are committed; the raw `.json` beside them is written locally by the commands under [Baselines](#baselines) and is gitignored |

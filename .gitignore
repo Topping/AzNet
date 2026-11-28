@@ -12,3 +12,4 @@ test/baselines/*.json
 test/sim/results/*.json
 tools/viz/demo/*.trace.js
 tools/viz/demo/*.trace.json
+test/gate-out/
