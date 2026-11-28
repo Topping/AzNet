@@ -68,11 +68,11 @@
       "source": "self-imposed"
     },
     {
-      "id": "H5 certs converged",
-      "metric": "convergence.certsPct",
+      "id": "H5 author certs converged",
+      "metric": "convergence.authorCertsPct",
       "min": 99,
       "hard": true,
-      "rationale": "Certs are part of the digest; unless they converge the digests never match and sync never stops.",
+      "rationale": "Every peer must hold the cert of every key that authored a stored envelope (a cert is only ever needed to verify an envelope). The certs of players who never published anything are not content: convergence.certsPct, which counts those too, is reported but is not a target - spreading every cert to every client costs N certs x N clients for nothing and cannot converge beyond Store.MAX_CERTS.",
       "source": "self-imposed"
     },
     {

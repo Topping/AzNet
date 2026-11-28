@@ -208,8 +208,10 @@ All of it is in the JSON of every run; `run-sims.js` aggregates mean [min..max] 
   60 s / 10 s window; p50 / p99 / max across clients. `distinctWhisperTargetsPerMinute` likewise.
 
 **Convergence at the end** (`convergence`) - read from every online client's saved variables
-- `postsPct`, `repliesPct`, `votesPct` (newest version of each vote), `certsPct`, `authorCertsPct` (certs of
-  players who authored something), `allEnvelopesPct`, `playersWithEverythingPct`.
+- `postsPct`, `repliesPct`, `votesPct` (newest version of each vote), `authorCertsPct` (certs of keys that
+  authored a stored envelope - the certs anybody needs; this is the budgeted one), `certsPct` (every cert of
+  every player, including players who never published; informational), `allEnvelopesPct`,
+  `playersWithEverythingPct`.
 - `digest.allEqual` / `distinct` / `largestGroupPct` - do all online peers advertise the same store digest?
   The digest covers envelopes **and** certs.
 
@@ -285,7 +287,7 @@ budget is violated ("not measured" rows - e.g. micro budgets without `--micro` -
 | H2 whispers to offline targets | 0 (hard) | prints an error line and returns TargetOffline (12.0.0) |
 | H3 sends during lockdown | 0 (hard) | 12.0 chat-messaging lockdown; only meaningful with `--lockdown` |
 | H4 frames over 255 bytes | 0 (hard) | `SendAddonMessage` limit |
-| H5 posts / replies / votes / certs converged | >= 99% each (hard) | product promise; certs are part of the digest |
+| H5 posts / replies / votes / author certs converged | >= 99% each (hard) | product promise; a cert is needed only to verify an envelope |
 | H6 one digest among online peers | 100% (hard) | otherwise anti-entropy never stops (Trickle, RFC 6206) |
 | H7 busiest client second incl. 40 B/message | <= 800 B (hard) | no published disconnect threshold; ChatThrottleLib norm (800 B/s, 40 B overhead) |
 | R1 non-whisper msgs, busiest 60 s, p99 client | <= 0.25 msg/s | 25% of the regeneration rate of the active profile (1 msg/s) |

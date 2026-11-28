@@ -146,44 +146,44 @@
       "measured": 55.748
     },
     {
-      "id": "convergence.certsPct @20",
-      "metric": "convergence.certsPct",
+      "id": "convergence.authorCertsPct @20",
+      "metric": "convergence.authorCertsPct",
       "tiers": [
         20
       ],
-      "min": 52.43,
+      "min": 66.88,
       "agg": "mean",
-      "measured": 76.325
+      "measured": 96.976
     },
     {
-      "id": "convergence.certsPct @80",
-      "metric": "convergence.certsPct",
+      "id": "convergence.authorCertsPct @80",
+      "metric": "convergence.authorCertsPct",
       "tiers": [
         80
       ],
-      "min": 46.58,
+      "min": 68.98,
       "agg": "mean",
-      "measured": 67.967
+      "measured": 99.977
     },
     {
-      "id": "convergence.certsPct @200",
-      "metric": "convergence.certsPct",
+      "id": "convergence.authorCertsPct @200",
+      "metric": "convergence.authorCertsPct",
       "tiers": [
         200
       ],
-      "min": 33.19,
+      "min": 62.66,
       "agg": "mean",
-      "measured": 48.844
+      "measured": 90.948
     },
     {
-      "id": "convergence.certsPct @500",
-      "metric": "convergence.certsPct",
+      "id": "convergence.authorCertsPct @500",
+      "metric": "convergence.authorCertsPct",
       "tiers": [
         500
       ],
-      "min": 17.85,
+      "min": 43.68,
       "agg": "mean",
-      "measured": 26.935
+      "measured": 63.835
     },
     {
       "id": "convergence.digest.largestGroupPct @20",

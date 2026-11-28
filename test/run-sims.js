@@ -310,7 +310,8 @@ const COLUMNS_CONV = [
   ['posts %', r => r.convergence.postsPct, 1],
   ['replies %', r => r.convergence.repliesPct, 1],
   ['votes %', r => r.convergence.votesPct, 1],
-  ['certs %', r => r.convergence.certsPct, 1],
+  ['author certs %', r => r.convergence.authorCertsPct, 1],
+  ['all certs %', r => r.convergence.certsPct, 1],
   ['has all %', r => r.convergence.playersWithEverythingPct, 1],
   ['digests', r => r.convergence.digest.distinct, 0],
   ['largest digest grp %', r => r.convergence.digest.largestGroupPct, 1],
@@ -609,7 +610,7 @@ function renderCheck(chk, markdown) {
 const GUARDED = [
   // [metric, direction, absolute slack]
   ['convergence.postsPct', 'min', 1], ['convergence.repliesPct', 'min', 1], ['convergence.votesPct', 'min', 1],
-  ['convergence.certsPct', 'min', 1], ['convergence.digest.largestGroupPct', 'min', 1],
+  ['convergence.authorCertsPct', 'min', 1], ['convergence.digest.largestGroupPct', 'min', 1],
   ['avgClientTxBps', 'max', 2], ['maxClientTxBps', 'max', 50], ['maxClientRxBps', 'max', 200],
   ['perClient.txBytesPerSec.avg.p99', 'max', 5], ['perClient.txMsgsPerSec.avg.p99', 'max', 0.05],
   ['perClient.rxBytesPerSec.avg.p99', 'max', 20], ['avgServerDeliveriesPerSec', 'max', 2], ['txPackets', 'max', 50],
