@@ -26,7 +26,8 @@ const { CH } = require('./world');
 const { TAG } = require('./metrics');
 const { substream } = require('./rng');
 
-const K_ENV = 1, K_CERT = 2, K_BEACON = 3, K_BEACON_BN = 4, K_BEACON_FR = 5, K_SYNC = 6, K_PROBE = 7;
+// Wire dedup-key kinds (kT < 16): ENV = env.id, CERT = K_<kid>, SYNC = SQ_<peer>, SYNC_A = SA_<peer>, BREP = BREP_<peer>.
+const K_ENV = 1, K_CERT = 2, K_BEACON = 3, K_BEACON_BN = 4, K_BEACON_FR = 5, K_SYNC = 6, K_PROBE = 7, K_SYNC_A = 8, K_BREP = 9;
 const PRI_HIGH = 0, PRI_NORMAL = 1, PRI_LOW = 2;
 
 const DEFAULT_CAL = {
@@ -134,7 +135,7 @@ class AbstractEngine {
     this.bucketOf = new Int32Array(n).fill(-1); this.bucketPos = new Int32Array(n);
     this.stepIdx = 0;
     this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, rejectedCached: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, bloomFalsePositives: 0, dropped: 0, throttled: 0,
-      sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sReciprocalTried: 0, sReciprocalSent: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
+      sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sResponseSent: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
     this.warnedCap = false;
   }
 
@@ -214,7 +215,7 @@ class AbstractEngine {
       // Dedup-key index (Wire's queuedByKey) plus a per-(key, channel) count for echo cancellation.
       let ks = this.qk[s];
       if (!ks) { ks = this.qk[s] = new Set(); this.qk2[s] = new Map(); }
-      const ck = (e.kR * 8 + e.kT) * 8 + e.c, fk = ck * 2097152 + (e.to + 1);
+      const ck = (e.kR * 16 + e.kT) * 8 + e.c, fk = ck * 2097152 + (e.to + 1);
       if (ks.has(fk)) return true;
       ks.add(fk);
       const k2 = this.qk2[s];
@@ -231,7 +232,7 @@ class AbstractEngine {
 
   _unkey(s, e) {
     if (!e.kT) return;
-    const ck = (e.kR * 8 + e.kT) * 8 + e.c;
+    const ck = (e.kR * 16 + e.kT) * 8 + e.c;
     this.qk[s].delete(ck * 2097152 + (e.to + 1));
     const k2 = this.qk2[s], c = k2.get(ck);
     if (c > 1) k2.set(ck, c - 1); else k2.delete(ck);
@@ -241,7 +242,7 @@ class AbstractEngine {
     const Q = this.q[s];
     if (!Q || !this.qn[s]) return;
     const k2 = this.qk2[s];
-    if (!k2 || !k2.has((kR * 8 + kT) * 8 + chan)) return;
+    if (!k2 || !k2.has((kR * 16 + kT) * 8 + chan)) return;
     for (let p = PRI_NORMAL; p <= PRI_LOW; p++) {
       const q = Q[p];
       for (let k = q.length - 1; k >= 0; k--) {
@@ -424,12 +425,17 @@ class AbstractEngine {
     if (hasHint) { rec.sd1 = d1; rec.sd2 = d2; rec.hasSd = true; }
     const sl = this.slots[s];
     if (sl) sl.delete(peer);
-    const { snap, n } = this._snapshot(s, now);
     this.st.sSent++;
-    return this._toPeer(s, p, peer, {
-      tag: TAG.S, len: this.cal.S, kT: K_SYNC, kR: peer, snap,
+    return this._toPeer(s, p, peer, this._summary(s, peer, 'Q', now), PRI_LOW);
+  }
+
+  // Y.MakeSummary: S \t Q|A \t digest \t shard \t salt:bloom (9af45e8). Q = request, A = the response to a Q.
+  _summary(s, peer, kind, now) {
+    const { snap, n } = this._snapshot(s, now);
+    return {
+      tag: TAG.S, len: this.cal.S, kT: kind === 'A' ? K_SYNC_A : K_SYNC, kR: peer, kind, snap,
       d1: this.h1[s], d2: this.h2[s], cnt: this.envCount[s], n, at: now,
-    }, PRI_LOW);
+    };
   }
 
   _beaconFriends(s, p, max, now) {
@@ -507,8 +513,13 @@ class AbstractEngine {
         const sl = this.slots[rs];
         if (sl) sl.delete(sp);
         if (e.d1 === this.h1[rs] && e.d2 === this.h2[rs]) return;
-        this._answerSummary(rs, r, sp, ss, e, now);
-        this._sendSyncSummary(rs, r, sp, e.d1, e.d2, true, now, 'sReciprocal');
+        const subset = this._answerSummary(rs, r, sp, ss, e, now);
+        // Termination: only a request is answered with a summary, once, queued behind the envelopes, and only if
+        // the requester may hold something we lack. A response is never answered.
+        if (e.kind === 'Q' && !subset) {
+          this.st.sResponseSent++;
+          this._toPeer(rs, r, sp, this._summary(rs, sp, 'A', now), PRI_LOW);
+        }
         return;
       }
       case TAG.W: {
@@ -696,7 +707,16 @@ class AbstractEngine {
       }
     }
     this.st.sAnswered++;
-    if (!cands.length) return;
+    // MissingForBloom's 4th result (9af45e8): our digest minus every missing envelope. Equal to the requester's
+    // digest <=> its store is a subset of ours, so it has nothing to send us.
+    let c1 = this.h1[rs], c2 = this.h2[rs];
+    for (let k = 0; k < cands.length; k++) {
+      const it = cands[k];
+      c1 = (c1 - AbstractEngine.mix(it * 2 + 1)) | 0;
+      c2 = (c2 - AbstractEngine.mix(it * 2654435761 + 97)) | 0;
+    }
+    const subset = c1 === e.d1 && c2 === e.d2;
+    if (!cands.length) return subset;
     if (cands.length > 24) {
       // retentionPriority without trust/score terms: kind bonus + timestamp, newest first.
       const pr = (i) => (items[i].kind === 'P' ? 7200 : items[i].kind === 'R' ? 3600 : 0) + items[i].t;
@@ -705,6 +725,7 @@ class AbstractEngine {
     }
     const rec = this._rec(rs, sp);
     for (const item of cands) this._sendEnvelopeTo(rs, r, sp, rec, item, snap, fpItems);
+    return subset;
   }
 
   // Sync's sendEnvelopeTo (fb309e0): the cert goes first only if the peer cannot be shown to hold it - it is
