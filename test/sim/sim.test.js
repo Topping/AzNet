@@ -72,6 +72,22 @@ test('client rules: the addon has no YELL transport under any profile; the bucke
   assert.ok(forever.limits.unverified.length > 0, 'unverified assumptions are reported');
 });
 
+test('calibration gate: tolerance is the loosest of rel, k x Lua sd and abs; the gated set is data', () => {
+  const { gateCheck, toleranceFor, loadGate } = require('./lib/calibrate');
+  const t = { rel: 0.1, k: 3, abs: 0 };
+  assert.equal(gateCheck(t, 100, 109, 0).pass, true);
+  assert.equal(gateCheck(t, 100, 111, 0).pass, false);
+  const bySd = gateCheck(t, 100, 111, 5);              // 3 x 5 = 15 > 10
+  assert.equal(bySd.pass, true); assert.equal(bySd.by, 'sd');
+  assert.equal(gateCheck({ rel: 0.02, k: 3, abs: 0.01 }, 0, 0.005, null).pass, true);
+  const gate = loadGate();
+  for (const k of ['conv.posts', 'conv.votes', 'conv.certs', 'cold.p50', 'tx.avg', 'tx.p99', 'rx.avg', 'rx.p99',
+    'B/s', 'S/s', 'W/s', 'K/s', 'E/s', 'amp.deliv/needed', 'throttled']) {
+    assert.ok(toleranceFor(gate, 'single-guild', k), `${k} is gated`);
+  }
+  assert.equal(toleranceFor(gate, 'single-guild', 'srv.peak/s'), null);
+});
+
 test('amplification accounting is consistent and budgets are scored', () => {
   const s = runSim(loadScenario('single-guild', { engine: 'abstract' })).summary;
   const a = s.amplification;
