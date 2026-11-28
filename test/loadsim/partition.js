@@ -272,7 +272,7 @@ class Partition {
       p.fullBytes = rt.bytes(p.full);
       const vm = rt.newVM(p, fns);
       p.vm = vm;
-      vm.exec(lualib.preamble(p, opts.rng), '=exec');
+      vm.exec(lualib.preamble(p, opts.rng, opts.legacyGroupRouting), '=exec');
       for (const src of opts.sources) {
         if (opts.crypto !== 'real' && src.name === '@AzNet/Crypto.lua') {
           vm.exec(lualib.FAST_CRYPTO, '@AzNet/FastSimCrypto.lua');
@@ -361,7 +361,8 @@ class Partition {
     const bytes = text.length;
     const si = Math.floor(this.simTime) - this.startSec;
 
-    // Server-side throttle model: observe (and count) only - the send still goes through.
+    // Server-side throttle model: by default observe (and count) only - the send still goes through.
+    // With enforceThrottle the send is refused with AddonMessageThrottle (3) like the live API does.
     const now = this.simTime;
     let tokens = Math.min(THROTTLE.burst, this.throttleTokens[p.idx] + (now - this.throttleAt[p.idx]) * THROTTLE.perSec);
     this.throttleAt[p.idx] = now;
@@ -370,6 +371,10 @@ class Partition {
     } else {
       m.throttlesHit++;
       m.nodeThrottled[p.idx]++;
+      if (this.opts.enforceThrottle) {
+        this.throttleTokens[p.idx] = tokens;
+        return a.retInt(3);
+      }
     }
     this.throttleTokens[p.idx] = tokens;
 
@@ -381,7 +386,8 @@ class Partition {
       recipients = this.guildBuckets.get(p.guild) || [];
     } else if (chatType === 'YELL') {
       recipients = this.zoneBuckets.get(`${p.faction}:${p.zone}`) || [];
-    } else if (chatType === 'PARTY' || chatType === 'RAID') {
+    } else if (chatType === 'PARTY' || chatType === 'RAID' || (chatType === 'INSTANCE_CHAT' && !this.opts.legacyGroupRouting)) {
+      // the group channels all reach the members of the sender's group (the only group kind simulated)
       if (!p.party) return this.undelivered(a, 'noParty', type, bytes);
       recipients = this.world.parties.get(p.party).filter(x => x.online);
     } else if (chatType === 'WHISPER') {

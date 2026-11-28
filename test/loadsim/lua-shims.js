@@ -2,7 +2,7 @@
 // Lua source the harness injects into every simulated client VM (kept free of backslash escapes on purpose).
 
 // Minimal WoW frame/event runtime + API shims for one player. Runs before the addon files are loaded.
-function preamble(p, rngMode) {
+function preamble(p, rngMode, legacyGroupRouting) {
   const rngSetup = rngMode === 'shared'
     // Legacy: the runtime's own math.random. In fengari its state is module-global, i.e. ONE stream shared
     // by every VM of the process (re-seeded by each VM's creation; the last player's seed wins).
@@ -36,7 +36,12 @@ function preamble(p, rngMode) {
       function GetRealmName() return "Forever" end
       function IsInGuild() return ${p.guild ? 'true' : 'false'} end
       function IsInRaid() return false end
-      function IsInGroup() return ${p.party ? 'true' : 'false'} end
+      -- IsInGroup(LE_PARTY_CATEGORY_INSTANCE = 2) asks "in an instance (LFG/BG) group?": simulated parties are
+      -- ordinary home parties, so the addon must pick PARTY, not INSTANCE_CHAT.
+      function IsInGroup(category)
+        ${legacyGroupRouting ? '' : 'if category == 2 then return false end'}
+        return ${p.party ? 'true' : 'false'}
+      end
       function IsInInstance() return false end
       function InCombatLockdown() return false end
       function issecretvalue() return false end

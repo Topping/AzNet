@@ -162,6 +162,8 @@ async function runScenario(cfg, runOpts = {}) {
     runtime: resolveRuntime(runOpts.rng === 'shared' && (!runOpts.runtime || runOpts.runtime === 'auto') ? 'fengari' : runOpts.runtime),
     rng: runOpts.rng || 'per-vm',
     crypto: runOpts.crypto || 'fast',
+    enforceThrottle: !!runOpts.enforceThrottle,
+    legacyGroupRouting: !!runOpts.legacyGroupRouting,
     luaProfile: runOpts.luaProfile || 0,
   };
 
@@ -263,6 +265,10 @@ async function runScenario(cfg, runOpts = {}) {
 //   node test/load-sim.js --json               print the JSON result array on stdout (human log goes to stderr;
 //                                              no file is written unless --out is also given)
 //   node test/load-sim.js --steady-window S    length of the steady-state window at the end of the run (default 30)
+//   node test/load-sim.js --crypto real        load the real Crypto.lua (pure-Lua SHA-256 + Schnorr) instead of the
+//                                              host-native stub; same as --real-crypto. Slow: meant for tiers 20/80.
+//   node test/load-sim.js --enforce-throttle   refuse sends beyond the modelled server throttle (default: count only)
+//   node test/load-sim.js --legacy-group-routing   pre-fix behaviour: party members pick INSTANCE_CHAT, which reaches nobody
 //   node test/load-sim.js --lua-profile[=N]    sample the addon's Lua every N VM instructions (default 1000)
 //   node test/load-sim.js --rng per-vm|shared  per-vm (default): every client has its own math.random stream seeded
 //                                              from (--seed, player index). shared: the pre-phase-2 behaviour -
@@ -274,7 +280,8 @@ async function runScenario(cfg, runOpts = {}) {
 // ---------------------------------------------------------------------------------------------
 function parseArgs(argv) {
   const opts = { tiers: null, seed: null, duration: null, out: null, json: false, help: false, luaProfile: 0,
-                 runtime: 'auto', rng: 'per-vm', workers: 1, steadyWindow: 30 };
+                 runtime: 'auto', rng: 'per-vm', workers: 1, steadyWindow: 30,
+                 crypto: 'fast', enforceThrottle: false, legacyGroupRouting: false };
   const need = (i, flag) => {
     if (i >= argv.length) throw new Error(`${flag} needs a value`);
     return argv[i];
@@ -301,6 +308,15 @@ function parseArgs(argv) {
     } else if (a === '--workers') {
       opts.workers = Number(val());
       if (!Number.isInteger(opts.workers) || opts.workers < 1) throw new Error('--workers expects an integer >= 1');
+    } else if (a === '--crypto') {
+      opts.crypto = val();
+      if (!['fast', 'real'].includes(opts.crypto)) throw new Error('--crypto expects fast or real');
+    } else if (a === '--real-crypto') {
+      opts.crypto = 'real';
+    } else if (a === '--enforce-throttle') {
+      opts.enforceThrottle = true;
+    } else if (a === '--legacy-group-routing') {
+      opts.legacyGroupRouting = true;
     } else if (a === '--steady-window') {
       opts.steadyWindow = Number(val());
       if (!(opts.steadyWindow > 0)) throw new Error('--steady-window expects seconds > 0');
@@ -321,7 +337,8 @@ function parseArgs(argv) {
 }
 
 const USAGE = 'usage: node test/load-sim.js [--tier 20,80,200,500] [--seed N] [--duration S] [--out file] [--json]\n' +
-              '                             [--rng per-vm|shared] [--runtime auto|wasmoon|fengari] [--workers N] [--steady-window S] [--lua-profile[=N]]';
+              '                             [--rng per-vm|shared] [--runtime auto|wasmoon|fengari] [--workers N] [--steady-window S]\n' +
+              '                             [--crypto fast|real] [--enforce-throttle] [--legacy-group-routing] [--lua-profile[=N]]';
 
 function selectScenarios(opts) {
   let list = SCENARIOS;
@@ -402,7 +419,8 @@ async function main(argv) {
     const t0 = Date.now();
     const cpu0 = process.cpuUsage();
     const r = await runScenario(sc, { luaProfile: opts.luaProfile, runtime: opts.runtime, rng: opts.rng, workers: opts.workers,
-                                         steadyWindow: opts.steadyWindow });
+                                         steadyWindow: opts.steadyWindow, crypto: opts.crypto,
+                                         enforceThrottle: opts.enforceThrottle, legacyGroupRouting: opts.legacyGroupRouting });
     r.wallSec = ((Date.now() - t0) / 1000).toFixed(1);
     const cpu = process.cpuUsage(cpu0);
     r.seed = sc.seed || 42;
