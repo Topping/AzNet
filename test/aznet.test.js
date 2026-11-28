@@ -418,3 +418,44 @@ test('3. Open-Source Adversarial Suite: Forgery, Key-Shadowing, Unauthorized Del
   `);
   assert.equal(bob.json(`AzNet.Wire.stats.droppedSecret`), 1, '12.1 secret addon message safely ignored');
 });
+
+test('4. Vote-update reconciliation: a changed vote (same slot id, newer ts) is found by Bloom anti-entropy', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: 'Vanguard' });
+  const bob = bus.addNode('Bob', { guild: 'Vanguard' });
+
+  const postId = alice.exec(`
+    local p = AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "Vote on this", body = "Up or down?" })
+    AzNet.Vote(p.id, 1)
+    return p.id
+  `);
+  bus.tickAll(15, 0.25);
+  assert.equal(bob.json(`AzNet.GetScore(${JSON.stringify(postId)})`).up, 1, 'Bob holds the +1 vote');
+
+  // Bob misses the live broadcast of Alice's vote change: he now holds the OLDER version of the same vote slot.
+  bob.online = false;
+  alice.exec(`AzNet.Vote(${JSON.stringify(postId)}, -1)`);
+  bus.tickAll(15, 0.25);
+  bob.online = true;
+  assert.equal(bob.json(`AzNet.GetScore(${JSON.stringify(postId)})`).up, 1, 'Bob still holds the old +1 vote');
+  assert.equal(alice.json(`AzNet.GetScore(${JSON.stringify(postId)})`).down, 1, 'Alice holds the new -1 vote');
+
+  // Store level: Bob's Bloom summary must not claim Alice's newer version (the slot id is unchanged).
+  const bobBloom = bob.exec(`return AzNet.Crypto.BloomEncode(AzNet.Store.BuildBloom("t1"))`);
+  const missing = alice.json(`(function()
+    local out = {}
+    for _, it in ipairs(AzNet.Store.MissingForBloom(AzNet.Crypto.BloomDecode(${JSON.stringify(bobBloom)}), 24)) do
+      if it.kind == "E" then out[#out + 1] = it.env.kind .. ":" .. tostring(it.env.data and it.env.data.val) end
+    end
+    return out
+  end)()`);
+  assert.deepEqual(missing, ['V:-1'], 'the newer vote version is missing from a peer that holds the older one');
+
+  // End to end: one manual sync repairs it.
+  bob.exec(`AzNet.SyncNow()`);
+  bus.tickAll(40, 0.25);
+  const bobScore = bob.json(`AzNet.GetScore(${JSON.stringify(postId)})`);
+  assert.equal(bobScore.down, 1, 'Bob received the changed vote through anti-entropy');
+  assert.equal(bobScore.up, 0);
+  assert.equal(bob.exec(`return (AzNet.Store.Digest())`), alice.exec(`return (AzNet.Store.Digest())`), 'digests agree afterwards');
+});

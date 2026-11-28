@@ -85,6 +85,13 @@ function S.MakeEnvId(kind, author, kid, ts, bodyWire)
     return Crypto.HashId(S.EnvStem(kind, author, kid, ts, bodyWire), 12)
 end
 
+-- Version key of a stored envelope: what the digest hashes and what Bloom summaries are keyed on. A vote keeps
+-- its slot id when the voter changes it (only ts moves), so the id alone cannot tell two versions apart.
+local function itemKey(id, ts)
+    return id .. ":" .. string.format("%.0f", ts or 0)
+end
+S.ItemKey = itemKey
+
 local function recomputeDigest()
     -- Order-independent rolling XOR over first 4 bytes of SHA-256(id .. ts) for all stored items
     local rdb = A.RealmDB()
@@ -93,7 +100,7 @@ local function recomputeDigest()
     for id, e in pairs(rdb.envs) do
         n = n + 1
         if (e.ts or 0) > maxTs then maxTs = e.ts end
-        local h = Crypto.SHA256Raw(id .. ":" .. tostring(e.ts or 0))
+        local h = Crypto.SHA256Raw(itemKey(id, e.ts))
         local b1, b2, b3, b4 = string.byte(h, 1, 4)
         -- Simple modular sum/mix that is 100% commutative (order-independent across peers!)
         x1 = (x1 + b1 * 257 + b3) % 65521
@@ -816,7 +823,7 @@ function S.MissingForBloom(bf, maxItems)
     local now = A.Now()
     local cands = {}
     for id, e in pairs(rdb.envs) do
-        if not S.IsMuted(e.author, e.kid) and not Crypto.BloomHas(bf, id) then
+        if not S.IsMuted(e.author, e.kid) and not Crypto.BloomHas(bf, itemKey(id, e.ts)) then
             cands[#cands + 1] = e
         end
     end
@@ -841,7 +848,7 @@ function S.BuildBloom(salt)
     ensureIndex()
     local bf = Crypto.BloomNew(salt)
     local rdb = A.RealmDB()
-    for id in pairs(rdb.envs) do Crypto.BloomAdd(bf, id) end
+    for id, e in pairs(rdb.envs) do Crypto.BloomAdd(bf, itemKey(id, e.ts)) end
     for _, c in pairs(rdb.certs) do Crypto.BloomAdd(bf, "K_" .. c.kid) end
     return bf
 end
