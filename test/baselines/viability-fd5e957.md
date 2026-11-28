@@ -58,6 +58,32 @@ At 100% adoption, per run: 926,677 throttle results (about 93 per client online)
 offline players. Item redundancy is fine everywhere (1.3x per item, duplicate ratio 0.22): the protocol does
 not waste copies of content; the volume is sync and control traffic.
 
+## Low adoption: topology or protocol?
+
+Spread of each post, split by where the reader sits, against what the graph links at the end of the run
+(online AzNet users only; links = guild, character friends, same-realm Battle.net friends, current
+party/raid). Posts published in the first 300 s, so each had at least 600 s to spread. Seed 1.
+
+| adoption | engine | largest linked group | own guild | other guilds | guildless | of users linked to the author |
+|---|---|---|---|---|---|---|
+| 1% | abstract | 5.8% (81 groups) | 100% | 0.3% | 0.7% | 83% |
+| 5% | abstract | 52.9% | 91.7% | 6.7% | 2.2% | 14.6% |
+| 5% | lua | 52.9% | 97.2% | 9.0% | 3.7% | 19.7% |
+| 10% | abstract | 90.5% | 95.0% | 37.0% | 19.7% | 50.3% |
+| 10% | lua | 90.5% | 100% | 54.6% | 31.7% | 71.3% |
+| 20% | abstract | 97.9% | 98.2% | 93.3% | 76.4% | 96.4% |
+
+* **1% is topology.** 57 of 104 online users have no other AzNet guildmate online, 0.23 AzNet friends
+  online each, and only 2 of 200 adopters shared a party with another AzNet user during the run.
+* **5-10% is the protocol.** Guild chat works (92-100% inside the author's guild), and half (5%) to nine
+  tenths (10%) of online users are linked, but posts reach only 15-20% (5%) and 50-71% (10%) of the users
+  linked to their author: crossing a guild boundary through a friend or a party is what fails or is slow.
+* **Caveats.** "Linked" is a snapshot of who is online at the end, so it overstates what is linked at any
+  one moment. The run is 15 minutes: parties that form over a whole evening, and slow multi-hop spread,
+  are not covered. A long low-adoption run (hours, abstract engine) would measure the eventual reach.
+* At 1% adoption, 3,001 of the 3,050 WHISPER + BNet frames went to friends who are offline or don't run
+  AzNet (5%: 13,877 of 17,846).
+
 ## What does and does not drive the cost
 
 * **Friend degree barely matters at the plateau.** 100% adoption: TX p99 273 / 272 / 299 B/s and whispers
