@@ -1,0 +1,161 @@
+'use strict';
+// Lua source the harness injects into every simulated client VM (kept free of backslash escapes on purpose).
+
+// Minimal WoW frame/event runtime + API shims for one player. Runs before the addon files are loaded.
+function preamble(p, rngMode) {
+  const rngSetup = rngMode === 'shared'
+    // Legacy: the runtime's own math.random. In fengari its state is module-global, i.e. ONE stream shared
+    // by every VM of the process (re-seeded by each VM's creation; the last player's seed wins).
+    ? `math.randomseed(${10000 + p.idx * 7919})`
+    // Default: an independent host RNG stream per client, seeded from (--seed, player index). Identical in
+    // every Lua runtime and independent of how players are partitioned across worker threads.
+    : `do
+        local hostRand, floor = __hostRand, math.floor
+        math.random = function(m, n)
+          local r = hostRand()
+          if m == nil then return r end
+          if n == nil then m, n = 1, m end
+          return floor(r * (n - m + 1)) + m
+        end
+        math.randomseed = function() end
+      end`;
+  return `
+      ${rngSetup}
+      __frames = {}
+      function CreateFrame()
+        local f = { __events = {}, __scripts = {} }
+        function f:SetScript(k, fn) self.__scripts[k] = fn end
+        function f:RegisterEvent(e) self.__events[e] = true end
+        __frames[#__frames + 1] = f
+        return f
+      end
+      DEFAULT_CHAT_FRAME = { AddMessage = function() end }
+      SlashCmdList = {}
+      BNET_CLIENT_WOW = "WoW"
+      function UnitName(u) if u == "player" or u == nil then return ${JSON.stringify(p.name)} end return nil end
+      function GetRealmName() return "Forever" end
+      function IsInGuild() return ${p.guild ? 'true' : 'false'} end
+      function IsInRaid() return false end
+      function IsInGroup() return ${p.party ? 'true' : 'false'} end
+      function IsInInstance() return false end
+      function InCombatLockdown() return false end
+      function issecretvalue() return false end
+      function debugprofilestop() return 0 end
+      C_ChatInfo = {
+        RegisterAddonMessagePrefix = function() return true end,
+        SendAddonMessage = function(pr, tx, ch, tg) return __hostSendAddon(pr, tx, ch or "GUILD", tg or "") end,
+      }
+      C_BattleNet = {
+        GetFriendAccountInfo = function(i)
+          local gid, name, realm = __hostBNetFriend(i)
+          if not gid then return nil end
+          return { gameAccountInfo = { gameAccountID = gid, characterName = name, realmName = realm, clientProgram = "WoW", isOnline = true } }
+        end,
+        GetFriendNumGameAccounts = function() return 0 end,
+        GetGameAccountInfoByID = function(id)
+          local gid, name, realm = __hostBNetById(id)
+          if not gid then return nil end
+          return { gameAccountID = gid, characterName = name, realmName = realm, clientProgram = "WoW", isOnline = true }
+        end,
+        SendGameData = BNSendGameData,
+      }
+      C_FriendList = {
+        ShowFriends = function() end,
+        GetNumFriends = __hostNumFriends,
+        GetFriendInfoByIndex = function(i)
+          local full, connected = __hostFriendByIdx(i)
+          if not full then return nil end
+          return { name = full, connected = connected, mobile = false }
+        end,
+      }
+      function __fire(ev, a1, a2, a3, a4)
+        for i = 1, #__frames do
+          local f = __frames[i]
+          if f.__events[ev] and f.__scripts.OnEvent then f.__scripts.OnEvent(f, ev, a1, a2, a3, a4) end
+        end
+      end
+      function __tick(dt)
+        for i = 1, #__frames do
+          local fn = __frames[i].__scripts.OnUpdate
+          if fn then fn(__frames[i], dt) end
+        end
+      end
+    `;
+}
+
+// Replacement for Crypto.lua in fast mode (default). The real file's 480-entry pure-Lua precompute and
+// Schnorr math are skipped; hashes, "signatures" (keyed hashes), PoW and Bloom filters run natively in the
+// host with IDENTICAL wire sizes: 32-char pubkey, 43-char sig, 8-char kid, real 6-bit PoW, 1024-bit Bloom.
+const FAST_CRYPTO = `
+          local A = AzNet
+          local C = {}
+          A.Crypto = C
+          local sha, hashB64 = __hostSHA256, __hostHashB64
+          C.SHA256Raw = sha
+          function C.SHA256Hex(m) return __hostSHA256Hex(tostring(m or "")) end
+          function C.HashId(m, n) return hashB64(tostring(m or ""), 32, n or 12) end
+          function C.KeyId(pub) return hashB64("AzNet-KID-v1:" .. pub, 32, 8) end
+          function C.PubFromPriv(priv)
+            local pub = hashB64("SimPub:" .. priv, 24, 32)
+            return pub, C.KeyId(pub)
+          end
+          function C.GenerateKeyPair(extra)
+            local priv = hashB64("SimPriv:" .. A.PlayerFullName() .. ":" .. tostring(extra), 16, 22)
+            local pub, kid = C.PubFromPriv(priv)
+            return priv, pub, kid
+          end
+          function C.ValidatePubKey(pub) return type(pub) == "string" and #pub == 32 end
+          function C.Sign(priv, pub, msg)
+            local expectedPub = C.PubFromPriv(priv)
+            if expectedPub ~= pub then return nil end
+            return hashB64("SimSig:" .. pub .. ":" .. tostring(msg), 32, 43)
+          end
+          function C.Verify(pub, msg, sig)
+            if not C.ValidatePubKey(pub) or type(sig) ~= "string" or #sig ~= 43 then return false end
+            return sig == hashB64("SimSig:" .. pub .. ":" .. tostring(msg), 32, 43)
+          end
+          function C.MintPoW(stem, bits) return __hostPowMint(stem, bits or 6) end
+          function C.VerifyPoW(stem, tok, bits) return __hostPowCheck(stem, tostring(tok), bits or 6) end
+          local EMPTY = string.rep(string.char(0), 128)
+          function C.BloomNew(salt) return { salt = tostring(salt or "0"), raw = EMPTY } end
+          function C.BloomAdd(bf, id) bf.raw = __hostBloomAdd(bf.raw, bf.salt, tostring(id)) end
+          function C.BloomHas(bf, id) return __hostBloomHas(bf.raw, bf.salt, tostring(id)) end
+          function C.BloomEncode(bf) return bf.salt .. ":" .. __hostB64(bf.raw) end
+          function C.BloomDecode(str)
+            local salt, b64 = tostring(str or ""):match("^([%w_%-]+):([%w_%-]+)$")
+            -- 128 raw bytes <=> exactly 171 base64 chars (same accept/reject set as B64Decode + length check)
+            if not b64 or #b64 ~= 171 then return nil end
+            return { salt = salt, raw = __hostB64Dec(b64) }
+          end
+        `;
+
+// Sampling profiler for the addon's own Lua: a count hook every N VM instructions records the running
+// function (self) and every distinct function on the stack (inclusive). Observes only - no RNG, no state.
+function luaProfiler(everyInstructions) {
+  return `
+        local self, incl, names = {}, {}, {}
+        __luaprof = { self = self, incl = incl, names = names, n = 0 }
+        local getinfo = debug.getinfo
+        debug.sethook(function()
+          local P = __luaprof
+          P.n = P.n + 1
+          local seen = {}
+          for lvl = 2, 16 do
+            local i = getinfo(lvl, "Sn")
+            if not i then break end
+            local k = i.short_src .. ":" .. i.linedefined
+            if not names[k] and i.name then names[k] = i.name end
+            if lvl == 2 then self[k] = (self[k] or 0) + 1 end
+            if not seen[k] then seen[k] = true; incl[k] = (incl[k] or 0) + 1 end
+          end
+        end, "", ${Number(everyInstructions) || 1000})
+        function __luaprofDump()
+          local out = { tostring(__luaprof.n) }
+          local TAB, NL = string.char(9), string.char(10)
+          for k, v in pairs(incl) do out[#out + 1] = k .. TAB .. (names[k] or "?") .. TAB .. (self[k] or 0) .. TAB .. v end
+          return table.concat(out, NL)
+        end
+      `;
+}
+
+module.exports = { preamble, FAST_CRYPTO, luaProfiler };
