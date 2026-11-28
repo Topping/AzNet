@@ -43,13 +43,16 @@ function loadCalibration() {
   return { ...DEFAULT_CAL };
 }
 
-// Sliding 300 s "who spoke on this channel" tracker (Sync.lua's chanPeers), shared by all listeners.
+// Sliding "who spoke on this channel" tracker, shared by all listeners: Sync.lua's chanPeers (300 s) and the
+// known online peers last heard on the channel that crowdSize also counts (621840d: 600 s, PEER_ONLINE_TTL).
 class ChanStat {
   constructor() {
     this.map = new Map();               // sender slot -> last time
-    this.ring = new Int32Array(32);     // senders per 10 s bucket
-    this.epoch = new Int32Array(32).fill(-1);
+    this.ring = new Int32Array(64);     // senders per 10 s bucket
+    this.epoch = new Int32Array(64).fill(-1);
     this.last = [];                     // most recent distinct senders [slot, at]
+    this.certK = new Map();             // author -> last time its cert (K) was heard on the channel
+    this.certB = new Map();             // sender -> last time its beacon (pinning its key) was heard
   }
   note(slot, now) {
     const old = this.map.get(slot);
@@ -57,7 +60,7 @@ class ChanStat {
       const ob = Math.floor(old / 10), oi = ob & 31;
       if (this.epoch[oi] === ob && this.ring[oi] > 0) this.ring[oi]--;
     }
-    const nb = Math.floor(now / 10), ni = nb & 31;
+    const nb = Math.floor(now / 10), ni = nb & 63;
     if (this.epoch[ni] !== nb) { this.epoch[ni] = nb; this.ring[ni] = 0; }
     this.ring[ni]++;
     this.map.set(slot, now);
@@ -65,19 +68,19 @@ class ChanStat {
     for (let k = 0; k < L.length; k++) if (L[k][0] === slot) { L.splice(k, 1); break; }
     L.push([slot, now]);
     if (L.length > 4) L.shift();
-    if (this.map.size > 4096 && this.map.size > 8 * this.count(now - 300, now)) {
-      for (const [k, at] of this.map) if (now - at > 300) this.map.delete(k);
+    if (this.map.size > 4096 && this.map.size > 8 * this.count(now - 600, now, 600)) {
+      for (const [k, at] of this.map) if (now - at > 600) this.map.delete(k);
     }
   }
-  count(since, now) {
-    const lo = Math.floor(Math.max(since, now - 300) / 10), hi = Math.floor(now / 10);
+  count(since, now, win = 300) {
+    const lo = Math.floor(Math.max(since, now - win) / 10), hi = Math.floor(now / 10);
     let n = 0;
-    for (let b = Math.max(lo, hi - 30); b <= hi; b++) { const i = b & 31; if (this.epoch[i] === b) n += this.ring[i]; }
+    for (let b = Math.max(lo, hi - win / 10); b <= hi; b++) { const i = b & 63; if (this.epoch[i] === b) n += this.ring[i]; }
     return n;
   }
-  heard(slot, since, now) {
+  heard(slot, since, now, win = 300) {
     const at = this.map.get(slot);
-    return at !== undefined && at >= since && now - at <= 300;
+    return at !== undefined && at >= since && now - at <= win;
   }
 }
 
@@ -114,6 +117,11 @@ class AbstractEngine {
     this.h1 = new Int32Array(n); this.h2 = new Int32Array(n);
     this.envCount = new Int32Array(n);
     this.annD1 = new Int32Array(n); this.annD2 = new Int32Array(n); this.annHas = new Uint8Array(n); this.annCnt = new Int32Array(n);
+    this.catchUpUntil = f64(NaN);          // newcomer catch-up latched until (621840d)
+    this.serving = new Array(n).fill(null); // slot -> Map peer -> { startedAt, untilAt }: peers serving our catch-up
+    this.chosen = new Array(n).fill(null);  // slot -> Set of peers chosen during the catch-up window
+    this.relay = new Array(n).fill(null);   // slot -> Map item -> due time: pending echo-cancelled guild relays
+    this.relayCert = new Array(n).fill(null); // slot -> Map author -> last K sent on GUILD by the guild relay
     this.fu = new Array(n).fill(null);     // slot -> Map peer -> pending follow-up request (Sync peerFollowUp)
     this.cursor = new Int32Array(n);
     this.q = new Array(n).fill(null);
@@ -141,7 +149,7 @@ class AbstractEngine {
     this.buckets = Array.from({ length: this.ticksEvery }, () => []);
     this.bucketOf = new Int32Array(n).fill(-1); this.bucketPos = new Int32Array(n);
     this.stepIdx = 0;
-    this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, rejectedCached: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, sSkippedStale: 0, sFollowUpTried: 0, sFollowUpSent: 0, sDeferredTried: 0, sDeferredSent: 0, sShardWalkTried: 0, sShardWalkSent: 0, bloomFalsePositives: 0, dropped: 0, throttled: 0,
+    this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, rejectedCached: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, sSkippedStale: 0, sFollowUpTried: 0, sFollowUpSent: 0, sDeferredTried: 0, sDeferredSent: 0, sShardWalkTried: 0, sShardWalkSent: 0, sServingRefused: 0, catchUps: 0, servingChosen: 0, beaconReplies: 0, guildRelayed: 0, guildRelayCancelled: 0, bloomFalsePositives: 0, dropped: 0, throttled: 0,
       sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sResponseSent: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
     this.warnedCap = false;
   }
@@ -172,7 +180,7 @@ class AbstractEngine {
     let r = m.get(peer);
     if (!r) {
       r = { t: -Infinity, d1: 0, d2: 0, hasD: false, cnt: -1, ch: CH.WHISPER, off: 0, syncAt: -999, sd1: 0, sd2: 0, hasSd: false,
-        stM1: 0, stM2: 0, stP1: 0, stP2: 0, stTries: 0, stUntil: 0, cursor: 0, rx: 0, rxF: 0, lastIn: -999, certU: -1e9, kids: null };
+        stM1: 0, stM2: 0, stP1: 0, stP2: 0, stTries: 0, stUntil: 0, cursor: 0, brepAt: -999, rx: 0, rxF: 0, lastIn: -999, certU: -1e9, kids: null };
       m.set(peer, r);
     }
     return r;
@@ -199,13 +207,20 @@ class AbstractEngine {
     if (!g) return null;
     return g.stat || (g.stat = new ChanStat());
   }
+  // Sync's crowdSize (621840d): recent speakers (300 s) or, if more, the known online peers last heard on the
+  // channel (600 s, at most MAX_PEERS = 120 rows in the peer table) - Trickle keeps a converged channel quiet,
+  // so recent speakers alone undercount a large guild.
   _crowd(s, p, chan, now) {
     const st = this._chanStat(p, chan);
     if (!st) return 1;
-    const since = Math.max(now - 300, this.world.loginAt[p]);
+    const login = this.world.loginAt[p];
+    const since = Math.max(now - 300, login);
     let c = st.count(since, now);
     if (st.heard(s, since, now)) c--;
-    return Math.max(1, c);
+    const since6 = Math.max(now - 600, login);
+    let k = st.count(since6, now, 600);
+    if (st.heard(s, since6, now, 600)) k--;
+    return Math.max(1, c, Math.min(120, k));
   }
   _guildHeard(p, f, now) {
     const w = this.world, g = w.guild[p];
@@ -337,11 +352,39 @@ class AbstractEngine {
   }
 
   // ----------------------------------------------------------- sync actions
+  // shouldSendCert(certChanKey(chan, target, ourKid), ttl). On a broadcast channel the memo is also set by
+  // hearing our cert there (621840d).
   _certMemo(s, chan, rec, ttl, now) {
-    if (chan === CH.GUILD) { if (now - this.certGuild[s] < ttl) return false; this.certGuild[s] = now; return true; }
-    if (chan === CH.PARTY || chan === CH.RAID) { if (now - this.certGroup[s] < ttl) return false; this.certGroup[s] = now; return true; }
+    if (chan === CH.GUILD || chan === CH.PARTY || chan === CH.RAID) {
+      const p = this.world.adPlayer[s];
+      const own = chan === CH.GUILD ? this.certGuild[s] : this.certGroup[s];
+      if (now - Math.max(own, this._chanCertHeard(p, chan, p, false)) < ttl) return false;
+      if (chan === CH.GUILD) this.certGuild[s] = now; else this.certGroup[s] = now;
+      return true;
+    }
     if (now - rec.certU < ttl) return false;
     rec.certU = now;
+    return true;
+  }
+
+  // When a listener on `chan` last heard `author`'s cert there (a K, or with withBeacon a beacon from the author
+  // itself, which pins the key): Sync then counts the cert as sent on that channel. -1e9 if not since login.
+  _chanCertHeard(p, chan, author, withBeacon) {
+    const st = this._chanStat(p, chan);
+    if (!st) return -1e9;
+    const login = this.world.loginAt[p];
+    let at = st.certK.get(author);
+    let best = at !== undefined && at >= login ? at : -1e9;
+    if (withBeacon) { at = st.certB.get(author); if (at !== undefined && at >= login && at > best) best = at; }
+    return best;
+  }
+  // shouldSendCert(certChanKey("GUILD", nil, kid), 600) for another author's cert (the guild relay).
+  _relayCertMemo(s, p, author, now) {
+    let m = this.relayCert[s];
+    if (!m) m = this.relayCert[s] = new Map();
+    const own = m.has(author) ? m.get(author) : -1e9;
+    if (now - Math.max(own, this._chanCertHeard(p, CH.GUILD, author, true)) < 600) return false;
+    m.set(author, now);
     return true;
   }
 
@@ -455,9 +498,23 @@ class AbstractEngine {
     if (rec.off > now) { this._fuDel(s, peer); this._slotDel(s, peer); return false; }
     const known = this._knownDigest(s, peer, rec, hasHint, d1, d2), k1 = this.kd1, k2 = this.kd2;
     const m1 = this.h1[s], m2 = this.h2[s];
-    if (known && k1 === m1 && k2 === m2) { this._fuDel(s, peer); this._slotDel(s, peer); return false; }
+    if (known && k1 === m1 && k2 === m2) {
+      if (this._isServing(s, peer)) this._clearCatchUp(s);
+      this._fuDel(s, peer); this._slotDel(s, peer);
+      return false;
+    }
     const force = !!(opts && opts.force), isFollowUp = !!(opts && opts.followUp);
     const fu = this._fuMap(s);
+    // Newcomer catch-up (621840d): while latched, at most MAX_SERVING_PEERS peers may serve us.
+    this._pruneServing(s, now);
+    const peerCount = this._knownCount(peer, rec), myCount = this.envCount[s];
+    if ((myCount === 0 && peerCount > 0) || peerCount - myCount >= this.BATCH_ITEMS) this._latchCatchUp(s, now);
+    if (this.catchUpUntil[s] === this.catchUpUntil[s] && !this._acquireServing(s, peer, now, force)) {
+      this._slotDel(s, peer);
+      if (known && !fu.has(peer)) fu.set(peer, { due: now + (this.retryWait || 8.0), known, k1, k2, deferred: true });
+      this.st.sServingRefused++;
+      return false;
+    }
     const samePair = known && rec.stTries > 0 && rec.stM1 === m1 && rec.stM2 === m2 && rec.stP1 === k1 && rec.stP2 === k2;
     // Bloom shards (0a35465): every shard gets its own tries before a pair counts as stale.
     const bits = this._shardBits(s, opts && opts.minBits || 0), mod = 1 << bits;
@@ -490,6 +547,53 @@ class AbstractEngine {
     fu.set(peer, { due: now + this.FOLLOWUP, known, k1, k2, deferred: false, last: sIdx, bits, rem });
     this.st.sSent++;
     return this._toPeer(s, p, peer, this._summary(s, peer, 'Q', now, sIdx, bits), PRI_LOW);
+  }
+
+  // ------------------------------------------------- newcomer catch-up (621840d)
+  _isServing(s, peer) { const sv = this.serving[s], ch = this.chosen[s]; return !!((sv && sv.has(peer)) || (ch && ch.has(peer))); }
+  _latchCatchUp(s, now) { if (this.catchUpUntil[s] !== this.catchUpUntil[s]) { this.catchUpUntil[s] = now + 120; this.st.catchUps++; } }
+  _clearCatchUp(s) { this.catchUpUntil[s] = NaN; this.serving[s] = null; this.chosen[s] = null; }
+  // pruneServingPeers: sets this.srvActive / this.srvChosen.
+  _pruneServing(s, now) {
+    this.srvActive = 0; this.srvChosen = 0;
+    if (this.catchUpUntil[s] === this.catchUpUntil[s] && now >= this.catchUpUntil[s]) { this._clearCatchUp(s); return; }
+    const sv = this.serving[s];
+    if (sv) {
+      const m1 = this.h1[s], m2 = this.h2[s];
+      for (const [peer, r] of Array.from(sv)) {
+        const rec = this._peek(s, peer);
+        if (this._knownDigest(s, peer, rec, false, 0, 0) && this.kd1 === m1 && this.kd2 === m2) { this._clearCatchUp(s); this.srvActive = 0; return; }
+        const off = rec && rec.off > now;
+        if (now >= r.untilAt || off) { sv.delete(peer); if (off && this.chosen[s]) this.chosen[s].delete(peer); }
+        else this.srvActive++;
+      }
+    }
+    this.srvChosen = this.chosen[s] ? this.chosen[s].size : 0;
+  }
+  // acquireServingSlot: true if `peer` may serve us now; else this.retryWait says when to try again (or 0).
+  _acquireServing(s, peer, now, allowSecondNow) {
+    this._pruneServing(s, now);
+    const active = this.srvActive, chosenN = this.srvChosen;
+    this.retryWait = 0;
+    let sv = this.serving[s];
+    const ex = sv && sv.get(peer);
+    if (ex) { ex.untilAt = now + 90; return true; }
+    if (!sv) sv = this.serving[s] = new Map();
+    let ch = this.chosen[s];
+    if (ch && ch.has(peer)) { sv.set(peer, { startedAt: now, untilAt: now + 90 }); return true; }
+    if (chosenN >= 2 || active >= 2) return false;
+    if (active === 1 && !allowSecondNow) {
+      // Give the primary server a 6 s head start, so most catch-ups finish from one peer.
+      for (const [name, r] of sv) {
+        const rec = this._peek(s, name);
+        if (now - r.startedAt < 6.0 || now - (rec ? rec.lastIn : -999) < 4.0) { this.retryWait = 6.0; return false; }
+      }
+    }
+    sv.set(peer, { startedAt: now, untilAt: now + 90 });
+    if (!ch) ch = this.chosen[s] = new Set();
+    ch.add(peer);
+    this.st.servingChosen++;
+    return true;
   }
 
   // Sync.Tick's requester-driven follow-up loop (fef1fdd): re-request when the responder hit its batch cap,
@@ -601,39 +705,85 @@ class AbstractEngine {
       case TAG.B: {
         if (!rec) rec = this._peek(rs, sp);         // TouchPeer: a broadcast beacon updates a known peer too
         if (rec) { rec.d1 = e.d1; rec.d2 = e.d2; rec.hasD = true; rec.cnt = e.cnt; }
+        // Pinning the announced key counts as the cert being sent on a broadcast channel: cancel our queued copy.
+        if (!unicast) this._cancelEcho(rs, K_CERT, sp, chan);
         if (e.d1 === this.h1[rs] && e.d2 === this.h2[rs]) {
+          if (this._isServing(rs, sp)) this._clearCatchUp(rs);
           this._slotDel(rs, sp);
           this._fuDel(rs, sp);
           if (rec) rec.stTries = 0;
           this._suppress(rs, chan, now);
           return;
         }
-        if (unicast) { this._sendSyncSummary(rs, r, sp, e.d1, e.d2, true, now, 'sBeacon'); return; }
-        this._suppress(rs, chan, now - 45);
+        const myCount = this.envCount[rs], peerCount = e.cnt;
+        const newcomer = peerCount === 0 || myCount - peerCount >= this.BATCH_ITEMS;
+        if (unicast) {
+          if (!newcomer) { this._sendSyncSummary(rs, r, sp, e.d1, e.d2, true, now, 'sBeacon'); return; }
+          // 621840d: no Bloom summary at a cold / backlogged peer - answer with our beacon, so the newcomer picks
+          // its (at most 2) servers itself.
+          if (now - rec.brepAt >= this.MIN_INTERVAL) {
+            rec.brepAt = now;
+            const b = this._beacon(rs); b.kT = K_BREP; b.kR = sp;
+            this._toPeer(rs, r, sp, b, PRI_LOW);
+            this.st.beaconReplies++;
+          }
+          return;
+        }
         let crowd = crowdBase;
-        // A listener only knows the senders it has heard itself: since login, or since it walked into range.
+        // A listener only knows the senders it has heard itself since login.
         const since = this.world.loginAt[r];
         if (since > now - 300) crowd = f.st.count(since, now);
         if (f.st.heard(rs, now - 300, now)) crowd--;
-        if (crowd < 1) crowd = 1;
-        const target = this.envCount[rs] >= e.cnt ? 2.2 : 1.2;
-        const prob = Math.min(1, target / crowd);
-        if (this._rnd(rs) <= prob) {
-          let sl = this.slots[rs];
-          if (!sl) sl = this.slots[rs] = new Map();
-          if (!sl.has(sp)) sl.set(sp, { due: now + 0.6 + this._rnd(rs) * Math.min(10, 1.2 + crowd * 0.12), d1: e.d1, d2: e.d2 });
+        const fullCrowd = Math.max(1, crowd, this._crowd(rs, r, chan, now));
+        if (myCount > peerCount) {
+          // Lagging peer on a broadcast channel: ~2 electees pull their next beacon forward, so ONE up-to-date
+          // beacon goes out (Trickle suppresses the rest) and the lagging peer pulls.
+          if (this._rnd(rs) <= Math.min(1, 2.2 / fullCrowd)) {
+            const replyAt = now + 0.35 + this._rnd(rs) * Math.min(4.0, 0.6 + fullCrowd * 0.08);
+            if (chan === CH.GUILD) { if (!(this.nextGuild[rs] <= replyAt)) this.nextGuild[rs] = replyAt; }
+            else if (!(this.nextGroup[rs] <= replyAt)) this.nextGroup[rs] = replyAt;
+          }
+          return;
+        }
+        // The broadcast peer holds at least as much as we do: volunteer to pull.
+        this._suppress(rs, chan, now - 45);
+        this._pruneServing(rs, now);
+        const active = this.srvActive, chosenN = this.srvChosen;
+        if ((myCount === 0 && peerCount > 0) || peerCount - myCount >= this.BATCH_ITEMS) this._latchCatchUp(rs, now);
+        const inCU = this.catchUpUntil[rs] === this.catchUpUntil[rs];
+        let sl = this.slots[rs];
+        if ((!inCU || (active < 2 && chosenN < 2)) && !(sl && sl.has(sp))) {
+          const first = inCU && active === 0;
+          if (this._rnd(rs) <= (first ? 1 : Math.min(1, 1.8 / fullCrowd))) {
+            const delay = first ? 0.2 + this._rnd(rs) * 0.8 : 0.6 + this._rnd(rs) * Math.min(10, 1.2 + fullCrowd * 0.12);
+            if (!sl) sl = this.slots[rs] = new Map();
+            sl.set(sp, { due: now + delay, d1: e.d1, d2: e.d2 });
+          }
         }
         return;
       }
       case TAG.S: {
         rec.d1 = e.d1; rec.d2 = e.d2; rec.hasD = true; rec.lastIn = now;
         this._slotDel(rs, sp);
-        if (e.d1 === this.h1[rs] && e.d2 === this.h2[rs]) { this._fuDel(rs, sp); rec.stTries = 0; return; }
+        if (e.d1 === this.h1[rs] && e.d2 === this.h2[rs]) {
+          if (this._isServing(rs, sp)) this._clearCatchUp(rs);
+          this._fuDel(rs, sp); rec.stTries = 0;
+          return;
+        }
         const cands = this._missing(rs, e);
         // Termination: only a request is answered with a summary, once, queued behind the envelopes, and only if
-        // the requester may hold something we lack. A response is never answered.
-        const needA = e.kind === 'Q' && !this.missSubset;
+        // the requester may hold something we lack and (621840d) we have a free serving-peer slot.
+        const wantA = e.kind === 'Q' && !this.missSubset;
+        this._pruneServing(rs, now);
+        const peerCnt = this._knownCount(sp, rec), myCount = this.envCount[rs];
+        if ((myCount === 0 && peerCnt > 0) || peerCnt - myCount >= this.BATCH_ITEMS) this._latchCatchUp(rs, now);
+        let okSlot = true;
+        if (wantA && this.catchUpUntil[rs] === this.catchUpUntil[rs]) okSlot = this._acquireServing(rs, sp, now, true);
+        const needA = wantA && okSlot;
         this._serve(rs, r, sp, rec, cands, e.snap, this.missFp, needA ? this.MAX_FRAMES - 1 : this.MAX_FRAMES);
+        if (wantA && !okSlot && !this._fuMap(rs).has(sp)) {
+          this._fuMap(rs).set(sp, { due: now + (this.retryWait || 8.0), known: true, k1: e.d1, k2: e.d2, deferred: true });
+        }
         if (needA) {
           rec.rx = 0; rec.rxF = 0;
           const myBits = this._shardBits(rs, 0), mod = 1 << myBits, aIdx = e.sIdx % mod;
@@ -663,13 +813,15 @@ class AbstractEngine {
           if (pc && pc.has(e.a)) {
             const list = pc.get(e.a);
             pc.delete(e.a);
-            for (const item of list) this.m.itemRx(this.m.itemCls[item], this._store(rs, r, item, chan, now, sp, false), this.itemLen[item], chan);
+            for (const item of list) this.m.itemRx(this.m.itemCls[item], this._store(rs, r, item, chan, now, sp), this.itemLen[item], chan);
           }
         }
         return;
       }
       default: {                       // envelope (P / R / V)
         const item = e.item;
+        // A guildmate relayed it first: drop our pending guild relay of it (621840d).
+        if (chan === CH.GUILD && this.relay[rs] && this.relay[rs].delete(item)) this.st.guildRelayCancelled++;
         this._cancelEcho(rs, K_ENV, item, chan);
         const author = this.m.items[item].author;
         // Whoever relays an envelope holds the cert it was verified with. (A broadcast relayer is remembered
@@ -695,9 +847,24 @@ class AbstractEngine {
           this.m.itemRx(this.m.itemCls[item], 0, e.len, chan);
           return;
         }
-        const res = this._store(rs, r, item, chan, now, sp, true);
+        const res = this._store(rs, r, item, chan, now, sp);
         this.m.itemRx(this.m.itemCls[item], res, e.len, chan);
         if (res !== 1) return;
+        if (unicast) {
+          const sv = this.serving[rs], cur = sv && sv.get(sp);
+          if (cur) {
+            cur.untilAt = now + 90;
+            if (this._knownDigest(rs, sp, rec, false, 0, 0) && this.kd1 === this.h1[rs] && this.kd2 === this.h2[rs]) this._clearCatchUp(rs);
+          }
+          // Echo-cancelled guild relay of a fresh unicast item (not during our own catch-up): one GUILD frame
+          // instead of every guildmate pulling it by whisper (621840d).
+          if (this.catchUpUntil[rs] !== this.catchUpUntil[rs] && this.world.guild[r] >= 0 && now - this.m.items[item].t <= 90) {
+            let q = this.relay[rs];
+            if (!q) q = this.relay[rs] = new Map();
+            if (q.size < 24 && !q.has(item)) q.set(item, now + 0.5 + this._rnd(rs) * 3.5);
+          }
+        }
+        this._armDirty(rs, r, item, chan, now);
         const root = this.itemRoot[item];
         if (root >= 0 && !this.m.has(r, root)) {
           this._toPeer(rs, r, sp, { tag: TAG.W, len: this.cal.W + 2, reqCert: -1, reqItem: root }, PRI_NORMAL);
@@ -768,10 +935,9 @@ class AbstractEngine {
     return true;
   }
 
-  // Store.IngestEnvelope after the cert check, plus (relay=true: Sync's E handler, not the pending-cert flush,
-  // which calls Store.IngestEnvelope directly) the dirty-bridge relay arming.
-  // Returns 1 = stored, 0 = duplicate (an older version of a vote we hold), 2 = refused.
-  _store(rs, r, item, chan, now, sp, relay) {
+  // Store.IngestEnvelope after the cert check. Returns 1 = stored, 0 = duplicate (an older version of a vote we
+  // hold), 2 = refused.
+  _store(rs, r, item, chan, now, sp) {
     if (this.voteNewer[item] >= 0 && this._newerVoteHeld(rs, r, item)) { this.st.duplicate++; this._rejRemember(rs, item, now); return 0; }
     if (this._overQuota(r, rs, item, sp)) { this.st.rejectedQuota++; this._rejRemember(rs, item, now); return 2; }
     if (!this.m.gain(r, item, now)) { this.st.duplicate++; return 0; }
@@ -779,14 +945,19 @@ class AbstractEngine {
     this.envCount[rs]++;
     if (this.voteOlder[item] >= 0) this._dropOlderVotes(rs, r, item);
     this.st.accepted++;
-    if (!relay || this.dirtyAt[rs] === this.dirtyAt[rs]) return 1;
+    return 1;
+  }
+
+  // Sync's E handler: arm the scoped cross-bridge relay (not for envelopes flushed from the pending-cert queue,
+  // which Sync hands to Store.IngestEnvelope directly).
+  _armDirty(rs, r, item, chan, now) {
+    if (this.dirtyAt[rs] === this.dirtyAt[rs]) return;
     const w = this.world;
     const hasBridge = w.guild[r] >= 0 || w.bnetFriends[r].length > 0 || this._onlineCharFriends(r).length > 0;
-    if (!hasBridge) return 1;
+    if (!hasBridge) return;
     const wait = this.m.items[item].kind === 'V' ? 12 + this._rnd(rs) * 8 : 2.5 + this._rnd(rs) * 2.5;
     this.dirtyAt[rs] = Math.max(now + wait, this.lastDirtySent[rs] + 12);
     this.dirtyFrom[rs] = chan;
-    return 1;
   }
 
   // What our Bloom summary covers: the store (minus superseded votes) plus the live negative cache, restricted
@@ -940,7 +1111,24 @@ class AbstractEngine {
     }
     this._followUps(s, p, now);
 
+    // Drain the jittered, echo-cancelled guild relays: at most 2 envelopes per tick (621840d).
     const inGuild = w.guild[p] >= 0;
+    const rq = this.relay[s];
+    if (inGuild && rq && rq.size) {
+      let relayed = 0;
+      for (const [item, due] of rq) {
+        if (now < due) continue;
+        rq.delete(item);
+        const a = this.m.items[item].author;
+        if (a === p ? this._certMemo(s, CH.GUILD, null, 600, now) : this._relayCertMemo(s, p, a, now)) {
+          const k = this._certEntry(a); k.c = CH.GUILD; k.to = -1; this._enqueue(s, PRI_LOW, k);
+        }
+        const e = this._envEntry(item); e.c = CH.GUILD; e.to = -1; this._enqueue(s, PRI_LOW, e);
+        this.st.guildRelayed++;
+        if (++relayed >= 2) break;
+      }
+    }
+
     if (inGuild && now >= this.nextGuild[s]) {
       this.nextGuild[s] = now + this.BG + this._rnd(s) * Math.min(180, this._crowd(s, p, CH.GUILD, now) * 2.5);
       const b = this._beacon(s); b.c = CH.GUILD; b.to = -1; b.kT = K_BEACON; b.kR = 0;
@@ -1063,13 +1251,14 @@ class AbstractEngine {
     // Fresh Lua session: queues, timers and per-session memos reset; the peer table (SavedVariables) survives.
     this.q[s] = null; this.qn[s] = 0; this.qk[s] = null; this.qk2[s] = null;
     this.slots[s] = null; this.pendCert[s] = null; this.rej[s] = null; this.fu[s] = null;
+    this._clearCatchUp(s); this.relay[s] = null; this.relayCert[s] = null;
     this.tokens[s] = this.BURST; this.tokLast[s] = NaN;
     this.certGuild[s] = this.certGroup[s] = -1e9;
     this.dirtyAt[s] = NaN; this.lastDirtySent[s] = -999; this.lastProbe[s] = -999;
     const m = this.contacts[s];
     if (m) for (const r of m.values()) {
       r.syncAt = -999; r.hasSd = false; r.certU = -1e9; r.kids = null;
-      r.stTries = 0; r.cursor = 0; r.rx = 0; r.rxF = 0; r.lastIn = -999;
+      r.stTries = 0; r.cursor = 0; r.rx = 0; r.rxF = 0; r.lastIn = -999; r.brepAt = -999;
     }
     this.nextGuild[s] = t + 4 + this._rnd(s) * 16;
     this.nextFriends[s] = t + 3 + this._rnd(s) * 10;
@@ -1106,7 +1295,12 @@ class AbstractEngine {
     const nf = this.notFound; this.notFound = [];
     for (let k = 0; k < nf.length; k += 2) {
       // "No player named X": Sync marks the peer offline for 30 minutes.
-      if (w.online[w.adPlayer[nf[k]]]) this._rec(nf[k], nf[k + 1]).off = t + 1800;
+      const s = nf[k], peer = nf[k + 1];
+      if (!w.online[w.adPlayer[s]]) continue;
+      this._rec(s, peer).off = t + 1800;
+      if (this.serving[s]) this.serving[s].delete(peer);
+      if (this.chosen[s]) this.chosen[s].delete(peer);
+      this._fuDel(s, peer); this._slotDel(s, peer);
     }
     for (let k = 0; k < batch.length; k++) {
       const f = batch[k], e = f.e;
@@ -1115,6 +1309,8 @@ class AbstractEngine {
       if (f.aud) {
         const st = f.st, sp = w.adPlayer[f.s];
         st.note(f.s, t);
+        if (e.tag === TAG.B) st.certB.set(sp, t);
+        else if (e.tag === TAG.K) st.certK.set(e.a, t);
         const crowdBase = e.tag === TAG.B ? st.count(t - 300, t) : 1;
         const aud = f.aud;
         for (let j = 0; j < aud.length; j++) {
