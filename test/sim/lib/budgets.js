@@ -19,7 +19,7 @@ function sharedMetrics(s) {
     avgClientTxBps: s.client.txBytesPerSec.avg,
     perClient: { txBytesPerSec: { avg: { p50: s.client.txBytesPerSec.p50, p95: s.client.txBytesPerSec.p95, p99: s.client.txBytesPerSec.p99, max: s.client.txBytesPerSec.max } } },
     clientLimits: s.clientLimits,
-    convergence: { postsPct: pct(c.P), repliesPct: pct(c.R), votesPct: pct(c.V), certsPct: pct(c.K), digest: { largestGroupPct: pct(s.convergence.digestAgreement), distinct: s.convergence.distinctDigests } },
+    convergence: { postsPct: pct(c.P), repliesPct: pct(c.R), votesPct: pct(c.V), authorCertsPct: pct(c.K), certsPct: pct(c.K), digest: { largestGroupPct: pct(s.convergence.digestAgreement), distinct: s.convergence.distinctDigests } },
     amplification: {
       redundancy: { posts: red(k.P), replies: red(k.R), votes: red(k.V), certs: red(k.K) },
       duplicates: { duplicateRatio: a.duplicateRatio, wastedBytes: a.wastedBytes },
