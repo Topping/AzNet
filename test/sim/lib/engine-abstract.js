@@ -7,6 +7,7 @@
 //   * slotted probabilistic sync election on digest mismatch
 //   * S (Bloom summary) exchange incl. per-peer cooldowns, the 24-item cap,
 //     Bloom false positives as a function of filter load, reciprocal S
+//   * no YELL transport (the addon removed it: InvalidChatType on the target client)
 //   * envelope/cert push on publish, cert memoisation, W requests,
 //     pending-cert queue, dirty-bridge relay beacons, friend/BNet beacons
 //   * Wire: 3 priority queues, dedup keys, echo cancellation, chunking,
@@ -91,7 +92,6 @@ class AbstractEngine {
     this.cal = loadCalibration();
     const P = sc.protocol || {};
     this.BG = P.beaconGuildSec != null ? P.beaconGuildSec : 120;
-    this.BY = P.beaconYellSec != null ? P.beaconYellSec : 90;
     this.BF = P.beaconFriendsSec != null ? P.beaconFriendsSec : 180;
     this.COOL = P.syncPeerCooldown != null ? P.syncPeerCooldown : 45;
     this.RATE = P.rateBytesPerSec != null ? P.rateBytesPerSec : 600;
@@ -99,10 +99,10 @@ class AbstractEngine {
 
     const n = this.n = world.nAdopters;
     const f64 = (fill) => { const a = new Float64Array(n); if (fill !== undefined) a.fill(fill); return a; };
-    this.nextGuild = f64(NaN); this.nextGroup = f64(NaN); this.nextYell = f64(NaN); this.nextFriends = f64(NaN);
+    this.nextGuild = f64(NaN); this.nextGroup = f64(NaN); this.nextFriends = f64(NaN);
     this.lastProbe = f64(-999); this.dirtyAt = f64(NaN); this.dirtyFrom = new Int8Array(n); this.lastDirtySent = f64(-999);
     this.tokens = f64(this.BURST); this.tokLast = f64(NaN);
-    this.certGuild = f64(-1e9); this.certGroup = f64(-1e9); this.certYell = f64(-1e9);
+    this.certGuild = f64(-1e9); this.certGroup = f64(-1e9);
     this.lastRx = f64(-1e9);
     this.h1 = new Int32Array(n); this.h2 = new Int32Array(n);
     this.envCount = new Int32Array(n);
@@ -124,7 +124,6 @@ class AbstractEngine {
     this.authorItems = new Map();   // author player -> item indexes (Store's per-author quota)
     this.QUOTA_UNVERIFIED = 20; this.QUOTA_VERIFIED = 80;
     this.guildStat = new Array(world.guilds.length).fill(null);
-    this.cellStat = new Map();
     this.ticksEvery = Math.max(1, Math.round(2.0 / sc.step));
     this.buckets = Array.from({ length: this.ticksEvery }, () => []);
     this.bucketOf = new Int32Array(n).fill(-1); this.bucketPos = new Int32Array(n);
@@ -165,13 +164,7 @@ class AbstractEngine {
   _chanStat(p, chan) {
     const w = this.world;
     if (chan === CH.GUILD) return w.guild[p] >= 0 ? this._guildStat(w.guild[p]) : null;
-    if (chan === CH.YELL) {
-      if (w.cell[p] < 0) return null;
-      const key = w.cellKey(p);
-      let st = this.cellStat.get(key);
-      if (!st) { st = new ChanStat(); this.cellStat.set(key, st); }
-      return st;
-    }
+    if (chan !== CH.PARTY && chan !== CH.RAID) return null;
     const g = w.groups.get(w.groupOf[p]);
     if (!g) return null;
     return g.stat || (g.stat = new ChanStat());
@@ -179,7 +172,7 @@ class AbstractEngine {
   _crowd(s, p, chan, now) {
     const st = this._chanStat(p, chan);
     if (!st) return 1;
-    const since = Math.max(now - 300, chan === CH.YELL ? this.world.cellAt[p] : this.world.loginAt[p]);
+    const since = Math.max(now - 300, this.world.loginAt[p]);
     let c = st.count(since, now);
     if (st.heard(s, since, now)) c--;
     return Math.max(1, c);
@@ -316,7 +309,6 @@ class AbstractEngine {
   // ----------------------------------------------------------- sync actions
   _certMemo(s, chan, rec, ttl, now) {
     if (chan === CH.GUILD) { if (now - this.certGuild[s] < ttl) return false; this.certGuild[s] = now; return true; }
-    if (chan === CH.YELL) { if (now - this.certYell[s] < ttl) return false; this.certYell[s] = now; return true; }
     if (chan === CH.PARTY || chan === CH.RAID) { if (now - this.certGroup[s] < ttl) return false; this.certGroup[s] = now; return true; }
     if (now - rec.certU < ttl) return false;
     rec.certU = now;
@@ -337,7 +329,6 @@ class AbstractEngine {
     if (w.guild[p] >= 0) push(CH.GUILD, -1, 600);
     const gc = w.groupChan(p);
     if (gc >= 0) push(gc, -1, 600);
-    if (!w.combat[p] && !w.instance[p]) push(CH.YELL, -1, 180);
 
     const notified = [];
     const bn = w.bnetFriends[p];
@@ -390,7 +381,6 @@ class AbstractEngine {
       if (!st) return;
       for (const [slot, at] of st.last) if (slot !== s && at >= since && now - at <= 600) out.push([w.adPlayer[slot], at, chan]);
     };
-    add(this._chanStat(p, CH.YELL), CH.YELL, w.cellAt[p]);
     const gc = w.groupChan(p);
     if (gc >= 0) add(this._chanStat(p, gc), gc, w.loginAt[p]);
     out.sort((a, b) => b[1] - a[1]);
@@ -456,7 +446,6 @@ class AbstractEngine {
 
   _suppress(s, chan, ref) {
     if (chan === CH.GUILD) { const v = ref + this.BG * 0.85 + this._rnd(s) * this.BG * 0.65; if (!(this.nextGuild[s] >= v)) this.nextGuild[s] = v; }
-    else if (chan === CH.YELL) { const v = ref + this.BY * 0.85 + this._rnd(s) * this.BY * 0.65; if (!(this.nextYell[s] >= v)) this.nextYell[s] = v; }
     else if (chan === CH.PARTY || chan === CH.RAID) { const v = ref + this.BG * 0.85 + this._rnd(s) * this.BG * 0.65; if (!(this.nextGroup[s] >= v)) this.nextGroup[s] = v; }
   }
 
@@ -477,10 +466,10 @@ class AbstractEngine {
           return;
         }
         if (unicast) { this._sendSyncSummary(rs, r, sp, e.d1, e.d2, true, now, 'sBeacon'); return; }
-        this._suppress(rs, chan, now - this.BY * 0.5);
+        this._suppress(rs, chan, now - 45);
         let crowd = crowdBase;
         // A listener only knows the senders it has heard itself: since login, or since it walked into range.
-        const since = chan === CH.YELL ? this.world.cellAt[r] : this.world.loginAt[r];
+        const since = this.world.loginAt[r];
         if (since > now - 300) crowd = f.st.count(since, now);
         if (f.st.heard(rs, now - 300, now)) crowd--;
         if (crowd < 1) crowd = 1;
@@ -635,7 +624,6 @@ class AbstractEngine {
     if (w.combat[p]) return;
     if (this.nextGuild[s] !== this.nextGuild[s]) this.nextGuild[s] = now + 4 + this._rnd(s) * 18;
     if (this.nextGroup[s] !== this.nextGroup[s]) this.nextGroup[s] = now + 5 + this._rnd(s) * 15;
-    if (this.nextYell[s] !== this.nextYell[s]) this.nextYell[s] = now + 6 + this._rnd(s) * 24;
     if (this.nextFriends[s] !== this.nextFriends[s]) this.nextFriends[s] = now + 3 + this._rnd(s) * 12;
 
     const sl = this.slots[s];
@@ -661,11 +649,6 @@ class AbstractEngine {
     if (gc >= 0 && now >= this.nextGroup[s]) {
       this.nextGroup[s] = now + this.BG + this._rnd(s) * 30;
       const b = this._beacon(s); b.c = gc; b.to = -1; b.kT = K_BEACON; b.kR = 0;
-      this._enqueue(s, PRI_LOW, b);
-    }
-    if (!w.instance[p] && now >= this.nextYell[s]) {
-      this.nextYell[s] = now + this.BY + this._rnd(s) * Math.min(180, this._crowd(s, p, CH.YELL, now) * 2.5);
-      const b = this._beacon(s); b.c = CH.YELL; b.to = -1; b.kT = K_BEACON; b.kR = 0;
       this._enqueue(s, PRI_LOW, b);
     }
     if (now >= this.nextFriends[s]) {
@@ -767,12 +750,11 @@ class AbstractEngine {
     this.q[s] = null; this.qn[s] = 0; this.qk[s] = null; this.qk2[s] = null;
     this.slots[s] = null; this.pendCert[s] = null;
     this.tokens[s] = this.BURST; this.tokLast[s] = NaN;
-    this.certGuild[s] = this.certGroup[s] = this.certYell[s] = -1e9;
+    this.certGuild[s] = this.certGroup[s] = -1e9;
     this.dirtyAt[s] = NaN; this.lastDirtySent[s] = -999; this.lastProbe[s] = -999;
     const m = this.contacts[s];
     if (m) for (const r of m.values()) { r.syncAt = -999; r.hasSd = false; r.certU = -1e9; r.certP = -1e9; }
     this.nextGuild[s] = t + 4 + this._rnd(s) * 16;
-    this.nextYell[s] = t + 6 + this._rnd(s) * 20;
     this.nextFriends[s] = t + 3 + this._rnd(s) * 10;
     this.nextGroup[s] = NaN;
     const b = (this.stepIdx + Math.floor(this._rnd(s) * this.ticksEvery)) % this.ticksEvery;

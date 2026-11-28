@@ -61,13 +61,14 @@ test('trace export: node mode for small runs, cluster mode above trace.maxNodes'
   assert.equal(big.nodes.size.reduce((a, b) => a + b, 0), big.meta.adopters);
 });
 
-test('client rules: YELL fails under forever, delivers under classic-yell; the bucket throttles', () => {
+test('client rules: the addon has no YELL transport under any profile; the bucket throttles', () => {
   const run = (limits) => runSim(loadScenario('capital-rush', { engine: 'abstract', duration: 300, 'client.limits': limits })).summary;
   const forever = run('forever'), classic = run('classic-yell'), none = run('none');
-  assert.equal(forever.server.byChannel.YELL.frames, 0);
-  assert.ok(forever.limits.invalidChatType > 0);
-  assert.ok(classic.server.byChannel.YELL.frames > 0);
-  assert.ok(none.server.byChannel.YELL.frames > 0 && none.limits.invalidChatType === 0, 'profile none refuses nothing');
+  for (const s of [forever, classic, none]) {
+    assert.equal(s.server.byChannel.YELL.frames, 0);
+    assert.equal(s.limits.invalidChatType, 0);
+  }
+  assert.ok(forever.server.byChannel.GUILD.frames > 0);
   assert.ok(forever.limits.unverified.length > 0, 'unverified assumptions are reported');
 });
 
