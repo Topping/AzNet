@@ -57,6 +57,7 @@ end
 function W.DecodeCert(line)
     local author, kid, ts64, pub, sig = string.match(line, "^K\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)$")
     local ts = A.DecodeInt(ts64)
+    if ts then ts = floor(ts) end   -- an integer on Lua 5.3+ too, so ids built from it match (tostring)
     if not (author and kid and ts and pub and sig) then return nil end
     return { author = author, kid = kid, ts = ts, pub = pub, sig = sig }
 end
@@ -69,7 +70,10 @@ end
 function W.DecodeEnvelope(line)
     local kind, author, kid, ts64, pow, sig, wire =
         string.match(line, "^E\t([PRVD])\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t(.*)$")
+    -- DecodeInt accumulates in a float; floor it so MakeEnvId(..., env.ts, ...) hashes "1234", not "1234.0"
+    -- (Lua 5.1 prints both alike; 5.3+ does not, and the echo / guild-relay cancels then never match)
     local ts = A.DecodeInt(ts64)
+    if ts then ts = floor(ts) end
     if not (kind and author and kid and ts and pow and sig and wire) then return nil end
     return { kind = kind, author = author, kid = kid, ts = ts, pow = pow, sig = sig, wire = wire }
 end
