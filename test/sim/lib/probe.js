@@ -139,7 +139,7 @@ async function probe(args) {
           scenario: args.scenario, set, addonDir: args.addonDir, pi,
           extraArgs: ['--probe', '--probe-child', variant, '--probe-gap', String(horizon)],
           label: `probe ${dim ? dim.key + '=' + v + ' ' : ''}seed=${set.seed} ${variant}`,
-          memMB: Math.round(lua ? 300 + adopters * 2.5 : 150 + adopters * 0.25),
+          memMB: Math.round(lua ? 400 + adopters * 1.2 : 150 + adopters * 0.25),
         });
       }
     }

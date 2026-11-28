@@ -31,6 +31,10 @@ function runMany(tasks, opts = {}) {
   // Memory-aware admission: a task starts only if its estimated footprint fits in what is left of
   // 80% of the RAM that was free at the start (a single oversized task still runs, alone).
   const memBudget = opts.memBudgetMB || os.freemem() * 0.8 / 1048576;
+  // Core budget per child: a real-Lua run spreads over worker threads (lib/lua-par.js), so concurrent
+  // children share the cores instead of each sizing itself for the whole machine.
+  const cores = Number(process.env.AZNET_SIM_CORES) || os.cpus().length;
+  const coresPerJob = Math.max(1, Math.floor(cores / jobs));
   const t0 = Date.now();
   const results = new Array(tasks.length);
   const waiting = tasks.map((_, i) => i);
@@ -48,7 +52,7 @@ function runMany(tasks, opts = {}) {
         if (task.heapMB) argv.push(`--max-old-space-size=${task.heapMB}`);
         argv.push(RUN_JS, '--scenario', task.scenario, '--json', '--quiet', ...overridesToArgv(task.set), ...(task.extraArgs || []));
         if (task.addonDir) argv.push('--addon-dir', task.addonDir);
-        const child = spawn(process.execPath, argv, { stdio: ['ignore', 'pipe', 'pipe'] });
+        const child = spawn(process.execPath, argv, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, AZNET_SIM_CORES: String(coresPerJob) } });
         let out = '', err = '';
         child.stdout.on('data', (d) => { out += d; });
         child.stderr.on('data', (d) => { err += d; });
