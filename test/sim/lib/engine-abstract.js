@@ -29,6 +29,7 @@ const { substream } = require('./rng');
 // Wire dedup-key kinds (kT < 16): ENV = env.id, CERT = K_<kid>, SYNC = SQ_<peer>, SYNC_A = SA_<peer>, BREP = BREP_<peer>.
 const K_ENV = 1, K_CERT = 2, K_BEACON = 3, K_BEACON_BN = 4, K_BEACON_FR = 5, K_SYNC = 6, K_PROBE = 7, K_SYNC_A = 8, K_BREP = 9;
 const PRI_HIGH = 0, PRI_NORMAL = 1, PRI_LOW = 2;
+const popcnt = (x) => { x -= (x >>> 1) & 0x55555555; x = (x & 0x33333333) + ((x >>> 2) & 0x33333333); return (Math.imul((x + (x >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24); };
 
 const DEFAULT_CAL = {
   B: 71, S: 194, W: 12, K_base: 95, V_base: 81,
@@ -140,7 +141,7 @@ class AbstractEngine {
     this.buckets = Array.from({ length: this.ticksEvery }, () => []);
     this.bucketOf = new Int32Array(n).fill(-1); this.bucketPos = new Int32Array(n);
     this.stepIdx = 0;
-    this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, rejectedCached: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, sSkippedStale: 0, sFollowUpTried: 0, sFollowUpSent: 0, sDeferredTried: 0, sDeferredSent: 0, bloomFalsePositives: 0, dropped: 0, throttled: 0,
+    this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, rejectedCached: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, sSkippedStale: 0, sFollowUpTried: 0, sFollowUpSent: 0, sDeferredTried: 0, sDeferredSent: 0, sShardWalkTried: 0, sShardWalkSent: 0, bloomFalsePositives: 0, dropped: 0, throttled: 0,
       sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sResponseSent: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
     this.warnedCap = false;
   }
@@ -171,7 +172,7 @@ class AbstractEngine {
     let r = m.get(peer);
     if (!r) {
       r = { t: -Infinity, d1: 0, d2: 0, hasD: false, cnt: -1, ch: CH.WHISPER, off: 0, syncAt: -999, sd1: 0, sd2: 0, hasSd: false,
-        stM1: 0, stM2: 0, stP1: 0, stP2: 0, stTries: 0, stUntil: 0, rx: 0, rxF: 0, lastIn: -999, certU: -1e9, kids: null };
+        stM1: 0, stM2: 0, stP1: 0, stP2: 0, stTries: 0, stUntil: 0, cursor: 0, rx: 0, rxF: 0, lastIn: -999, certU: -1e9, kids: null };
       m.set(peer, r);
     }
     return r;
@@ -458,7 +459,9 @@ class AbstractEngine {
     const force = !!(opts && opts.force), isFollowUp = !!(opts && opts.followUp);
     const fu = this._fuMap(s);
     const samePair = known && rec.stTries > 0 && rec.stM1 === m1 && rec.stM2 === m2 && rec.stP1 === k1 && rec.stP2 === k2;
-    if (!force && samePair && rec.stTries >= this.MAX_STALE_TRIES && now < rec.stUntil) {
+    // Bloom shards (0a35465): every shard gets its own tries before a pair counts as stale.
+    const bits = this._shardBits(s, opts && opts.minBits || 0), mod = 1 << bits;
+    if (!force && samePair && rec.stTries >= this.MAX_STALE_TRIES * mod && now < rec.stUntil) {
       this.st.sSkippedStale++;
       fu.delete(peer); this._slotDel(s, peer);
       return false;
@@ -470,6 +473,11 @@ class AbstractEngine {
       this.st.sSkippedCooldown++;
       return false;
     }
+    let sIdx = opts && opts.shardIdx;
+    if (sIdx == null) {
+      sIdx = rec.cursor % mod;
+      if (!(opts && opts.sameShard)) rec.cursor = (sIdx + 1) % mod;
+    } else sIdx %= mod;
     rec.syncAt = now; rec.rx = 0; rec.rxF = 0;
     if (known) { rec.sd1 = k1; rec.sd2 = k2; rec.hasSd = true; }
     this._slotDel(s, peer);
@@ -478,9 +486,10 @@ class AbstractEngine {
       else { rec.stM1 = m1; rec.stM2 = m2; rec.stP1 = k1; rec.stP2 = k2; rec.stTries = 1; }
       rec.stUntil = now + 300;
     } else if (force) rec.stTries = 0;
-    fu.set(peer, { due: now + this.FOLLOWUP, known, k1, k2, deferred: false });
+    const rem = opts && opts.rem != null ? opts.rem : mod - 1;
+    fu.set(peer, { due: now + this.FOLLOWUP, known, k1, k2, deferred: false, last: sIdx, bits, rem });
     this.st.sSent++;
-    return this._toPeer(s, p, peer, this._summary(s, peer, 'Q', now), PRI_LOW);
+    return this._toPeer(s, p, peer, this._summary(s, peer, 'Q', now, sIdx, bits), PRI_LOW);
   }
 
   // Sync.Tick's requester-driven follow-up loop (fef1fdd): re-request when the responder hit its batch cap,
@@ -501,7 +510,15 @@ class AbstractEngine {
       if (hitCap) {
         if (fired < 2) {
           fu.delete(peer);
-          if (this._sendSyncSummary(s, p, peer, k1, k2, hint, now, 'sFollowUp', { followUp: true })) fired++;
+          // Stay on the same shard if it truncated, so it is drained before moving on.
+          if (this._sendSyncSummary(s, p, peer, k1, k2, hint, now, 'sFollowUp',
+            { followUp: true, shardIdx: f.last, minBits: f.bits, rem: f.rem, sameShard: true })) fired++;
+        }
+      } else if (!f.deferred && (f.rem || 0) > 0 && now - rec.lastIn >= 1.5) {
+        // Shard walk (0a35465): the next shard once the stream for this one has paused.
+        if (fired < 2) {
+          fu.delete(peer);
+          if (this._sendSyncSummary(s, p, peer, k1, k2, hint, now, 'sShardWalk', { followUp: true, minBits: f.bits, rem: f.rem - 1 })) fired++;
         }
       } else if (f.deferred && this._knownCount(peer, rec) >= this.envCount[s]) {
         if (fired < 2) {
@@ -517,13 +534,24 @@ class AbstractEngine {
   }
 
   // Y.MakeSummary: S \t Q|A \t digest \t shard \t salt:bloom (9af45e8). Q = request, A = the response to a Q.
-  _summary(s, peer, kind, now) {
-    const { snap, n } = this._snapshot(s, now);
+  // the Bloom covers shard sIdx of 2^bits (0a35465).
+  _summary(s, peer, kind, now, sIdx, bits) {
+    const { snap, n } = this._snapshot(s, now, sIdx, bits);
     return {
-      tag: TAG.S, len: this.cal.S, kT: kind === 'A' ? K_SYNC_A : K_SYNC, kR: peer, kind, snap,
+      tag: TAG.S, len: this.cal.S, kT: kind === 'A' ? K_SYNC_A : K_SYNC, kR: peer, kind, snap, sIdx, bits,
       d1: this.h1[s], d2: this.h2[s], cnt: this.envCount[s], n, at: now,
     };
   }
+
+  // Store.BloomShardBits: the fewest shard bits (>= minBits, <= 4) with at most 180 keys per 1024-bit filter.
+  _shardBits(s, minBits) {
+    let bits = Math.max(0, Math.min(4, minBits | 0));
+    const c = this.rej[s], total = this.envCount[s] + (c ? c.size : 0);
+    while (bits < 4 && total > 180 * (1 << bits)) bits++;
+    return bits;
+  }
+  // Byte 9 of SHA-256(id:ts) stands in as a fixed per-item hash byte.
+  static shardByte(item) { return AbstractEngine.mix(Math.imul(item, 0x9e3779b1) + 0x51ed27) & 255; }
 
   _beaconFriends(s, p, max, now) {
     const w = this.world;
@@ -608,9 +636,11 @@ class AbstractEngine {
         this._serve(rs, r, sp, rec, cands, e.snap, this.missFp, needA ? this.MAX_FRAMES - 1 : this.MAX_FRAMES);
         if (needA) {
           rec.rx = 0; rec.rxF = 0;
-          this._fuMap(rs).set(sp, { due: now + this.FOLLOWUP, known: true, k1: e.d1, k2: e.d2, deferred: false });
+          const myBits = this._shardBits(rs, 0), mod = 1 << myBits, aIdx = e.sIdx % mod;
+          rec.cursor = (aIdx + 1) % mod;
+          this._fuMap(rs).set(sp, { due: now + this.FOLLOWUP, known: true, k1: e.d1, k2: e.d2, deferred: false, last: aIdx, bits: myBits, rem: mod - 1 });
           this.st.sResponseSent++;
-          this._toPeer(rs, r, sp, this._summary(rs, sp, 'A', now), PRI_LOW);
+          this._toPeer(rs, r, sp, this._summary(rs, sp, 'A', now, aIdx, myBits), PRI_LOW);
         }
         return;
       }
@@ -759,23 +789,44 @@ class AbstractEngine {
     return 1;
   }
 
-  // What our Bloom summary covers: the store (minus superseded votes) plus the live negative cache.
-  // Returns the snapshot words and how many keys went into the filter.
-  _snapshot(s, now) {
+  // What our Bloom summary covers: the store (minus superseded votes) plus the live negative cache, restricted
+  // to shard sIdx of 2^bits. Returns the snapshot words and how many keys went into the filter.
+  _snapshot(s, now, sIdx = 0, bits = 0) {
     const m = this.m, W = m.W, base = s * W;
     const snap = m.hold.slice(base, base + W);
-    let n = this.envCount[s];
+    const mask = bits ? this._shardMask(bits, sIdx) : null;
     const g = this.gone[s];
     if (g) for (const it of g) snap[it >>> 5] &= ~(1 << (it & 31));
+    let n = 0;
+    if (mask) { for (let k = 0; k < W; k++) { snap[k] &= mask[k]; n += popcnt(snap[k]); } }
+    else n = this.envCount[s];
     const c = this.rej[s];
     if (c) {
       for (const [it, exp] of c) {
         if (exp <= now) { c.delete(it); continue; }
         const wi = it >>> 5, bit = 1 << (it & 31);
+        if (mask && !(mask[wi] & bit)) continue;
         if (!(snap[wi] & bit)) { snap[wi] |= bit; n++; }
       }
     }
     return { snap, n };
+  }
+
+  // Bit mask of the envelope items in shard idx of 2^bits (cert pseudo items excluded), rebuilt when items are added.
+  _shardMask(bits, idx) {
+    const m = this.m, nItems = m.items.length;
+    if (this.maskItems !== nItems || this.maskW !== m.W) { this.masks = new Map(); this.maskItems = nItems; this.maskW = m.W; }
+    const key = bits * 16 + idx;
+    let mask = this.masks.get(key);
+    if (!mask) {
+      mask = new Uint32Array(m.W);
+      const mod = 1 << bits;
+      for (let it = 0; it < nItems; it++) {
+        if (m.itemCls[it] !== 3 && AbstractEngine.shardByte(it) % mod === idx) mask[it >>> 5] |= 1 << (it & 31);
+      }
+      this.masks.set(key, mask);
+    }
+    return mask;
   }
 
   // Store.MissingForBloom(bf, SYNC_BATCH_ITEMS): the prioritised envelopes missing from the peer's summary (at
@@ -787,8 +838,10 @@ class AbstractEngine {
     const cands = [];
     let fpItems = null;
     const gone = this.gone[rs];
+    const mask = e.bits ? this._shardMask(e.bits, e.sIdx) : null;
     for (let k = 0; k < W; k++) {
       let word = m.hold[base + k] & ~(k < snap.length ? snap[k] : 0);
+      if (mask) word &= mask[k];
       while (word) {
         const b = 31 - Math.clz32(word & -word);
         word &= word - 1;
@@ -1016,7 +1069,7 @@ class AbstractEngine {
     const m = this.contacts[s];
     if (m) for (const r of m.values()) {
       r.syncAt = -999; r.hasSd = false; r.certU = -1e9; r.kids = null;
-      r.stTries = 0; r.rx = 0; r.rxF = 0; r.lastIn = -999;
+      r.stTries = 0; r.cursor = 0; r.rx = 0; r.rxF = 0; r.lastIn = -999;
     }
     this.nextGuild[s] = t + 4 + this._rnd(s) * 16;
     this.nextFriends[s] = t + 3 + this._rnd(s) * 10;
