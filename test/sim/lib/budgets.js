@@ -25,7 +25,34 @@ function sharedMetrics(s) {
       duplicates: { duplicateRatio: a.duplicateRatio, wastedBytes: a.wastedBytes },
       overhead: { wireBytesPerContentByte: a.protocolBytesPerContentByte },
     },
+    // Cross-guild reach (sim only): share of (tracked post, other guild with AzNet members) pairs reached,
+    // and the same over the guilds that are statically connected to the author (see metrics.js).
+    boundary: s.boundary ? {
+      guildReachedPct: pct(s.boundary.guild.reached), guildReachedOfConnectedPct: pct(s.boundary.guild.reachedOfConnected),
+      guildHopP50: s.boundary.guild.p50,
+    } : undefined,
+    // Per-role figures under the same names as the whole-population ones (sim only):
+    // roles.<group>.clientLimits.* and roles.<group>.perClient.*; groups are listed in metrics.js _roles.
+    roles: s.roles ? sharedRoles(s.roles) : undefined,
   };
+}
+
+function sharedRoles(roles) {
+  const out = {};
+  for (const [name, g] of Object.entries(roles.groups)) {
+    const has = g.sampled > 0;
+    out[name] = {
+      clients: g.n,
+      perClient: { txBytesPerSec: { avg: g.txBytesPerSec }, rxBytesPerSec: { avg: g.rxBytesPerSec }, txMsgsPerSec: { avg: g.txMsgsPerSec } },
+      clientLimits: {
+        maxClient1sBytesInclOverhead: g.n ? g.peak1sBytesInclOverhead.max : null,
+        nonWhisperMsgsPerSecOver60s: has ? g.nonWhisperMsgsPerSecOver60s : null,
+        whisperMsgsPerSecOver60s: has ? g.whisperMsgsPerSecOver60s : null,
+        distinctWhisperTargetsPerMinute: has ? g.distinctWhisperTargetsPerMinute : null,
+      },
+    };
+  }
+  return out;
 }
 
 function get(obj, dotted) { let o = obj; for (const p of dotted.split('.')) { if (o == null) return undefined; o = o[p]; } return o; }
