@@ -867,5 +867,88 @@ test('11. Sharded Bloom summaries: large stores (>180 items) partition into <idx
   assert.ok(shardsAsked.every(s => /^[0-3]\.2$/.test(s)), `all Q requests used 2-bit shards: ${shardsAsked.join(', ')}`);
 });
 
+test('12. Newcomer serving-peer cap: a cold joiner in a 12-node guild is served by <= 2 peers with zero crowd S whispers', () => {
+  const bus = createMeshBus();
+  const peers = [];
+  for (let i = 1; i <= 11; i++) {
+    const p = bus.addNode('Member' + i, { guild: 'MegaGuild' });
+    lua.lua_pushcfunction(p.L, (Ls) => {
+      const msg = lua.lua_tojsstring(Ls, 1);
+      const raw = crypto.createHash('sha256').update(msg, 'latin1').digest();
+      lua.lua_pushlstring(Ls, raw, raw.length);
+      return 1;
+    });
+    lua.lua_setglobal(p.L, '__fastSha');
+    p.exec(`
+      local A, C = AzNet, AzNet.Crypto
+      C.SHA256Raw = __fastSha
+      C.MintPoW = function() return "A" end
+      C.VerifyPoW = function() return true end
+      function C.GenerateKeyPair(extra)
+        local priv = C.HashId("priv:" .. A.PlayerFullName() .. ":" .. tostring(extra), 22)
+        local pub = C.HashId("pub:" .. priv, 32)
+        return priv, pub, C.KeyId(pub)
+      end
+      function C.ValidatePubKey(pub) return type(pub) == "string" and #pub == 32 end
+      function C.Sign(priv, pub, msg) return C.HashId("sig:" .. pub .. ":" .. tostring(msg), 32) .. "AAAAAAAAAAA" end
+      function C.Verify(pub, msg, sig) return sig == C.HashId("sig:" .. pub .. ":" .. tostring(msg), 32) .. "AAAAAAAAAAA" end
+      A.DB().identity = {}
+      A.RealmDB().certs = {}
+      A.Store.EnsureIdentity()
+    `);
+    peers.push(p);
+  }
+
+  // Publish 24 posts across the guild while Newbie is not yet created / online.
+  for (let i = 0; i < 24; i++) {
+    peers[i % peers.length].exec(`assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "Guild Post " .. ${i + 1}, body = "content " .. ${i + 1} }))`);
+    bus.tickAll(4, 0.25);
+  }
+  bus.tickAll(40, 0.25);
+  assert.equal(peers[0].json(`select(2, AzNet.Store.Digest())`), 24, 'all 11 guild members hold the 24 posts');
+
+  // Now Newbie logs in cold with an empty store!
+  const mark = bus.wireLog.length;
+  const newbie = bus.addNode('Newbie', { guild: 'MegaGuild' });
+  lua.lua_pushcfunction(newbie.L, (Ls) => {
+    const msg = lua.lua_tojsstring(Ls, 1);
+    const raw = crypto.createHash('sha256').update(msg, 'latin1').digest();
+    lua.lua_pushlstring(Ls, raw, raw.length);
+    return 1;
+  });
+  lua.lua_setglobal(newbie.L, '__fastSha');
+  newbie.exec(`
+    local A, C = AzNet, AzNet.Crypto
+    C.SHA256Raw = __fastSha
+    C.MintPoW = function() return "A" end
+    C.VerifyPoW = function() return true end
+    function C.GenerateKeyPair(extra)
+      local priv = C.HashId("priv:" .. A.PlayerFullName() .. ":" .. tostring(extra), 22)
+      local pub = C.HashId("pub:" .. priv, 32)
+      return priv, pub, C.KeyId(pub)
+    end
+    function C.ValidatePubKey(pub) return type(pub) == "string" and #pub == 32 end
+    function C.Sign(priv, pub, msg) return C.HashId("sig:" .. pub .. ":" .. tostring(msg), 32) .. "AAAAAAAAAAA" end
+    function C.Verify(pub, msg, sig) return sig == C.HashId("sig:" .. pub .. ":" .. tostring(msg), 32) .. "AAAAAAAAAAA" end
+    A.DB().identity = {}
+    A.RealmDB().certs = {}
+    A.Store.EnsureIdentity()
+  `);
+
+  bus.tickAll(240, 0.25); // 60 simulated seconds
+  assert.equal(newbie.json(`select(2, AzNet.Store.Digest())`), 24, 'Newbie caught up all 24 posts');
+  assert.equal(newbie.exec(`return (AzNet.Store.Digest())`), peers[0].exec(`return (AzNet.Store.Digest())`), 'digests agree');
+
+  const since = bus.wireLog.slice(mark);
+  const crowdSWhispers = since.filter(f => f.from !== 'Newbie-Forever' && f.target === 'Newbie-Forever' && f.text.startsWith('S\tQ\t'));
+  assert.equal(crowdSWhispers.length, 0, 'zero guildmates pushed unsolicited S\\tQ whispers at the newcomer');
+
+  const servers = new Set(
+    since.filter(f => f.from !== 'Newbie-Forever' && f.target === 'Newbie-Forever' && /^[EKC]\t/.test(f.text)).map(f => f.from)
+  );
+  assert.ok(servers.size >= 1 && servers.size <= 2, `Newbie was served by ${servers.size} peer(s) (<= 2): ${[...servers].join(', ')}`);
+});
+
+
 
 
