@@ -1,6 +1,6 @@
 {
   "name": "capital-rush",
-  "description": "Evening rush in the capital: almost everyone idles in two hub cells, weak guild coverage, constant stream of passers-by. YELL proximity dominates.",
+  "description": "Study variant (client.limits = classic-yell): what if yell-range addon messages delivered, as on Classic. Everyone idles in two capital cells with constant passers-by. Not the Forever client, where YELL sends fail.",
   "players": 300,
   "duration": 600,
   "adoption": {
@@ -45,5 +45,8 @@
   "activity": {
     "posts": 12,
     "votesPerPost": 8
+  },
+  "client": {
+    "limits": "classic-yell"
   }
 }

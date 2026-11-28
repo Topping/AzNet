@@ -60,3 +60,48 @@ test('trace export: node mode for small runs, cluster mode above trace.maxNodes'
   assert.ok(big.nodes.count <= 200);
   assert.equal(big.nodes.size.reduce((a, b) => a + b, 0), big.meta.adopters);
 });
+
+test('client rules: YELL fails under forever, delivers under classic-yell; the bucket throttles', () => {
+  const run = (limits) => runSim(loadScenario('capital-rush', { engine: 'abstract', duration: 300, 'client.limits': limits })).summary;
+  const forever = run('forever'), classic = run('classic-yell'), none = run('none');
+  assert.equal(forever.server.byChannel.YELL.frames, 0);
+  assert.ok(forever.limits.invalidChatType > 0);
+  assert.ok(classic.server.byChannel.YELL.frames > 0);
+  assert.equal(none.limits.throttled, 0);
+  assert.ok(forever.limits.unverified.length > 0, 'unverified assumptions are reported');
+});
+
+test('amplification accounting is consistent and budgets are scored', () => {
+  const s = runSim(loadScenario('single-guild', { engine: 'abstract' })).summary;
+  const a = s.amplification;
+  for (const k of ['P', 'R', 'V', 'K']) {
+    const v = a.byKind[k];
+    assert.ok(v.neededDeliveries > 0, k);
+    assert.ok(v.deliveriesPerNeeded >= 1, `${k} ${v.deliveriesPerNeeded}`);
+    assert.ok(v.duplicateRatio >= 0 && v.duplicateRatio < 1);
+  }
+  assert.ok(a.protocolBytesPerContentByte > 1);
+  assert.equal(s.reachability.largestComponentShare, 1);
+  assert.ok(s.budgets.length >= 8 && s.budgets.every(b => 'pass' in b));
+  assert.ok(s.window60s.samples > 0);
+});
+
+test('worker pool returns the same summary as an in-process run', async () => {
+  const { runMany } = require('./lib/pool');
+  const set = { engine: 'abstract', duration: 200, seed: 5 };
+  const strip = (s) => { const c = JSON.parse(JSON.stringify(s)); delete c.wallSec; delete c.timing; return JSON.stringify(c); };
+  const local = runSim(loadScenario('single-guild', set)).summary;
+  const { results, pool } = await runMany([{ scenario: 'single-guild', set, label: 'a' }, { scenario: 'tiny-friends', set, label: 'b' }], { jobs: 2 });
+  assert.equal(results[0].error, undefined);
+  assert.equal(strip(results[0].summary), strip(local));
+  assert.equal(results[1].summary.scenario, 'tiny-friends');
+  assert.equal(pool.tasks, 2);
+});
+
+test('probe scenario: one scripted event happens exactly once at the chosen time', () => {
+  const { probeScenario } = require('./lib/probe');
+  const base = runSim(probeScenario('single-guild', { engine: 'abstract' }, 'base', 120));
+  const post = runSim(probeScenario('single-guild', { engine: 'abstract' }, 'P', 120));
+  assert.equal(post.summary.items.posts, base.summary.items.posts + 1);
+  assert.ok(post.world.scriptLog.some(e => e.kind === 'P' && e.t >= 660));
+});
