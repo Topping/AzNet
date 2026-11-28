@@ -1,13 +1,15 @@
 'use strict';
 // Calibration: run the full-fidelity Lua engine and the abstract model on the
-// same scenario and seeds, and report the abstract model's error per metric.
-// With --fit, the abstract frame-size model is refitted from the Lua run.
+// same scenario and seeds (as parallel worker processes), and report the
+// abstract model's error per metric. With --fit, the abstract frame-size model
+// is first refitted from one in-process Lua run.
 
 const fs = require('node:fs');
 const path = require('node:path');
 const { loadScenario } = require('./scenario');
 const { runSim } = require('./sim');
 const report = require('./report');
+const { runMany, poolLine } = require('./pool');
 const { DEFAULT_CAL } = require('./engine-abstract');
 
 const CAL_FILE = path.join(__dirname, 'calibration.json');
@@ -21,6 +23,8 @@ const COMPARE = [
   'GUILD/s', 'YELL/s', 'PARTY/s', 'RAID/s', 'WHISPER/s', 'BNET/s',
   'B/s', 'S/s', 'K/s', 'P/s', 'V/s',
   'whisper.offline', 'whisper.nonAzNet',
+  'amp.deliv/needed', 'amp.dup', 'amp.wasted', 'amp.P', 'amp.V', 'amp.K', 'bytes/content',
+  'msg60.p99', 'bytes60.p99', 'wtargets.p99', 'throttled',
 ];
 
 function linfit(pairs) {
@@ -52,52 +56,53 @@ function fitSizes(luaRes) {
   return { sizes, samples: { P: eng.sizeSamples.P.length, R: eng.sizeSamples.R.length, meanNameLen: Math.round(nl * 10) / 10 } };
 }
 
-function calibrate(args) {
+async function calibrate(args) {
   const seeds = args.seeds || 1;
   const base = loadScenario(args.scenario, args.set);
-  const lua = [], abs = [];
-  let lastLua = null;
-  for (let k = 0; k < seeds; k++) {
-    const seed = base.seed + k;
-    if (!args.quiet) process.stderr.write(`  seed ${seed}: lua ...`);
-    const l = runSim(loadScenario(args.scenario, { ...args.set, seed, engine: 'lua' }), { addonDir: args.addonDir });
-    lua.push(l.summary); lastLua = l;
-    if (args.fit && k === 0) {
-      const fit = fitSizes(l);
-      fs.writeFileSync(CAL_FILE, JSON.stringify({ fittedFrom: { scenario: base.name, players: base.players, seed }, ...fit }, null, 1) + '\n');
-      if (!args.quiet) process.stderr.write(` fitted sizes -> ${path.relative(process.cwd(), CAL_FILE)} ...`);
-    }
-    if (!args.quiet) process.stderr.write(` ${l.summary.wallSec}s, abstract ...`);
-    const a = runSim(loadScenario(args.scenario, { ...args.set, seed, engine: 'abstract' }), {});
-    abs.push(a.summary);
-    if (!args.quiet) process.stderr.write(` ${a.summary.wallSec}s\n`);
+  if (args.fit) {
+    if (!args.quiet) process.stderr.write('  fitting frame sizes from one Lua run ...');
+    const l = runSim(loadScenario(args.scenario, { ...args.set, engine: 'lua' }), { addonDir: args.addonDir });
+    fs.writeFileSync(CAL_FILE, JSON.stringify({ fittedFrom: { scenario: base.name, players: base.players, seed: base.seed }, ...fitSizes(l) }, null, 1) + '\n');
+    if (!args.quiet) process.stderr.write(` saved ${path.relative(process.cwd(), CAL_FILE)}\n`);
   }
-  const mean = (list, key) => {
-    const v = list.map(s => report.metricValue(s, key)).filter(x => typeof x === 'number');
-    return v.length ? v.reduce((p, c) => p + c, 0) / v.length : null;
-  };
-  const sd = (list, key) => {
-    const v = list.map(s => report.metricValue(s, key)).filter(x => typeof x === 'number');
-    if (v.length < 2) return null;
-    const m = v.reduce((p, c) => p + c, 0) / v.length;
-    return Math.sqrt(v.reduce((p, c) => p + (c - m) * (c - m), 0) / (v.length - 1));
-  };
+  const tasks = [];
+  for (let k = 0; k < seeds; k++) {
+    for (const engine of ['lua', 'abstract']) {
+      tasks.push({
+        scenario: args.scenario, set: { ...args.set, seed: base.seed + k, engine }, addonDir: args.addonDir, engine,
+        label: `${base.name} seed=${base.seed + k} ${engine}`,
+        memMB: engine === 'lua' ? Math.round(300 + base.players * base.adoption.rate * 2.5) : 300,
+      });
+    }
+  }
+  const onDone = args.quiet || args.json ? undefined : (r, d, n) => process.stderr.write(`  [${d}/${n}] ${r.task.label}${r.error ? ' FAILED: ' + r.error : ` (${r.summary.wallSec}s)`}\n`);
+  const { results, pool } = await runMany(tasks, { jobs: args.jobs, onDone });
+  const bad = results.find(r => r.error);
+  if (bad) throw new Error(`calibration run failed (${bad.task.label}): ${bad.error}`);
+  const lua = results.filter(r => r.task.engine === 'lua').map(r => r.summary);
+  const abs = results.filter(r => r.task.engine === 'abstract').map(r => r.summary);
+
+  const vals = (list, key) => list.map(s => report.metricValue(s, key)).filter(x => typeof x === 'number');
+  const mean = (v) => (v.length ? v.reduce((p, c) => p + c, 0) / v.length : null);
+  const sd = (v) => { if (v.length < 2) return null; const m = mean(v); return Math.sqrt(v.reduce((p, c) => p + (c - m) * (c - m), 0) / (v.length - 1)); };
   const rows = [];
   for (const key of COMPARE) {
-    const l = mean(lua, key), a = mean(abs, key);
+    const l = mean(vals(lua, key)), a = mean(vals(abs, key));
     if ((l == null || l === 0) && (a == null || a === 0)) continue;
     const err = l ? (100 * (a - l) / l) : null;
-    rows.push([key, l, a, err == null ? 'n/a' : (err >= 0 ? '+' : '') + err.toFixed(1) + '%', seeds > 1 ? sd(lua, key) : 'n/a']);
+    rows.push([key, l, a, err == null ? 'n/a' : (err >= 0 ? '+' : '') + err.toFixed(1) + '%', seeds > 1 ? sd(vals(lua, key)) : 'n/a']);
   }
   const headers = ['metric', 'lua (real addon)', 'abstract', 'error', 'lua sd across seeds'];
   const result = {
     scenario: base.name, players: base.players, adopters: lua[0].adopters, duration: base.duration, seeds,
-    luaWallSec: lua.map(s => s.wallSec), abstractWallSec: abs.map(s => s.wallSec), headers, rows,
+    limits: lua[0].limits ? lua[0].limits.profile : null,
+    luaWallSec: lua.map(s => s.wallSec), abstractWallSec: abs.map(s => s.wallSec), pool, headers, rows,
   };
   if (args.json) console.log(JSON.stringify(result, null, 1));
   else {
-    console.log(`\nCalibration: ${base.name}, ${base.players} players / ${lua[0].adopters} adopters, ${base.duration}s, ${seeds} seed(s)`);
-    console.log(`  wall time: lua ${lua.map(s => s.wallSec + 's').join(', ')} | abstract ${abs.map(s => s.wallSec + 's').join(', ')}\n`);
+    console.log(`\nCalibration: ${base.name}, ${base.players} players / ${lua[0].adopters} adopters, ${base.duration}s, ${seeds} seed(s), client rules "${result.limits}"`);
+    console.log(`  per-run wall time: lua ${lua.map(s => s.wallSec + 's').join(', ')} | abstract ${abs.map(s => s.wallSec + 's').join(', ')}`);
+    console.log('  ' + poolLine(pool) + '\n');
     report.table(headers, rows);
   }
   if (args.out) {
@@ -107,7 +112,6 @@ function calibrate(args) {
     fs.writeFileSync(f + '.md', report.markdownTable(headers, rows) + '\n');
     if (!args.json) console.log(`\n  Wrote ${f}.{json,md}`);
   }
-  void lastLua;
   return result;
 }
 

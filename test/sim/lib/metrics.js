@@ -80,12 +80,27 @@ class Metrics {
     this.tagFrames = new Float64Array(nt); this.tagDeliv = new Float64Array(nt); this.tagBytes = new Float64Array(nt);
     this.whispers = { sent: 0, toOffline: 0, toNonAdopter: 0, unreachable: 0, bnetSent: 0, bnetToNonAdopter: 0, bnetToOffline: 0 };
 
+    // ---- amplification: how many copies of each item travel per recipient that needed it
+    this.kindFrames = new Float64Array(4); this.kindCopies = new Float64Array(4);
+    this.rxUseful = new Float64Array(4); this.rxDup = new Float64Array(4); this.rxOther = new Float64Array(4);
+    this.usefulBytes = new Float64Array(4); this.dupBytesKind = new Float64Array(4); this.dupBytesChan = new Float64Array(nc);
+    this.contentBytes = 0;
+    // ---- 60 s windows and whisper fan-out, on a sample of clients (all of them up to 4,000)
+    this.winEvery = Math.max(1, Math.ceil(nAd / 4000));
+    const nWin = Math.ceil(nAd / this.winEvery);
+    this.winMsgs = new Float32Array(nWin); this.winBytes = new Float32Array(nWin);
+    this.winTargets = new Array(nWin).fill(null);
+    this.winMinute = 0;
+    this.winSamples = { msgs: [], bytes: [], targets: [] };
+    this.limits = null;
+
     // ---- time series
     this.sampleSec = sc.metrics.sampleSec;
     this.nextSample = 0;
     this.ivChanDeliv = new Float64Array(nc); this.ivTagDeliv = new Float64Array(nt);
-    this.ivTxBytes = 0; this.ivMaxTx = 0; this.ivMaxRx = 0;
+    this.ivTxBytes = 0; this.ivTxFrames = 0; this.ivMaxTx = 0; this.ivMaxRx = 0;
     this.series = {
+      frames: [], bytes: [],
       t: [], online: [], covP: [], covR: [], covV: [], covK: [], digest: [], distinctDigests: [],
       items: [], txAvg: [], txMax: [], rxMax: [], deliv: CH_NAMES.map(() => []), delivTag: TAGS.map(() => []),
     };
@@ -264,8 +279,19 @@ class Metrics {
     this._touch(s);
     this.chanFrames[chan]++; this.chanBytes[chan] += bytes;
     this.tagFrames[tag]++; this.tagBytes[tag] += bytes;
-    this.ivTxBytes += bytes;
+    this.ivTxBytes += bytes; this.ivTxFrames++;
+    if (s % this.winEvery === 0) { const k = s / this.winEvery; this.winMsgs[k]++; this.winBytes[k] += bytes; }
   }
+
+  // A frame carrying an item of class cls (P/R/V/K) left a client towards `copies` recipients.
+  itemTx(cls, copies) { this.kindFrames[cls]++; this.kindCopies[cls] += copies; }
+  // A recipient processed an item: code 1 = it needed it, 0 = duplicate, 2 = rejected or parked (missing cert, quota).
+  itemRx(cls, code, bytes, chan) {
+    if (code === 1) { this.rxUseful[cls]++; this.usefulBytes[cls] += bytes; }
+    else if (code === 0) { this.rxDup[cls]++; this.dupBytesKind[cls] += bytes; this.dupBytesChan[chan] += bytes; }
+    else this.rxOther[cls]++;
+  }
+  content(bytes) { this.contentBytes += bytes; }
 
   _rx(player, bytes) {
     const s = this.world.slot[player];
@@ -293,7 +319,11 @@ class Metrics {
   unicast(t, sender, chan, tag, bytes, dest, status) {
     this._tx(sender, chan, tag, bytes);
     const wh = this.whispers;
-    if (chan === CH.BNET) wh.bnetSent++; else wh.sent++;
+    if (chan === CH.BNET) wh.bnetSent++; else {
+      wh.sent++;
+      const s = this.world.slot[sender];
+      if (s % this.winEvery === 0) { const k = s / this.winEvery; (this.winTargets[k] || (this.winTargets[k] = new Set())).add(dest); }
+    }
     if (status === 0) {
       this._rx(dest, bytes);
       this.chanDeliv[chan]++; this.chanDelivBytes[chan] += bytes;
@@ -334,6 +364,20 @@ class Metrics {
       T.length = 0;
       this.curSec = sec;
     }
+    const minute = Math.floor(t / 60);
+    if (minute !== this.winMinute) {
+      const w = this.world, W = this.winSamples;
+      for (let k = 0; k < this.winMsgs.length; k++) {
+        const p = w.adPlayer[k * this.winEvery];
+        if (w.online[p] && t - w.loginAt[p] >= 60) {
+          W.msgs.push(this.winMsgs[k] / 60); W.bytes.push(this.winBytes[k] / 60);
+          W.targets.push(this.winTargets[k] ? this.winTargets[k].size : 0);
+        }
+        this.winMsgs[k] = 0; this.winBytes[k] = 0;
+        if (this.winTargets[k]) this.winTargets[k].clear();
+      }
+      this.winMinute = minute;
+    }
     if (t >= this.nextSample) { this.sample(t, engine); this.nextSample += this.sampleSec; }
   }
 
@@ -352,6 +396,7 @@ class Metrics {
     S.digest.push(round(d.modalShare, 4)); S.distinctDigests.push(d.distinct);
     S.items.push(this.classCount[0] + this.classCount[1] + this.classCount[2]);
     const dt = this.sampleSec;
+    S.frames.push(this.ivTxFrames); S.bytes.push(this.ivTxBytes); this.ivTxFrames = 0;
     S.txAvg.push(round(this.ivTxBytes / dt / Math.max(1, on), 2));
     S.txMax.push(Math.round(this.ivMaxTx)); S.rxMax.push(Math.round(this.ivMaxRx));
     for (let c = 0; c < CH_NAMES.length; c++) { S.deliv[c].push(round(this.ivChanDeliv[c] / dt, 2)); this.ivChanDeliv[c] = 0; }
@@ -464,6 +509,57 @@ class Metrics {
     }
     const avgOnline = this.onlineIntegral / D;
 
+    // Amplification.
+    const ampKind = {};
+    let useful = 0, dup = 0, other = 0, wasted = 0;
+    for (let c = 0; c < 4; c++) {
+      const u = this.rxUseful[c], d = this.rxDup[c], o = this.rxOther[c];
+      useful += u; dup += d; other += o; wasted += this.dupBytesKind[c];
+      ampKind[CLASSES[c]] = {
+        neededDeliveries: u, duplicateDeliveries: d, rejectedOrParked: o, framesSent: this.kindFrames[c],
+        deliveriesPerNeeded: u ? round((u + d + o) / u, 3) : null, framesPerNeeded: u ? round(this.kindFrames[c] / u, 3) : null,
+        duplicateRatio: u + d + o ? round(d / (u + d + o), 4) : null, wastedBytes: this.dupBytesKind[c],
+      };
+    }
+    const wastedByChannel = {};
+    for (let c = 0; c < CH_NAMES.length; c++) if (this.dupBytesChan[c]) wastedByChannel[CH_NAMES[c]] = this.dupBytesChan[c];
+    const amplification = {
+      byKind: ampKind,
+      deliveriesPerNeeded: useful ? round((useful + dup + other) / useful, 3) : null,
+      duplicateRatio: useful + dup + other ? round(dup / (useful + dup + other), 4) : null,
+      wastedBytes: wasted, wastedShareOfDeliveredBytes: delivBytes ? round(wasted / delivBytes, 4) : null, wastedByChannel,
+      controlFramesShare: frames ? round((this.tagFrames[0] + this.tagFrames[1] + this.tagFrames[2]) / frames, 4) : null,
+      userContentBytes: this.contentBytes,
+      protocolBytesPerContentByte: this.contentBytes ? round(bytes / this.contentBytes, 1) : null,
+      deliveredBytesPerContentByte: this.contentBytes ? round(delivBytes / this.contentBytes, 1) : null,
+    };
+    const WS = this.winSamples;
+    const window60s = {
+      sampledClients: this.winMsgs.length, samples: WS.msgs.length,
+      msgsPerSec: roundAll(quantiles(WS.msgs), 4), bytesPerSec: roundAll(quantiles(WS.bytes), 1),
+      whisperTargetsPerMin: roundAll(quantiles(WS.targets), 1),
+    };
+    const lim = this.limits;
+    const limits = lim ? { profile: lim.p.name, label: lim.p.label, ...lim.counts, unverified: lim.p.unverified } : null;
+
+    // Static reachability: can gossip get from any client to any other at all (guild, same-faction
+    // friends, same-realm Battle.net friends)? Groups and proximity can only add to this.
+    const parent = new Int32Array(nAd);
+    for (let s = 0; s < nAd; s++) parent[s] = s;
+    const find = (x) => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
+    const union = (a, b) => { a = find(a); b = find(b); if (a !== b) parent[a] = b; };
+    for (const g of w.guilds) { let first = -1; for (let k = 0; k < g.members.length; k++) { const s = w.slot[g.members[k]]; if (s < 0) continue; if (first < 0) first = s; else union(first, s); } }
+    for (let s = 0; s < nAd; s++) {
+      const p = w.adPlayer[s];
+      for (const f of w.charFriends[p]) if (w.slot[f] >= 0) union(s, w.slot[f]);
+      for (const f of w.bnetFriends[p]) if (w.slot[f] >= 0 && w.realm[f] === w.realm[p]) union(s, w.slot[f]);
+    }
+    const compSize = new Map();
+    for (let s = 0; s < nAd; s++) { const r = find(s); compSize.set(r, (compSize.get(r) || 0) + 1); }
+    let largest = 0, singles = 0;
+    for (const v of compSize.values()) { if (v > largest) largest = v; if (v === 1) singles++; }
+    const reachability = { components: compSize.size, largestComponentShare: round(largest / nAd, 4), isolatedClients: singles };
+
     let guildMax = 0, guilded = 0, cf = 0, bf = 0;
     for (const g of w.guilds) { if (g.members.length > guildMax) guildMax = g.members.length; guilded += g.members.length; }
     for (let i = 0; i < w.N; i++) { cf += w.charFriends[i].length; bf += w.bnetFriends[i].length; }
@@ -495,6 +591,7 @@ class Metrics {
         byChannel: byChan, byFrameType: byTag,
       },
       whispers: this.whispers,
+      amplification, window60s, limits, reachability,
       coldJoin: catchup('cold'), rejoin: catchup('rejoin'),
       boundary: { guild: lat(gLat, gPairs), faction: lat(fLat, fPairs), realm: lat(rLat, rPairs) },
       world: w.stats,

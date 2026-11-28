@@ -13,6 +13,11 @@ function runSim(sc, opts = {}) {
   const t0 = Date.now();
   const world = new World(sc);
   const metrics = new Metrics(world, sc);
+  const { ClientLimits } = require('./limits');
+  const limits = new ClientLimits(world, sc);
+  metrics.limits = limits;
+  opts = { ...opts, limits };
+  const cpu0 = process.cpuUsage();
   const engineName = pickEngine(sc, world);
   let engine;
   if (engineName === 'lua') {
@@ -74,7 +79,9 @@ function runSim(sc, opts = {}) {
     setupSec: Math.round(setupSec * 100) / 100, runSec: Math.round(runSec * 100) / 100,
     simSecPerWallSec: Math.round(sc.duration / Math.max(1e-3, runSec)),
     peakRssMB: Math.round(process.memoryUsage().rss / 1048576),
+    cpuSec: Math.round((process.cpuUsage(cpu0).user + process.cpuUsage(cpu0).system) / 1e4) / 100,
   };
+  summary.budgets = require('./budgets').score(summary);
   return { summary, series: metrics.series, trace: trace ? trace.build(summary) : null, world, metrics, engine };
 }
 

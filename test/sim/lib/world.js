@@ -21,7 +21,7 @@ const CH = { GUILD: 0, PARTY: 1, RAID: 2, YELL: 3, WHISPER: 4, BNET: 5 };
 const CH_NAMES = ['GUILD', 'PARTY', 'RAID', 'YELL', 'WHISPER', 'BNET'];
 
 const EV_SESS = 1, EV_MOVE = 2, EV_COMBAT = 3, EV_GFORM_PARTY = 4, EV_GFORM_RAID = 5,
-  EV_GEND = 6, EV_GCOMBAT = 7, EV_ACTION = 8, EV_SCHED = 9;
+  EV_GEND = 6, EV_GCOMBAT = 7, EV_ACTION = 8, EV_SCHED = 9, EV_SCRIPT = 10;
 
 function shuffle(arr, rng) {
   for (let i = arr.length - 1; i > 0; i--) {
@@ -304,10 +304,25 @@ class World {
         if (tt < D - 1) actions.push({ t: tt, kind: 'V', post: k, cands: cands(this.voteSampler), val: rng() < 0.85 ? 1 : -1 });
       }
     }
+    // activity.script: explicit single events at fixed times (used by --probe).
+    //   P / R / V  publish; R and V target the most recently published post
+    //   VC         a previous voter on that post flips their vote
+    let nScriptPosts = 0;
+    this.sessionScript = [];
+    for (const ev of act.script || []) {
+      if (ev.kind === 'P') actions.push({ ...mkPost(ev.t, nPosts + nScriptPosts++), scripted: true });
+      else if (ev.kind === 'R') actions.push({ t: ev.t, kind: 'R', post: -2, cands: cands(this.voteSampler), bodyLen: 60, scripted: true });
+      else if (ev.kind === 'V') actions.push({ t: ev.t, kind: 'V', post: -2, cands: cands(this.voteSampler), val: 1, scripted: true });
+      else if (ev.kind === 'VC') actions.push({ t: ev.t, kind: 'VC', post: -2, cands: new Int32Array(0), scripted: true });
+      else this.sessionScript.push(ev);       // cold-login, logout, login, party
+    }
     actions.sort((a, b) => a.t - b.t);
     this.actions = actions;
-    this.nPosts = nPosts;
-    this.postItem = new Int32Array(nPosts).fill(-1);   // post index -> engine item index
+    this.nPosts = nPosts + nScriptPosts;
+    this.lastPost = -1;
+    this.voters = new Map();
+    this.scriptLog = [];
+    this.postItem = new Int32Array(this.nPosts).fill(-1);   // post index -> engine item index
     this.voted = new Set();
 
     // Pre-existing content: published "before t=0" and already converged.
@@ -351,6 +366,18 @@ class World {
       p.author = alt;
       return true;
     });
+    // Scripted cold logins take the next unused adopters; other scripted session events fire as EV_SCRIPT.
+    let coldCursor = nCold;
+    this.scriptOut = [];
+    this.scriptRng = substream(sc.seed, 'script');
+    this.sessionScript.forEach((ev, idx) => {
+      if ((ev.kind === 'cold-login' || ev.kind === 'cold-reserve') && coldCursor < perm.length - 2) {
+        // cold-reserve keeps the client out without ever logging it in (the "no event" twin of cold-login)
+        const i = perm[coldCursor++];
+        this.cold[i] = 1;
+        if (ev.kind === 'cold-login') { this.nextSess[i] = ev.t; this.heap.push(ev.t, EV_SESS, i); }
+      } else if (ev.kind !== 'cold-reserve') this.heap.push(ev.t, EV_SCRIPT, idx);
+    });
     for (const p of this.preseed) p.item = -1;
     if (this.hooks.preseed) this.hooks.preseed(this.preseed);
     const f0 = this._onlineTarget(0);
@@ -392,6 +419,7 @@ class World {
   _login(i, t, initial) {
     const S = this.sc.sessions, rng = this.dyn;
     const wasCold = this.cold[i] === 1;
+    if (wasCold && this.sessionScript && this.sessionScript.length) this.scriptLog.push({ t, kind: 'cold-login' });
     this.cold[i] = 0;
     this.online[i] = 1;
     this.loginAt[i] = t;
@@ -617,24 +645,40 @@ class World {
   _doAction(a, t) {
     const h = this.hooks;
     let target = -1;
+    const post = a.post === -2 ? this.lastPost : a.post;
     if (a.kind !== 'P') {
-      target = this.postItem[a.post];
+      target = post >= 0 ? this.postItem[post] : -1;
       if (target < 0) { this.stats.actionsSkipped++; return; }
     }
-    for (let k = 0; k < a.cands.length; k++) {
-      const i = a.cands[k];
+    if (a.kind === 'VC') {
+      const who = (this.voters.get(post) || []).filter(i => this.online[i]).pop();
+      if (who === undefined) { this.stats.actionsSkipped++; return; }
+      h.publish({ kind: 'V', val: -1, change: true }, who, target, t);
+      this.scriptLog.push({ t, kind: 'VC' });
+      this.stats.actionsDone++;
+      return;
+    }
+    let cands = a.cands;
+    if (a.scripted) {
+      // Scripted events must happen: fall back to any eligible online adopter.
+      cands = Array.from(a.cands).concat(this.onlineAd);
+    }
+    for (let k = 0; k < cands.length; k++) {
+      const i = cands[k];
       if (!this.online[i] || this.afk[i] || this.combat[i]) continue;
       if (a.kind !== 'P') {
         if (!h.has(i, target)) continue;
         if (a.kind === 'V') {
-          const key = i * 1048576 + a.post;
+          const key = i * 1048576 + post;
           if (this.voted.has(key)) continue;
           this.voted.add(key);
         }
       }
       const item = h.publish(a, i, target, t);
       if (item >= 0) {
-        if (a.kind === 'P') this.postItem[a.post] = item;
+        if (a.kind === 'P') { this.postItem[post] = item; this.lastPost = post; }
+        if (a.kind === 'V') { if (!this.voters.has(post)) this.voters.set(post, []); this.voters.get(post).push(i); }
+        if (a.scripted) this.scriptLog.push({ t, kind: a.kind });
         this.stats.actionsDone++;
         return;
       }
@@ -692,6 +736,19 @@ class World {
           break;
         }
         case EV_ACTION: this._doAction(this.actions[a], et); break;
+        case EV_SCRIPT: {
+          const ev = this.sessionScript[a];
+          if (ev.kind === 'logout') {
+            const pool = this.onlineAd.filter(i => !this.afk[i] && this.groupOf[i] < 0);
+            if (pool.length > 2) { const i = pool.sort((x, y) => x - y)[Math.floor(this.scriptRng() * pool.length)]; this._logout(i, et); this.scriptOut.push(i); this.scriptLog.push({ t: et, kind: 'logout' }); }
+          } else if (ev.kind === 'login') {
+            const i = this.scriptOut.pop();
+            if (i !== undefined) { this._login(i, et, false); this.scriptLog.push({ t: et, kind: 'login' }); }
+          } else if (ev.kind === 'party') {
+            if (this._formGroup(et, false, { size: ev.size || 5, durationMin: ev.durationMin || 30 })) this.scriptLog.push({ t: et, kind: 'party' });
+          }
+          break;
+        }
       }
     }
     this.t = t;

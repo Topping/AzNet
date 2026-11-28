@@ -29,7 +29,25 @@ function printSummary(s, log = console.log) {
   log(`  Cold join  : ${cj.converged}/${cj.joins} caught up (95% of backlog) p50 ${num(cj.p50)}s p95 ${num(cj.p95)}s max ${num(cj.max)}s | returning: ${rj.converged}/${rj.joins} p50 ${num(rj.p50)}s`);
   const b = s.boundary;
   log(`  Boundaries : first copy into another guild p50 ${num(b.guild.p50)}s p95 ${num(b.guild.p95)}s (${pct(b.guild.reached)} of ${b.guild.pairs}) | other faction p50 ${num(b.faction.p50)}s (${pct(b.faction.reached)}) | other realm p50 ${num(b.realm.p50)}s (${pct(b.realm.reached)})`);
-  if (s.timing) log(`  Runtime    : setup ${s.timing.setupSec}s + run ${s.timing.runSec}s (${s.timing.simSecPerWallSec}x real time), RSS ${s.timing.peakRssMB} MB`);
+  const a = s.amplification;
+  if (a) {
+    const k = (n) => { const v = a.byKind[n]; return v.neededDeliveries ? `${n} ${num(v.deliveriesPerNeeded, 2)}x (${pct(v.duplicateRatio).trim()} dup)` : null; };
+    log(`  Redundancy : ${num(a.deliveriesPerNeeded, 2)} deliveries per recipient that needed the item | ${['P', 'R', 'V', 'K'].map(k).filter(Boolean).join('  ')}`);
+    log(`    wasted (duplicate) bytes ${pct(a.wastedShareOfDeliveredBytes).trim()} of delivered | control frames (B/S/W) ${pct(a.controlFramesShare).trim()} of sent | ${num(a.protocolBytesPerContentByte, 0)} protocol bytes sent per byte of user content`);
+  }
+  const w6 = s.window60s;
+  if (w6 && w6.samples) log(`  60 s window: client msg/s p50 ${num(w6.msgsPerSec.p50, 3)} p99 ${num(w6.msgsPerSec.p99, 3)} | B/s p99 ${num(w6.bytesPerSec.p99, 0)} | distinct whisper targets per minute p50 ${num(w6.whisperTargetsPerMin.p50, 0)} p99 ${num(w6.whisperTargetsPerMin.p99, 0)} max ${num(w6.whisperTargetsPerMin.max, 0)}`);
+  if (s.limits) {
+    const l = s.limits;
+    log(`  Client rule: ${l.profile} - ${l.throttled} throttle results, ${l.invalidChatType} sends on an invalid chat type (YELL), ${l.lockdownBlocked} blocked by encounter lockdown, ${l.receiveOnlyBlocked} from receive-only accounts`);
+    if (l.unverified && l.unverified.length) log(`    unverified assumptions in this profile: ${l.unverified.join('; ')}`);
+  }
+  if (s.reachability) log(`  Reachable  : largest connected component (guild + friends + same-realm BNet) holds ${pct(s.reachability.largestComponentShare).trim()} of AzNet clients; ${s.reachability.components} components, ${s.reachability.isolatedClients} isolated`);
+  if (s.budgets) {
+    const failed = s.budgets.filter(b => b.pass === false);
+    log(`  Budgets    : ${s.budgets.filter(b => b.pass).length}/${s.budgets.filter(b => b.pass != null).length} met` + (failed.length ? ' | OVER: ' + failed.map(b => `${b.name} = ${fmtCell(b.value)} (${b.limit})`).join('; ') : ''));
+  }
+  if (s.timing) log(`  Runtime    : setup ${s.timing.setupSec}s + run ${s.timing.runSec}s wall (${s.timing.simSecPerWallSec}x real time), CPU ${s.timing.cpuSec}s (${num(s.timing.cpuSec / Math.max(0.01, s.wallSec), 2)} cores), RSS ${s.timing.peakRssMB} MB`);
 }
 
 // Metrics shown in sweep tables / calibration: label -> path into the summary.
@@ -75,11 +93,39 @@ const KEY_METRICS = {
   'guild.reached': 'boundary.guild.reached',
   'faction.hop.p50': 'boundary.faction.p50',
   'wall.s': 'wallSec',
+  'amp.deliv/needed': 'amplification.deliveriesPerNeeded',
+  'amp.dup': 'amplification.duplicateRatio',
+  'amp.wasted': 'amplification.wastedShareOfDeliveredBytes',
+  'amp.P': 'amplification.byKind.P.deliveriesPerNeeded',
+  'amp.V': 'amplification.byKind.V.deliveriesPerNeeded',
+  'amp.K': 'amplification.byKind.K.deliveriesPerNeeded',
+  'bytes/content': 'amplification.protocolBytesPerContentByte',
+  'msg60.p99': 'window60s.msgsPerSec.p99',
+  'bytes60.p99': 'window60s.bytesPerSec.p99',
+  'wtargets.p99': 'window60s.whisperTargetsPerMin.p99',
+  'throttled': 'limits.throttled',
+  'reach.share': 'reachability.largestComponentShare',
+  'guild.hop.p95': 'boundary.guild.p95',
+  'online': 'population.avgAdoptersOnline',
+  'budgets.failed': 'budgetsFailed',
 };
 
-const DEFAULT_SWEEP_COLS = ['adopters', 'conv.posts', 'conv.votes', 'digest.agree', 'post.t90.p50', 'tx.avg', 'tx.p99', 'peak.tx1s.max', 'srv.deliv/s', 'srv.per-adopter', 'whisper.nonAzNet', 'cold.p50', 'wall.s'];
+const DEFAULT_SWEEP_COLS = ['adopters', 'conv.posts', 'conv.votes', 'post.t90.p50', 'tx.avg', 'msg60.p99', 'wtargets.p99', 'srv.deliv/s', 'srv.per-adopter', 'amp.deliv/needed', 'reach.share', 'guild.reached', 'wall.s'];
 
-function metricValue(summary, key) { return getPath(summary, KEY_METRICS[key] || key); }
+function metricValue(summary, key) {
+  if (key === 'budgets.failed') return summary.budgets ? summary.budgets.filter(b => b.pass === false).length : null;
+  return getPath(summary, KEY_METRICS[key] || key);
+}
+
+// Least-squares slope of log(y) against log(x): the growth exponent of y in x.
+function growthExponent(xs, ys) {
+  const pts = xs.map((x, i) => [x, ys[i]]).filter(([x, y]) => x > 0 && y > 0);
+  if (pts.length < 3) return null;
+  let sx = 0, sy = 0, sxx = 0, sxy = 0;
+  for (const [x, y] of pts) { const lx = Math.log(x), ly = Math.log(y); sx += lx; sy += ly; sxx += lx * lx; sxy += lx * ly; }
+  const n = pts.length, den = n * sxx - sx * sx;
+  return Math.abs(den) < 1e-12 ? null : (n * sxy - sx * sy) / den;
+}
 
 function fmtCell(v) {
   if (v == null) return 'n/a';
@@ -103,4 +149,4 @@ function markdownTable(headers, rows) {
   return out.join('\n');
 }
 
-module.exports = { printSummary, KEY_METRICS, DEFAULT_SWEEP_COLS, metricValue, table, markdownTable, fmtCell };
+module.exports = { printSummary, KEY_METRICS, DEFAULT_SWEEP_COLS, metricValue, table, markdownTable, fmtCell, growthExponent };

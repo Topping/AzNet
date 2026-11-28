@@ -16,7 +16,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const nodeCrypto = require('node:crypto');
 const { CH } = require('./world');
-const { TAG } = require('./metrics');
+const { TAG, CLS } = require('./metrics');
 const { substream } = require('./rng');
 
 const REPO_ROOT = path.join(__dirname, '..', '..', '..');
@@ -35,7 +35,7 @@ function loadFengari() {
   throw new Error('fengari not found. Set AZNET_FENGARI to its module path or `npm i fengari`.');
 }
 
-const CHAN_BY_NAME = { GUILD: CH.GUILD, PARTY: CH.PARTY, RAID: CH.RAID, YELL: CH.YELL, WHISPER: CH.WHISPER };
+const CHAN_BY_NAME = { GUILD: CH.GUILD, PARTY: CH.PARTY, RAID: CH.RAID, YELL: CH.YELL, WHISPER: CH.WHISPER, BNET: CH.BNET };
 
 const SHIM = `
 __frames = {}
@@ -60,6 +60,10 @@ function IsInGuild() return __hostState(1) end
 function IsInRaid() return __hostState(2) end
 function IsInGroup(cat) if cat == 2 then return false end return __hostState(3) end
 function IsInInstance() return __hostState(4) end
+function IsEncounterInProgress() return __hostState(6) end
+-- fengari keeps one math.random state for the whole process; give every VM its own seeded stream.
+math.random = __hostRandom
+math.randomseed = function() end
 function InCombatLockdown() return __hostState(5) end
 function issecretvalue() return false end
 function debugprofilestop() return 0 end
@@ -172,6 +176,36 @@ A.On("post", function(e) __hostGot("P", e.id) end)
 A.On("reply", function(e) __hostGot("R", e.id) end)
 A.On("vote", function(e) __hostGot("V", e.id) end)
 A.On("cert", function(c) __hostGot("K", c.author) end)
+-- Classify every received envelope / cert as needed (1), duplicate (0) or rejected/parked (2).
+__rxChan = nil
+do
+  local S, W = A.Store, A.Wire
+  local origEnv, origCert, origRecv = S.IngestEnvelope, S.IngestCert, W.ReceiveFrame
+  W.ReceiveFrame = function(prefix, text, chan, sender)
+    local prev = __rxChan
+    __rxChan = chan
+    origRecv(prefix, text, chan, sender)
+    __rxChan = prev
+  end
+  S.IngestEnvelope = function(env, sender)
+    local r1, r2, r3, r4 = origEnv(env, sender)
+    if __rxChan and type(env) == "table" then
+      local code = 2
+      if r1 then code = 1 elseif r2 == "duplicate" then code = 0 end
+      __hostRx(env.kind or "P", code, #W.EncodeEnvelope(env), __rxChan)
+    end
+    return r1, r2, r3, r4
+  end
+  S.IngestCert = function(cert, sender)
+    local r1, r2 = origCert(cert, sender)
+    if __rxChan and type(cert) == "table" then
+      local code = 2
+      if r1 and r2 == "added" then code = 1 elseif r2 == "known" or r2 == "upgraded" then code = 0 end
+      __hostRx("K", code, #W.EncodeCert(cert), __rxChan)
+    end
+    return r1, r2
+  end
+end
 function __digest() return (A.Store.Digest()) end
 function __lines(id)
   local env = A.Store.RawEnvelope(id)
@@ -251,6 +285,9 @@ class LuaEngine {
     for (let i = 0; i < world.N; i++) this.nameToPlayer.set('P' + i, i);
     this.lastPublished = -1;
     this.rng = substream(sc.seed, 'lua-engine');
+    this.limits = opts.limits;
+    this.lineToItem = new Map();   // encoded E line -> item (to recognise item-bearing frames on the wire)
+    this.chunkToItem = new Map();  // first 215 bytes of a chunked E line -> item
     this.textRng = substream(sc.seed, 'lua-text');
     this.sizeSamples = { P: [], R: [] };   // [textLen, wireBytes] pairs for calibration
     this.bootMs = 0;
@@ -298,6 +335,7 @@ class LuaEngine {
       else if (k === 3) v = w.groupOf[i] >= 0;
       else if (k === 4) v = w.instance[i] === 1;
       else if (k === 5) v = w.combat[i] === 1;
+      else if (k === 6) v = self.limits.inEncounter(i);
       lua.lua_pushboolean(Ls, v ? 1 : 0);
       return 1;
     });
@@ -348,14 +386,26 @@ class LuaEngine {
       setField(Ls, 'mobile', () => lua.lua_pushboolean(Ls, 0));
       return 1;
     });
+    const vrng = substream(this.sc.seed, 'vm' + i);
+    reg('__hostRandom', (Ls) => {
+      const n = lua.lua_gettop(Ls), u = vrng();
+      if (n === 0) { lua.lua_pushnumber(Ls, u); return 1; }
+      const lo = n >= 2 ? lua.lua_tonumber(Ls, 1) : 1, hi = lua.lua_tonumber(Ls, n >= 2 ? 2 : 1);
+      lua.lua_pushnumber(Ls, lo + Math.floor(u * (hi - lo + 1)));
+      return 1;
+    });
+    reg('__hostRx', (Ls) => {
+      const cls = CLS[lua.lua_tojsstring(Ls, 1)], chan = CHAN_BY_NAME[lua.lua_tojsstring(Ls, 4)];
+      if (cls !== undefined && chan !== undefined) self.m.itemRx(cls, lua.lua_tointeger(Ls, 2), lua.lua_tointeger(Ls, 3), chan);
+      return 0;
+    });
     reg('__hostGot', (Ls) => {
       const kind = lua.lua_tojsstring(Ls, 1), id = lua.lua_tojsstring(Ls, 2);
       self._got(i, kind, id);
       return 0;
     });
 
-    exec(`math.randomseed(${10000 + ((this.sc.seed * 31 + i * 7919) % 2000000000)})
-      __NAME = ${JSON.stringify('P' + i)}; __REALM = ${JSON.stringify('Realm' + w.realm[i])}`);
+    exec(`__NAME = ${JSON.stringify('P' + i)}; __REALM = ${JSON.stringify('Realm' + w.realm[i])}`);
     exec(SHIM, '@sim/shim.lua');
     for (const src of this.sources) {
       if (src.file === 'Crypto.lua') exec(FAST_CRYPTO, '@sim/FastSimCrypto.lua');
@@ -411,6 +461,23 @@ class LuaEngine {
     return TAG[text[0]] !== undefined ? TAG[text[0]] : TAG.C;
   }
 
+  // Recognise frames that carry an envelope or a cert, for transmissions-per-item accounting.
+  _noteTx(text, copies) {
+    const c0 = text.charCodeAt(0), m = this.m;
+    if (c0 === 69) { const it = this.lineToItem.get(text); if (it !== undefined) m.itemTx(m.itemCls[it], copies); }
+    else if (c0 === 75) m.itemTx(3, copies);
+    else if (c0 === 67) {
+      const parts = text.split('\t');
+      if (parts[2] === '1') { const it = this.chunkToItem.get(parts.slice(4).join('\t')); if (it !== undefined) m.itemTx(m.itemCls[it], copies); }
+    }
+  }
+
+  _rememberLine(item, line) {
+    this.lineToItem.set(line, item);
+    if (line.length > 250) this.chunkToItem.set(line.slice(0, 215), item);
+  }
+
+  // Host side of C_ChatInfo.SendAddonMessage. Returns an Enum.SendAddonMessageResult value.
   _send(i, text, chatType, target) {
     const w = this.world, m = this.m;
     if (!w.online[i]) return 9;
@@ -419,20 +486,26 @@ class LuaEngine {
     if (chatType === 'WHISPER') {
       const dest = this.nameToPlayer.get(target.replace(/-.*$/, ''));
       if (dest === undefined) return 9;
+      const code = this.limits.check(i, CH.WHISPER, this.t);
+      if (code) return code;
       let status = 0;
       if (!w.online[dest]) status = 1;
       else if (w.faction[dest] !== w.faction[i]) status = 3;
       else if (!w.adopter[dest]) status = 2;
       m.unicast(this.t, i, CH.WHISPER, tag, bytes, dest, status);
-      if (status === 0) this.pending.push({ dest, bnet: false, text, chan: 'WHISPER', from: this.fullName(i) });
-      else if (status !== 2) this.pending.push({ dest: i, notFound: target });
-      return 0;
+      if (status === 0) { this.pending.push({ dest, bnet: false, text, chan: 'WHISPER', from: this.fullName(i) }); this._noteTx(text, 1); return 0; }
+      if (status === 2) { this._noteTx(text, 0); return 0; }
+      this.pending.push({ dest: i, notFound: target });
+      return this.limits.p.offlineWhisperFails ? 9 : 0;
     }
     const chan = CHAN_BY_NAME[chatType];
-    if (chan === undefined) return 9;
+    if (chan === undefined || chan === CH.BNET) return 9;
     const aud = w.audience(i, chan);
     if (!aud) return 9;
+    const code = this.limits.check(i, chan, this.t);
+    if (code) return code;
     m.broadcast(this.t, i, chan, tag, bytes, aud);
+    this._noteTx(text, aud.length - 1);
     const from = this.fullName(i);
     for (let k = 0; k < aud.length; k++) {
       if (aud[k] !== i) this.pending.push({ dest: aud[k], bnet: false, text, chan: chatType, from });
@@ -446,8 +519,10 @@ class LuaEngine {
     const bytes = Buffer.byteLength(text, 'utf8');
     const tag = LuaEngine.tagOf(text);
     if (!w.online[dest]) { this.m.bnetRefused(); return false; }
+    if (this.limits.check(i, CH.BNET, this.t)) return false;
     const status = w.adopter[dest] ? 0 : 2;
     this.m.unicast(this.t, i, CH.BNET, tag, bytes, dest, status);
+    this._noteTx(text, status === 0 ? 1 : 0);
     if (status === 0) this.pending.push({ dest, bnet: true, text, gid: 1000 + i });
     return true;
   }
@@ -474,6 +549,7 @@ class LuaEngine {
       if (item < 0) continue;
       it.item = item;
       const lines = vm.exec(`return __lines(${JSON.stringify(this.itemId[item])})`).split('\n');
+      this._rememberLine(item, lines[1]);
       const k = JSON.stringify(lines[0]), e = JSON.stringify(lines[1]);
       for (const p of targets) if (p !== author) this._vm(p).exec(`__seed(${k}, ${e})`);
     }
@@ -496,13 +572,14 @@ class LuaEngine {
     this.t = t;
     this.lastPublished = -1;
     this._luaPublish(this.vms[actor], a, targetItem);
+    if (a.change) return targetItem;          // LWW vote slot replaced in place: no new item
     const item = this.lastPublished;
     if (item >= 0) {
       this.m.trackCert(actor, t);
-      if (a.kind !== 'V') {
-        const line = this.vms[actor].exec(`return AzNet.Wire.EncodeEnvelope(AzNet.Store.RawEnvelope(${JSON.stringify(this.itemId[item])}))`);
-        this.sizeSamples[a.kind].push([(a.titleLen || 0) + a.bodyLen, line.length]);
-      }
+      const line = this.vms[actor].exec(`return AzNet.Wire.EncodeEnvelope(AzNet.Store.RawEnvelope(${JSON.stringify(this.itemId[item])}))`);
+      this._rememberLine(item, line);
+      if (a.kind !== 'V') this.sizeSamples[a.kind].push([(a.titleLen || 0) + a.bodyLen, line.length]);
+      this.m.content(a.kind === 'V' ? 1 : (a.titleLen || 0) + a.bodyLen);
     }
     return item;
   }

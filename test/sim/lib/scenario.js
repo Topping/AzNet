@@ -20,7 +20,12 @@ const DEFAULTS = {
   realms: { count: 1, allianceShare: 0.5, sizeSkew: 0 },
 
   // Only a fraction of players run AzNet. guildCorrelation > 0 clusters adoption inside guilds.
-  adoption: { rate: 1.0, guildCorrelation: 0.5 },
+  // receiveOnlyShare: adopters on trial / veteran accounts, which can receive addon messages but not send.
+  adoption: { rate: 1.0, guildCorrelation: 0.5, receiveOnlyShare: 0 },
+
+  // Client / server addon-message rules: 'forever' (default), 'retail', 'classic-yell', 'none'.
+  // See lib/limits.js; `overrides` patches individual fields of the profile.
+  client: { limits: 'forever', overrides: null },
 
   // Heavy-tailed guild sizes: P(size) ~ size^-sizeAlpha on [minSize, maxSize].
   // `fixed` (array of sizes) bypasses the generator, e.g. [40] for a single guild.
@@ -74,6 +79,7 @@ const DEFAULTS = {
     activeWindow: [0.02, 0.7],
     titleLen: [20, 70], bodyLenMean: 140, bodyLenSigma: 0.9, replyLenMean: 60,
     preseed: { posts: 0, votesPerPost: 0 },      // content already converged before t=0
+    script: null,                                // [{ t, kind: 'P'|'R'|'V'|'VC'|'cold-login'|'logout'|'login'|'party' }] single events
   },
 
   // Protocol constants. Applied to the real Lua where the addon exposes them

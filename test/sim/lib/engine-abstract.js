@@ -79,10 +79,15 @@ class ChanStat {
 }
 
 class AbstractEngine {
-  constructor(world, metrics, sc) {
+  constructor(world, metrics, sc, opts = {}) {
     this.name = 'abstract';
+    this.limits = opts.limits;
     this.world = world; this.m = metrics; this.sc = sc;
-    this.rng = substream(sc.seed, 'abstract-engine');
+    // Every client draws from its own stream, so a change at one client does not reshuffle the
+    // randomness of clients it never talks to (needed for counterfactual probes, and it keeps
+    // results independent of the order clients are processed in).
+    this.rs = new Int32Array(world.nAdopters);
+    { const seedRng = substream(sc.seed, 'abstract-engine'); for (let k = 0; k < this.rs.length; k++) this.rs[k] = (seedRng() * 4294967296) | 0; }
     this.cal = loadCalibration();
     const P = sc.protocol || {};
     this.BG = P.beaconGuildSec != null ? P.beaconGuildSec : 120;
@@ -124,10 +129,17 @@ class AbstractEngine {
     this.buckets = Array.from({ length: this.ticksEvery }, () => []);
     this.bucketOf = new Int32Array(n).fill(-1); this.bucketPos = new Int32Array(n);
     this.stepIdx = 0;
-    this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, bloomFalsePositives: 0, dropped: 0,
+    this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, bloomFalsePositives: 0, dropped: 0, throttled: 0,
       sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sReciprocalTried: 0, sReciprocalSent: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
     for (let s = 0; s < n; s++) this._mixCert(s, world.adPlayer[s]);
     this.warnedCap = false;
+  }
+
+  _rnd(s) {
+    let t = (this.rs[s] = (this.rs[s] + 0x6d2b79f5) | 0);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   }
 
   // ----------------------------------------------------------------- digest
@@ -251,7 +263,9 @@ class AbstractEngine {
         const flen = e.nf === 1 ? e.len : (e.sent < e.nf - 1 ? 215 : e.len - 215 * (e.nf - 1)) + this.cal.chunkHeader;
         const cost = flen + 16;
         if (this.tokens[s] < Math.min(this.BURST, cost)) return;
-        if (!this._rawSend(s, p, e, flen, now)) { q.shift(); this.qn[s]--; this._unkey(s, e); this.st.dropped++; continue; }
+        const res = this._rawSend(s, p, e, flen, now);
+        if (res === 2) { this.tokens[s] = 0; this.st.throttled++; return; }        // Wire: AddonMessageThrottle -> empty the bucket, retry later
+        if (res === 1) { q.shift(); this.qn[s]--; this._unkey(s, e); this.st.dropped++; continue; }
         this.tokens[s] -= cost;
         sent++;
         this.st.framesSent++;
@@ -260,34 +274,43 @@ class AbstractEngine {
     }
   }
 
+  // Returns 0 = sent, 1 = refused for good (drop the entry), 2 = throttled (keep it, back off).
   _rawSend(s, p, e, flen, now) {
-    const w = this.world, m = this.m;
+    const w = this.world, m = this.m, L = this.limits;
     const tag = e.nf > 1 ? TAG.C : e.tag;
     const last = e.sent === e.nf - 1;
+    const cls = e.kT === K_ENV ? m.itemCls[e.item] : (e.kT === K_CERT ? 3 : -1);
     if (e.c === CH.WHISPER) {
+      const code = L.check(p, CH.WHISPER, now);
+      if (code) return code === 3 ? 2 : 1;
       const dest = e.to;
       let status = 0;
       if (!w.online[dest]) status = 1;
       else if (w.faction[dest] !== w.faction[p]) status = 3;
       else if (!w.adopter[dest]) status = 2;
       m.unicast(now, p, CH.WHISPER, tag, flen, dest, status);
-      if (status === 0) { if (last) this.pend.push({ e, s, to: dest, aud: null, st: null }); }
-      else if (status !== 2) this.notFound.push(s, dest);
-      return true;
+      if (status === 0) { if (last) { this.pend.push({ e, s, to: dest, aud: null, st: null }); if (cls >= 0) m.itemTx(cls, 1); } return 0; }
+      if (status === 2) { if (last && cls >= 0) m.itemTx(cls, 0); return 0; }
+      this.notFound.push(s, dest);
+      return L.p.offlineWhisperFails ? 1 : 0;
     }
     if (e.c === CH.BNET) {
       const dest = e.to;
-      if (!w.online[dest]) { m.bnetRefused(); return false; }
+      if (!w.online[dest]) { m.bnetRefused(); return 1; }
+      const code = L.check(p, CH.BNET, now);
+      if (code) return code === 3 ? 2 : 1;
       const status = w.adopter[dest] ? 0 : 2;
       m.unicast(now, p, CH.BNET, tag, flen, dest, status);
-      if (status === 0 && last) this.pend.push({ e, s, to: dest, aud: null, st: null });
-      return true;
+      if (last) { if (status === 0) this.pend.push({ e, s, to: dest, aud: null, st: null }); if (cls >= 0) m.itemTx(cls, status === 0 ? 1 : 0); }
+      return 0;
     }
     const aud = w.audience(p, e.c);
-    if (!aud) return false;
+    if (!aud) return 1;
+    const code = L.check(p, e.c, now);
+    if (code) return code === 3 ? 2 : 1;
     m.broadcast(now, p, e.c, tag, flen, aud);
-    if (last) this.pend.push({ e, s, to: -1, aud: aud.slice(), st: this._chanStat(p, e.c) });
-    return true;
+    if (last) { this.pend.push({ e, s, to: -1, aud: aud.slice(), st: this._chanStat(p, e.c) }); if (cls >= 0) m.itemTx(cls, aud.length - 1); }
+    return 0;
   }
 
   // ----------------------------------------------------------- sync actions
@@ -432,10 +455,9 @@ class AbstractEngine {
   }
 
   _suppress(s, chan, ref) {
-    const r = this.rng;
-    if (chan === CH.GUILD) { const v = ref + this.BG * 0.85 + r() * this.BG * 0.65; if (!(this.nextGuild[s] >= v)) this.nextGuild[s] = v; }
-    else if (chan === CH.YELL) { const v = ref + this.BY * 0.85 + r() * this.BY * 0.65; if (!(this.nextYell[s] >= v)) this.nextYell[s] = v; }
-    else if (chan === CH.PARTY || chan === CH.RAID) { const v = ref + this.BG * 0.85 + r() * this.BG * 0.65; if (!(this.nextGroup[s] >= v)) this.nextGroup[s] = v; }
+    if (chan === CH.GUILD) { const v = ref + this.BG * 0.85 + this._rnd(s) * this.BG * 0.65; if (!(this.nextGuild[s] >= v)) this.nextGuild[s] = v; }
+    else if (chan === CH.YELL) { const v = ref + this.BY * 0.85 + this._rnd(s) * this.BY * 0.65; if (!(this.nextYell[s] >= v)) this.nextYell[s] = v; }
+    else if (chan === CH.PARTY || chan === CH.RAID) { const v = ref + this.BG * 0.85 + this._rnd(s) * this.BG * 0.65; if (!(this.nextGroup[s] >= v)) this.nextGroup[s] = v; }
   }
 
   // ---------------------------------------------------------------- receive
@@ -464,10 +486,10 @@ class AbstractEngine {
         if (crowd < 1) crowd = 1;
         const target = this.envCount[rs] >= e.cnt ? 2.2 : 1.2;
         const prob = Math.min(1, target / crowd);
-        if (this.rng() <= prob) {
+        if (this._rnd(rs) <= prob) {
           let sl = this.slots[rs];
           if (!sl) sl = this.slots[rs] = new Map();
-          if (!sl.has(sp)) sl.set(sp, { due: now + 0.6 + this.rng() * Math.min(10, 1.2 + crowd * 0.12), d1: e.d1, d2: e.d2 });
+          if (!sl.has(sp)) sl.set(sp, { due: now + 0.6 + this._rnd(rs) * Math.min(10, 1.2 + crowd * 0.12), d1: e.d1, d2: e.d2 });
         }
         return;
       }
@@ -491,13 +513,15 @@ class AbstractEngine {
       }
       case TAG.K: {
         this._cancelEcho(rs, K_CERT, e.a, chan);
-        if (this.m.gainCert(r, e.a, now)) {
+        const newCert = this.m.gainCert(r, e.a, now);
+        this.m.itemRx(3, newCert ? 1 : 0, e.len, chan);
+        if (newCert) {
           this._mixCert(rs, e.a);
           const pc = this.pendCert[rs];
           if (pc && pc.has(e.a)) {
             const list = pc.get(e.a);
             pc.delete(e.a);
-            for (const item of list) this._store(rs, r, item, chan, now, sp);
+            for (const item of list) this.m.itemRx(this.m.itemCls[item], this._store(rs, r, item, chan, now, sp) ? 1 : 2, this.itemLen[item], chan);
           }
         }
         return;
@@ -513,11 +537,12 @@ class AbstractEngine {
           if (!list) { list = []; pc.set(author, list); }
           if (list.length < 6) list.push(item);
           this.st.pendingCert++;
+          this.m.itemRx(this.m.itemCls[item], 2, e.len, chan);
           this._toPeer(rs, r, sp, { tag: TAG.W, len: this.cal.W, reqCert: author, reqItem: -1 }, PRI_NORMAL);
           return;
         }
-        if (this.m.has(r, item)) { this.st.duplicate++; return; }
-        this._store(rs, r, item, chan, now, sp);
+        if (this.m.has(r, item)) { this.st.duplicate++; this.m.itemRx(this.m.itemCls[item], 0, e.len, chan); return; }
+        this.m.itemRx(this.m.itemCls[item], this._store(rs, r, item, chan, now, sp) ? 1 : 2, e.len, chan);
         const root = this.itemRoot[item];
         if (root >= 0 && !this.m.has(r, root)) {
           this._toPeer(rs, r, sp, { tag: TAG.W, len: this.cal.W + 2, reqCert: -1, reqItem: root }, PRI_NORMAL);
@@ -549,25 +574,26 @@ class AbstractEngine {
 
   // Store.IngestEnvelope success path + the dirty-bridge relay arming in Sync's E handler.
   _store(rs, r, item, chan, now, sp) {
-    if (this._overQuota(r, rs, item, sp)) { this.st.rejectedQuota++; return; }
-    if (!this.m.gain(r, item, now)) { this.st.duplicate++; return; }
+    if (this._overQuota(r, rs, item, sp)) { this.st.rejectedQuota++; return false; }
+    if (!this.m.gain(r, item, now)) { this.st.duplicate++; return false; }
     this._mixItem(rs, item);
     this.envCount[rs]++;
     this.st.accepted++;
-    if (this.dirtyAt[rs] === this.dirtyAt[rs]) return;
+    if (this.dirtyAt[rs] === this.dirtyAt[rs]) return true;
     const w = this.world;
     const hasBridge = w.guild[r] >= 0 || w.bnetFriends[r].length > 0 || this._onlineCharFriends(r).length > 0;
-    if (!hasBridge) return;
-    const wait = this.m.items[item].kind === 'V' ? 12 + this.rng() * 8 : 2.5 + this.rng() * 2.5;
+    if (!hasBridge) return true;
+    const wait = this.m.items[item].kind === 'V' ? 12 + this._rnd(rs) * 8 : 2.5 + this._rnd(rs) * 2.5;
     this.dirtyAt[rs] = Math.max(now + wait, this.lastDirtySent[rs] + 12);
     this.dirtyFrom[rs] = chan;
+    return true;
   }
 
   // Store.MissingForBloom(bf, 24) + the enqueue loop in Sync's S handler.
   _answerSummary(rs, r, sp, ss, e, now) {
     const m = this.m, W = m.W, base = rs * W, snap = e.snap;
     const fp = Math.pow(1 - Math.exp(-3 * e.n / 1024), 3);   // k=3 hashes, 1024 bits
-    const rng = this.rng, items = m.items;
+    const items = m.items;
     const cands = [];
     for (let k = 0; k < W; k++) {
       let word = m.hold[base + k] & ~(k < snap.length ? snap[k] : 0);
@@ -576,7 +602,7 @@ class AbstractEngine {
         word &= word - 1;
         const item = (k << 5) + b;
         if (m.itemCls[item] === 3) continue;                 // cert-tracking pseudo items
-        if (rng() < fp) { this.st.bloomFalsePositives++; continue; }
+        if (this._rnd(rs) < fp) { this.st.bloomFalsePositives++; continue; }
         cands.push(item);
       }
     }
@@ -595,7 +621,7 @@ class AbstractEngine {
       if (!certsSeen.includes(a)) {
         // The peer's Bloom was built when it queued the S: certs learned since are not in it.
         const learned = peerCerts.get(a);
-        const peerHas = (learned !== undefined && learned <= e.at) || rng() < fp;
+        const peerHas = (learned !== undefined && learned <= e.at) || this._rnd(rs) < fp;
         if (!peerHas) { certsSeen.push(a); this.st.sAnswerCerts++; this._toPeer(rs, r, sp, this._certEntry(a), PRI_LOW); }
       }
       this.st.sAnswerEnvs++;
@@ -605,12 +631,12 @@ class AbstractEngine {
 
   // ------------------------------------------------------------------- tick
   _tick(s, now) {
-    const w = this.world, p = w.adPlayer[s], rng = this.rng;
+    const w = this.world, p = w.adPlayer[s];
     if (w.combat[p]) return;
-    if (this.nextGuild[s] !== this.nextGuild[s]) this.nextGuild[s] = now + 4 + rng() * 18;
-    if (this.nextGroup[s] !== this.nextGroup[s]) this.nextGroup[s] = now + 5 + rng() * 15;
-    if (this.nextYell[s] !== this.nextYell[s]) this.nextYell[s] = now + 6 + rng() * 24;
-    if (this.nextFriends[s] !== this.nextFriends[s]) this.nextFriends[s] = now + 3 + rng() * 12;
+    if (this.nextGuild[s] !== this.nextGuild[s]) this.nextGuild[s] = now + 4 + this._rnd(s) * 18;
+    if (this.nextGroup[s] !== this.nextGroup[s]) this.nextGroup[s] = now + 5 + this._rnd(s) * 15;
+    if (this.nextYell[s] !== this.nextYell[s]) this.nextYell[s] = now + 6 + this._rnd(s) * 24;
+    if (this.nextFriends[s] !== this.nextFriends[s]) this.nextFriends[s] = now + 3 + this._rnd(s) * 12;
 
     const sl = this.slots[s];
     if (sl && sl.size) {
@@ -627,23 +653,23 @@ class AbstractEngine {
 
     const inGuild = w.guild[p] >= 0;
     if (inGuild && now >= this.nextGuild[s]) {
-      this.nextGuild[s] = now + this.BG + rng() * Math.min(180, this._crowd(s, p, CH.GUILD, now) * 2.5);
+      this.nextGuild[s] = now + this.BG + this._rnd(s) * Math.min(180, this._crowd(s, p, CH.GUILD, now) * 2.5);
       const b = this._beacon(s); b.c = CH.GUILD; b.to = -1; b.kT = K_BEACON; b.kR = 0;
       this._enqueue(s, PRI_LOW, b);
     }
     const gc = w.groupChan(p);
     if (gc >= 0 && now >= this.nextGroup[s]) {
-      this.nextGroup[s] = now + this.BG + rng() * 30;
+      this.nextGroup[s] = now + this.BG + this._rnd(s) * 30;
       const b = this._beacon(s); b.c = gc; b.to = -1; b.kT = K_BEACON; b.kR = 0;
       this._enqueue(s, PRI_LOW, b);
     }
     if (!w.instance[p] && now >= this.nextYell[s]) {
-      this.nextYell[s] = now + this.BY + rng() * Math.min(180, this._crowd(s, p, CH.YELL, now) * 2.5);
+      this.nextYell[s] = now + this.BY + this._rnd(s) * Math.min(180, this._crowd(s, p, CH.YELL, now) * 2.5);
       const b = this._beacon(s); b.c = CH.YELL; b.to = -1; b.kT = K_BEACON; b.kR = 0;
       this._enqueue(s, PRI_LOW, b);
     }
     if (now >= this.nextFriends[s]) {
-      this.nextFriends[s] = now + this.BF + rng() * 60;
+      this.nextFriends[s] = now + this.BF + this._rnd(s) * 60;
       this._beaconFriends(s, p, 2, now);
     }
     if (this.dirtyAt[s] === this.dirtyAt[s] && now >= this.dirtyAt[s]) {
@@ -654,9 +680,9 @@ class AbstractEngine {
       if (uni && inGuild) {
         const b = this._beacon(s); b.c = CH.GUILD; b.to = -1; b.kT = K_BEACON; b.kR = 0;
         this._enqueue(s, PRI_LOW, b);
-        this.nextGuild[s] = now + this.BG + rng() * 45;
+        this.nextGuild[s] = now + this.BG + this._rnd(s) * 45;
       }
-      if (uni || rng() <= Math.min(1, 3 / this._crowd(s, p, from, now))) this._beaconFriends(s, p, 1, now);
+      if (uni || this._rnd(s) <= Math.min(1, 3 / this._crowd(s, p, from, now))) this._beaconFriends(s, p, 1, now);
     }
     if (now - this.lastProbe[s] >= 120) {
       this.lastProbe[s] = now;
@@ -729,13 +755,14 @@ class AbstractEngine {
     this._mixItem(s, item);
     this.envCount[s]++;
     this.m.trackCert(actor, t);
+    this.m.content(a.kind === 'V' ? 1 : (a.titleLen || 0) + a.bodyLen);
     this._broadcastEnvelope(s, actor, item, t);
     this._flush(s, t);
     return item;
   }
 
   onLogin(i, cold, t) {
-    const s = this.world.slot[i], rng = this.rng;
+    const s = this.world.slot[i];
     // Fresh Lua session: queues, timers and per-session memos reset; the peer table (SavedVariables) survives.
     this.q[s] = null; this.qn[s] = 0; this.qk[s] = null; this.qk2[s] = null;
     this.slots[s] = null; this.pendCert[s] = null;
@@ -744,11 +771,11 @@ class AbstractEngine {
     this.dirtyAt[s] = NaN; this.lastDirtySent[s] = -999; this.lastProbe[s] = -999;
     const m = this.contacts[s];
     if (m) for (const r of m.values()) { r.syncAt = -999; r.hasSd = false; r.certU = -1e9; r.certP = -1e9; }
-    this.nextGuild[s] = t + 4 + rng() * 16;
-    this.nextYell[s] = t + 6 + rng() * 20;
-    this.nextFriends[s] = t + 3 + rng() * 10;
+    this.nextGuild[s] = t + 4 + this._rnd(s) * 16;
+    this.nextYell[s] = t + 6 + this._rnd(s) * 20;
+    this.nextFriends[s] = t + 3 + this._rnd(s) * 10;
     this.nextGroup[s] = NaN;
-    const b = (this.stepIdx + Math.floor(rng() * this.ticksEvery)) % this.ticksEvery;
+    const b = (this.stepIdx + Math.floor(this._rnd(s) * this.ticksEvery)) % this.ticksEvery;
     this.bucketOf[s] = b; this.bucketPos[s] = this.buckets[b].length; this.buckets[b].push(s);
   }
 
@@ -763,11 +790,11 @@ class AbstractEngine {
   }
 
   onRoster(i) {
-    const s = this.world.slot[i], v = this.world.t + 3 + this.rng() * 6;
+    const s = this.world.slot[i], v = this.world.t + 3 + this._rnd(s) * 6;
     if (!(this.nextGroup[s] <= v)) this.nextGroup[s] = v;
   }
   onFriendOnline(i) {
-    const s = this.world.slot[i], v = this.world.t + 2 + this.rng() * 4;
+    const s = this.world.slot[i], v = this.world.t + 2 + this._rnd(s) * 4;
     if (!(this.nextFriends[s] <= v)) this.nextFriends[s] = v;
   }
   onCombat() {}
