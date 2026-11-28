@@ -520,6 +520,10 @@ test('5. Certs: not in the digest, pinned from beacons, shipped once with the co
   bus.tickAll(15, 0.25);
   author.online = false; listener.online = true;
   listener.exec(`AzNet.SyncNow()`);
+  // The listener still holds the relay's old digest as in sync, so SyncNow asks the (offline) author, and pulling
+  // after the relay's newer beacon is a probabilistic election (p = 1.8 / crowd): ask the relay explicitly.
+  bus.tickAll(20, 0.25);   // the relay's newer beacon arrives
+  listener.exec(`AzNet.Sync.SendSyncSummary(${JSON.stringify(relay.name + '-Forever')}, nil, { force = true })`);
   bus.tickAll(60, 0.25);
   assert.ok(listener.json(`AzNet.GetPost(${JSON.stringify(post2)})`), 'listener synced the second post from the relay');
   assert.equal(certsToListener().length, 1, 'no second cert for a key the listener demonstrably holds');
