@@ -663,3 +663,71 @@ test('8. S termination: a request gets at most one response summary; a response 
   assert.equal(alice.json(`AzNet.GetPost(${JSON.stringify(postB2)}) == nil`), true, 'nothing flowed back: that needs a request');
   assert.ok(eFrames('Bob').length >= 1);
 });
+
+test('9. Per-peer S interval, requester follow-up across multi-page backlog, and unproductive-pair memo', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: null });
+  const bob = bus.addNode('Bob', { guild: null });
+  const deliver = (to, from, line) => to.deliverAddon('AzNet1', line, 'WHISPER', from + '-Forever');
+  const sReqsFrom = (from) => bus.wireLog.filter(f => f.from === from + '-Forever' && f.text.startsWith('S\tQ\t'));
+
+  // (1) Multi-page catch-up: Alice holds 30 posts (> 24-item cap per S). Bob hears one beacon from Alice, sends Q,
+  // and requester-driven follow-up automatically pulls the remaining 6 posts without needing a second beacon.
+  alice.exec(`
+    for i = 1, 30 do
+      assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "Backlog " .. i, body = "item " .. i }))
+    end
+  `);
+  bus.tickAll(8, 0.25);
+  const mark1 = bus.wireLog.length;
+  deliver(bob, 'Alice', alice.exec(`return AzNet.Sync.MakeBeacon()`));
+  bus.tickAll(80, 0.25); // 20 simulated seconds (Q#1 at 0s, Q#2 at ~10s, done by ~14s)
+  assert.equal(bob.json(`select(2, AzNet.Store.Digest())`), 30, 'requester follow-up pulled all 30 posts without a second beacon');
+  assert.equal(bob.exec(`return (AzNet.Store.Digest())`), alice.exec(`return (AzNet.Store.Digest())`), 'digests match');
+  const q1 = bus.wireLog.slice(mark1).filter(f => f.from === 'Bob-Forever' && f.text.startsWith('S\tQ\t'));
+  assert.equal(q1.length, 2, 'exactly 2 Q requests needed for 30 items');
+
+  // (2) Active-stream interval: rapid new beacons with changing digests inside the 30s floor do not trigger Q spam,
+  // and a later beacon after the 30s floor reconciles everything.
+  const mark2 = bus.wireLog.length;
+  for (let k = 1; k <= 3; k++) {
+    bob.online = false;
+    alice.exec(`assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "Stream " .. ${k}, body = "s" }))`);
+    bus.tickAll(4, 0.25);
+    bob.online = true;
+    deliver(bob, 'Alice', alice.exec(`return AzNet.Sync.MakeBeacon()`));
+    bus.tickAll(8, 0.25); // +2s per step -> all 3 beacons arrive within ~19s of Q#2 (< 30s floor)
+  }
+  const duringBurst = bus.wireLog.slice(mark2).filter(f => f.from === 'Bob-Forever' && f.text.startsWith('S\tQ\t'));
+  assert.equal(duringBurst.length, 0, 'no Q sent during rapid digest-change burst inside 30s floor');
+  bus.tickAll(120, 0.25); // advance past the 30s per-peer interval
+  deliver(bob, 'Alice', alice.exec(`return AzNet.Sync.MakeBeacon()`));
+  bus.tickAll(20, 0.25);
+  assert.equal(bob.json(`select(2, AzNet.Store.Digest())`), 33, 'next beacon after 30s floor reconciles missed items');
+
+  // (3) Unproductive (myDigest, peerDigest) memo: Xena (unverified to Carol) authors 22 posts (2 over Carol's quota=20).
+  // Alice (direct guildmate of Xena) holds all 22, so Alice and Carol permanently disagree on digest. After initial Q + 1 retry,
+  // Carol silences further Qs to Alice even when Alice keeps sending beacons with that digest.
+  const xena = bus.addNode('Xena', { guild: 'Vanguard' });
+  alice.exec(`__node.guild = "Vanguard"`);
+  alice.guild = 'Vanguard';
+  const carol = bus.addNode('Carol', { guild: null });
+  xena.exec(`
+    for i = 1, 22 do
+      assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "Xena " .. i, body = "x " .. i }))
+    end
+  `);
+  bus.tickAll(200, 0.25);
+  // Let Carol catch up the 53 admissible posts first (33 from Alice + 20 quota-allowed from Xena).
+  deliver(carol, 'Alice', alice.exec(`return AzNet.Sync.MakeBeacon()`));
+  bus.tickAll(160, 0.25);
+  assert.equal(carol.json(`select(2, AzNet.Store.Digest())`), 53, 'Carol caught up all 53 admissible posts');
+  const mark3 = sReqsFrom('Carol').length;
+  for (let b = 0; b < 5; b++) {
+    deliver(carol, 'Alice', alice.exec(`return AzNet.Sync.MakeBeacon()`));
+    bus.tickAll(140, 0.25); // 35s between beacons (175s total < 300s stale cooldown)
+  }
+  const carolQs = sReqsFrom('Carol').length - mark3;
+  assert.ok(carolQs <= 1, `Carol stopped re-requesting unproductive digest pair (sent ${carolQs} Qs across 5 beacons / 175s)`);
+});
+

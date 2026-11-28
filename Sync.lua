@@ -34,7 +34,11 @@ local concat, sort = table.concat, table.sort
 
 Y.BEACON_GUILD_SEC = 120
 Y.BEACON_FRIENDS_SEC = 180
-Y.SYNC_PEER_COOLDOWN = 45
+Y.SYNC_BATCH_ITEMS = 24
+Y.SYNC_PEER_MIN_INTERVAL = 25
+Y.SYNC_PEER_FOLLOWUP_SEC = 6
+Y.SYNC_PEER_COOLDOWN = 90
+Y.SYNC_STALE_COOLDOWN = 300
 Y.PEER_ONLINE_TTL = 600
 Y.MAX_PEERS = 120
 
@@ -46,8 +50,12 @@ local state = {
     dirtyBridgeAt = nil,
     dirtyFromChan = nil,
     lastDirtySent = -999,
-    peerSyncAt = {},          -- peer -> monoTime
-    peerSyncDigest = {},      -- peer -> last digest synced
+    peerSyncAt = {},          -- peer -> monoTime of last S request we sent
+    peerSyncDigest = {},      -- peer -> peer digest when we last sent S request
+    peerStalePair = {},       -- peer -> { pair = "myDig:peerDig", tries = n, untilAt = monoTime }
+    peerFollowUp = {},        -- peer -> { dueAt = monoTime, peerDigest = str }
+    peerRxSinceSync = {},     -- peer -> envelopes received from peer since our last S request
+    peerLastInboundAt = {},   -- peer -> monoTime of last item/summary frame received from peer
     certSentAt = {},          -- destKey -> monoTime (avoids redundant K cert spam)
     peerCerts = {},           -- peer -> { n, kids = { [kid] = true } }: certs the peer demonstrably holds
     chanPeers = {             -- chan -> { [peer] = lastMonoAt } for live crowd-size estimation!
@@ -432,15 +440,75 @@ function Y.MakeSummary(kind)
     return concat({ "S", kind == "A" and "A" or "Q", digest, "0.0", Crypto.BloomEncode(bf) }, "\t")
 end
 
-function Y.SendSyncSummary(targetPeer, peerDigestHint)
+function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
     if not A.DB().cfg.whisperSync or not targetPeer then return false end
+    local rdb = A.RealmDB()
+    local p = rdb.peers[targetPeer]
+    if p and p.offlineUntil and p.offlineUntil > A.Now() then
+        state.peerFollowUp[targetPeer] = nil
+        state.slottedSync[targetPeer] = nil
+        return false
+    end
+    local myDigest = Store.Digest()
+    local knownPeerDigest = peerDigestHint or (p and p.digest) or nil
+    if knownPeerDigest and knownPeerDigest == myDigest then
+        state.peerFollowUp[targetPeer] = nil
+        state.slottedSync[targetPeer] = nil
+        return false
+    end
+
     local mNow = A.MonoTime()
-    local elapsed = mNow - (state.peerSyncAt[targetPeer] or -999)
-    local minWait = (peerDigestHint and peerDigestHint ~= state.peerSyncDigest[targetPeer]) and 6.0 or Y.SYNC_PEER_COOLDOWN
-    if elapsed < minWait then return false end
+    local force = opts and opts.force or false
+    local isFollowUp = opts and opts.followUp or false
+    local pairKey = knownPeerDigest and (myDigest .. ":" .. knownPeerDigest) or nil
+    local stale = state.peerStalePair[targetPeer]
+    if not force and pairKey and stale and stale.pair == pairKey and stale.tries >= 2 and mNow < stale.untilAt then
+        state.peerFollowUp[targetPeer] = nil
+        state.slottedSync[targetPeer] = nil
+        return false
+    end
+
+    local lastAt = state.peerSyncAt[targetPeer] or -999
+    local elapsed = mNow - lastAt
+    local minWait
+    if force then
+        minWait = 0
+    elseif isFollowUp then
+        minWait = Y.SYNC_PEER_FOLLOWUP_SEC
+    elseif knownPeerDigest and knownPeerDigest ~= state.peerSyncDigest[targetPeer] then
+        minWait = Y.SYNC_PEER_MIN_INTERVAL
+    else
+        minWait = Y.SYNC_PEER_COOLDOWN
+    end
+    if elapsed < minWait then
+        if knownPeerDigest and knownPeerDigest ~= state.peerSyncDigest[targetPeer] and not state.peerFollowUp[targetPeer] then
+            state.peerFollowUp[targetPeer] = {
+                dueAt = lastAt + minWait,
+                peerDigest = knownPeerDigest,
+                deferred = true,
+            }
+        end
+        return false
+    end
+
     state.peerSyncAt[targetPeer] = mNow
-    if peerDigestHint then state.peerSyncDigest[targetPeer] = peerDigestHint end
+    state.peerRxSinceSync[targetPeer] = 0
+    if knownPeerDigest then state.peerSyncDigest[targetPeer] = knownPeerDigest end
     state.slottedSync[targetPeer] = nil
+    if force then
+        state.peerStalePair[targetPeer] = pairKey and { pair = pairKey, tries = 1, untilAt = mNow + Y.SYNC_STALE_COOLDOWN } or nil
+    elseif pairKey then
+        if stale and stale.pair == pairKey then
+            stale.tries = stale.tries + 1
+            stale.untilAt = mNow + Y.SYNC_STALE_COOLDOWN
+        else
+            state.peerStalePair[targetPeer] = { pair = pairKey, tries = 1, untilAt = mNow + Y.SYNC_STALE_COOLDOWN }
+        end
+    end
+    state.peerFollowUp[targetPeer] = {
+        dueAt = mNow + Y.SYNC_PEER_FOLLOWUP_SEC,
+        peerDigest = knownPeerDigest,
+    }
 
     return Y.EnqueueToPeer(targetPeer, Y.MakeSummary("Q"), Wire.PRI_LOW, "SQ_" .. targetPeer)
 end
@@ -519,8 +587,7 @@ function Y.SyncNow()
     local synced = 0
     for i = 1, #peers do
         if peers[i].online and peers[i].digest ~= myDigest then
-            state.peerSyncAt[peers[i].name] = nil
-            Y.SendSyncSummary(peers[i].name, peers[i].digest)
+            Y.SendSyncSummary(peers[i].name, peers[i].digest, { force = true })
             synced = synced + 1
             if synced >= 2 then break end
         end
@@ -567,6 +634,8 @@ local function handlePayload(line, chan, sender)
         if digest == myDigest then
             peer.inSync = true
             state.slottedSync[sender] = nil
+            state.peerFollowUp[sender] = nil
+            state.peerStalePair[sender] = nil
             -- RFC-6206 Trickle Suppression: channel already has an up-to-date beacon, stay quiet!
             suppressChannelTimer(chan, mNow)
             return
@@ -592,13 +661,18 @@ local function handlePayload(line, chan, sender)
     if tag == "S\t" then
         local sKind, peerDigest, shard, bfEnc = string.match(line, "^S\t([QA])\t(%x+)\t(%d+%.%d+)\t(.+)$")
         if not sKind or shard ~= "0.0" then return end
+        state.peerLastInboundAt[sender] = mNow
         Y.TouchPeer(sender, nil, chan, peerDigest, nil)
         state.slottedSync[sender] = nil
         local myDigest = Store.Digest()
-        if peerDigest == myDigest then return end
+        if peerDigest == myDigest then
+            state.peerFollowUp[sender] = nil
+            state.peerStalePair[sender] = nil
+            return
+        end
         local bf = Crypto.BloomDecode(bfEnc)
         if not bf then return end
-        local missing, peerHasKey, _, commonDigest = Store.MissingForBloom(bf, 24)
+        local missing, peerHasKey, _, commonDigest = Store.MissingForBloom(bf, Y.SYNC_BATCH_ITEMS)
         for i = 1, #missing do
             sendEnvelopeTo(sender, missing[i], peerHasKey)
         end
@@ -606,6 +680,11 @@ local function handlePayload(line, chan, sender)
         -- hold something we lack (commonDigest == peerDigest proves its store is a subset of ours). It is queued
         -- behind the envelopes, so its arrival marks the end of the batch. A response is never answered.
         if sKind == "Q" and commonDigest ~= peerDigest and A.DB().cfg.whisperSync then
+            state.peerRxSinceSync[sender] = 0
+            state.peerFollowUp[sender] = {
+                dueAt = mNow + Y.SYNC_PEER_FOLLOWUP_SEC,
+                peerDigest = peerDigest,
+            }
             Y.EnqueueToPeer(sender, Y.MakeSummary("A"), Wire.PRI_LOW, "SA_" .. sender)
         end
         if #missing > 0 and type(iZeroth) == "table" and type(iZeroth.SetIsland) == "function" then
@@ -651,6 +730,7 @@ local function handlePayload(line, chan, sender)
     if tag == "K\t" then
         local cert = Wire.DecodeCert(line)
         if not cert then return end
+        state.peerLastInboundAt[sender] = mNow
         Y.TouchPeer(sender, sender == cert.author and cert.kid or nil, chan, nil, nil)
         Wire.CancelEcho("K_" .. cert.kid, chan)
         notePeerCert(sender, cert.kid)
@@ -668,6 +748,10 @@ local function handlePayload(line, chan, sender)
     if tag == "E\t" then
         local env = Wire.DecodeEnvelope(line)
         if not env then return end
+        state.peerLastInboundAt[sender] = mNow
+        if chan == "WHISPER" or chan == "BNET" then
+            state.peerRxSinceSync[sender] = (state.peerRxSinceSync[sender] or 0) + 1
+        end
         Y.TouchPeer(sender, sender == env.author and env.kid or nil, chan, nil, nil)
         local expectedId = Store.MakeEnvId(env.kind, env.author, env.kid, env.ts, env.wire)
         Wire.CancelEcho(expectedId, chan)
@@ -715,16 +799,49 @@ function Y.Tick(mNow)
     if not state.nextFriendsBeacon then state.nextFriendsBeacon = mNow + jitter(3.0, 12.0) end
 
     -- Drain slotted responder elections (max 2 sync initiations per tick!)
-    local myDigest = Store.Digest()
+    local myDigest, myCount = Store.Digest()
+    local rdb = A.RealmDB()
+    local now = A.Now()
     local firedSlots = 0
     for peerName, slot in pairs(state.slottedSync) do
         if mNow >= slot.dueAt then
             state.slottedSync[peerName] = nil
-            local p = A.RealmDB().peers[peerName]
+            local p = rdb.peers[peerName]
             if (not p or p.digest ~= myDigest) and firedSlots < 2 then
                 if Y.SendSyncSummary(peerName, slot.digest) then
                     firedSlots = firedSlots + 1
                 end
+            end
+        end
+    end
+
+    -- Requester-driven pagination follow-up: only when the responder hit the per-S batch cap (so more pages remain
+    -- in our direction) and its in-flight stream has paused. Live gossip changes are left to normal beacons + 30s floor.
+    local firedFollowUps = 0
+    for peerName, fu in pairs(state.peerFollowUp) do
+        if mNow >= fu.dueAt then
+            local p = rdb.peers[peerName]
+            local rxCount = state.peerRxSinceSync[peerName] or 0
+            if not p or (p.offlineUntil and p.offlineUntil > now) or (p.digest and p.digest == myDigest) then
+                state.peerFollowUp[peerName] = nil
+            elseif rxCount >= Y.SYNC_BATCH_ITEMS then
+                if firedFollowUps < 2 then
+                    state.peerFollowUp[peerName] = nil
+                    if Y.SendSyncSummary(peerName, p.digest or fu.peerDigest, { followUp = true }) then
+                        firedFollowUps = firedFollowUps + 1
+                    end
+                end
+            elseif fu.deferred and (p.envCount or 0) > myCount then
+                if firedFollowUps < 2 then
+                    state.peerFollowUp[peerName] = nil
+                    if Y.SendSyncSummary(peerName, p.digest or fu.peerDigest) then
+                        firedFollowUps = firedFollowUps + 1
+                    end
+                end
+            elseif not fu.deferred and mNow - (state.peerLastInboundAt[peerName] or -999) < 2.0 then
+                fu.dueAt = mNow + 2.0
+            else
+                state.peerFollowUp[peerName] = nil
             end
         end
     end
