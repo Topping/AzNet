@@ -13,12 +13,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
-const ADDONS = 'f:\\blizzard\\World of Warcraft\\_forever_\\Interface\\AddOns';
-const { lua, lauxlib, lualib, to_luastring } = require(path.join(ADDONS, 'Transit', 'tools', 'node_modules', 'fengari'));
+const harness = require('./harness-env');
+const { lua, lauxlib, lualib, to_luastring } = harness.fengari;
 
 const LUA_SOURCES = ['Base.lua', 'Crypto.lua', 'Store.lua', 'Wire.lua', 'Sync.lua'].map(f => ({
   name: '@AzNet/' + f,
-  code: fs.readFileSync(path.join(ADDONS, 'AzNet', f), 'utf8'),
+  code: harness.readAddonFile(f),
 }));
 
 function mulberry32(seed) {

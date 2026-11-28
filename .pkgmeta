@@ -9,4 +9,7 @@ ignore:
   - .gitignore
   - .pkgmeta
   - test
+  - package.json
+  - package-lock.json
+  - node_modules
   - WHITEPAPER.md

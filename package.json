@@ -1,0 +1,13 @@
+{
+  "name": "aznet-dev",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Dev-only tooling for the AzNet WoW addon (tests + load simulator). Not part of the packaged addon.",
+  "scripts": {
+    "test": "node --test test/aznet.test.js test/aznet-bridges.test.js",
+    "sim": "node test/load-sim.js"
+  },
+  "devDependencies": {
+    "fengari": "0.1.5"
+  }
+}

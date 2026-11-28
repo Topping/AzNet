@@ -5,8 +5,8 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
 
-const ADDONS = 'f:\\blizzard\\World of Warcraft\\_forever_\\Interface\\AddOns';
-const { lua, lauxlib, lualib, to_luastring } = require(path.join(ADDONS, 'Transit', 'tools', 'node_modules', 'fengari'));
+const harness = require('./harness-env');
+const { lua, lauxlib, lualib, to_luastring } = harness.fengari;
 const AZNET_FILES = ['Base.lua', 'Crypto.lua', 'Store.lua', 'Wire.lua', 'Sync.lua'];
 
 // Virtual multi-node WoW network bus!
@@ -100,7 +100,7 @@ function createMeshBus() {
       });
       lua.lua_setglobal(L, '__hostSendAddon');
 
-      exec(fs.readFileSync(path.join(ADDONS, 'Transit', 'tools', 'test', 'wow-mock.lua'), 'utf8'), '@wow-mock.lua');
+      exec(harness.readWowMock(), '@wow-mock.lua');
       exec(`
         local enc
         enc = function(v, out)
@@ -161,7 +161,7 @@ function createMeshBus() {
       `, '=node-setup');
 
       for (const f of AZNET_FILES) {
-        exec(fs.readFileSync(path.join(ADDONS, 'AzNet', f), 'utf8'), '@AzNet/' + f);
+        exec(harness.readAddonFile(f), '@AzNet/' + f);
       }
       exec(`__fire("PLAYER_LOGIN")`);
 
