@@ -96,9 +96,9 @@ class AbstractEngine {
     this.BF = P.beaconFriendsSec != null ? P.beaconFriendsSec : 180;
     this.COOL = P.syncPeerCooldown != null ? P.syncPeerCooldown : 90;   // Y.SYNC_PEER_COOLDOWN (digest unchanged)
     this.MIN_INTERVAL = 25;              // Y.SYNC_PEER_MIN_INTERVAL (peer digest moved)
-    this.FOLLOWUP = 6;                   // Y.SYNC_PEER_FOLLOWUP_SEC
-    this.BATCH_ITEMS = 24;               // Y.SYNC_BATCH_ITEMS
-    this.MAX_FRAMES = Infinity;          // wire frames one S may trigger
+    this.FOLLOWUP = 3.0;                 // Y.SYNC_PEER_FOLLOWUP_SEC
+    this.BATCH_ITEMS = 10;               // Y.SYNC_BATCH_ITEMS
+    this.MAX_FRAMES = 14;                // Y.SYNC_MAX_FRAMES: wire frames one S may trigger
     this.MAX_STALE_TRIES = 2;            // requests per (my digest, peer digest) pair per 300 s
     this.RATE = P.rateBytesPerSec != null ? P.rateBytesPerSec : 600;
     this.BURST = P.burstBytes != null ? P.burstBytes : 1200;
@@ -601,10 +601,12 @@ class AbstractEngine {
         rec.d1 = e.d1; rec.d2 = e.d2; rec.hasD = true; rec.lastIn = now;
         this._slotDel(rs, sp);
         if (e.d1 === this.h1[rs] && e.d2 === this.h2[rs]) { this._fuDel(rs, sp); rec.stTries = 0; return; }
-        const subset = this._answerSummary(rs, r, sp, ss, e, now);
+        const cands = this._missing(rs, e);
         // Termination: only a request is answered with a summary, once, queued behind the envelopes, and only if
         // the requester may hold something we lack. A response is never answered.
-        if (e.kind === 'Q' && !subset) {
+        const needA = e.kind === 'Q' && !this.missSubset;
+        this._serve(rs, r, sp, rec, cands, e.snap, this.missFp, needA ? this.MAX_FRAMES - 1 : this.MAX_FRAMES);
+        if (needA) {
           rec.rx = 0; rec.rxF = 0;
           this._fuMap(rs).set(sp, { due: now + this.FOLLOWUP, known: true, k1: e.d1, k2: e.d2, deferred: false });
           this.st.sResponseSent++;
@@ -776,8 +778,9 @@ class AbstractEngine {
     return { snap, n };
   }
 
-  // Store.MissingForBloom(bf, 24) + the enqueue loop in Sync's S handler.
-  _answerSummary(rs, r, sp, ss, e, now) {
+  // Store.MissingForBloom(bf, SYNC_BATCH_ITEMS): the prioritised envelopes missing from the peer's summary (at
+  // most BATCH_ITEMS) and whether the peer's store is a subset of ours. Sets this.missFp (false-positive items).
+  _missing(rs, e) {
     const m = this.m, W = m.W, base = rs * W, snap = e.snap;
     const fp = Math.pow(1 - Math.exp(-3 * e.n / 1024), 3);   // k=3 hashes, 1024 bits
     const items = m.items;
@@ -806,31 +809,48 @@ class AbstractEngine {
       c2 = (c2 - AbstractEngine.mix(it * 2654435761 + 97)) | 0;
     }
     const subset = c1 === e.d1 && c2 === e.d2;
-    if (!cands.length) return subset;
-    if (cands.length > 24) {
-      // retentionPriority without trust/score terms: kind bonus + timestamp, newest first.
+    if (cands.length > 1) {
+      // retentionPriority without trust/score terms: kind bonus + timestamp, highest first.
       const pr = (i) => (items[i].kind === 'P' ? 7200 : items[i].kind === 'R' ? 3600 : 0) + items[i].t;
       cands.sort((a, b) => pr(b) - pr(a));
-      cands.length = 24;
+      if (cands.length > this.BATCH_ITEMS) cands.length = this.BATCH_ITEMS;
     }
-    const rec = this._rec(rs, sp);
-    for (const item of cands) this._sendEnvelopeTo(rs, r, sp, rec, item, snap, fpItems);
-    return subset;
+    this.missFp = fpItems;
+    this.missSubset = subset;
+    return cands;
   }
 
-  // Sync's sendEnvelopeTo (fb309e0): the cert goes first only if the peer cannot be shown to hold it - it is
-  // the author, our memo says so, or its Bloom summary (`snap`, plus the items that hit as false positives)
-  // contains an envelope signed by that key.
-  _sendEnvelopeTo(rs, r, sp, rec, item, snap, fpItems) {
+  // The enqueue loop of Sync's S handler (9d4a68a): stop before an item whose cert + envelope frames would
+  // overflow the frame budget, except for the first item. Returns how many items were queued.
+  _serve(rs, r, sp, rec, cands, snap, fpItems, budget) {
+    let used = 0, sent = 0;
+    for (let k = 0; k < cands.length; k++) {
+      const n = this._sendEnvelopeTo(rs, r, sp, rec, cands[k], snap, fpItems, sent === 0 ? Infinity : budget - used);
+      if (n < 0) break;
+      used += n; sent++;
+    }
+    return sent;
+  }
+
+  // Sync's sendEnvelopeTo (fb309e0, 9d4a68a): the cert goes first only if the peer cannot be shown to hold it -
+  // it is the author, our memo says so, or its Bloom summary (`snap`, plus the items that hit as false
+  // positives) contains an envelope signed by that key. Returns the wire frames queued, or -1 if they would
+  // not fit in `frameCap`.
+  _sendEnvelopeTo(rs, r, sp, rec, item, snap, fpItems, frameCap = Infinity) {
     const a = this.m.items[item].author;
     if (snap && !this._peerHasCert(rec, a) && this._bloomHasAuthor(rs, a, snap, fpItems)) this._notePeerCert(rec, a);
-    if (a !== sp && !this._peerHasCert(rec, a)) {
+    const needCert = a !== sp && !this._peerHasCert(rec, a);
+    const len = this.itemLen[item], limit = this._isBnetPeer(r, sp) ? 1000 : 250;
+    const frames = (needCert ? 1 : 0) + (len <= limit ? 1 : Math.ceil(len / 215));
+    if (frames > frameCap) return -1;
+    if (needCert) {
       this.st.sAnswerCerts++;
       this._toPeer(rs, r, sp, this._certEntry(a), PRI_LOW);
       this._notePeerCert(rec, a);
     }
     this.st.sAnswerEnvs++;
     this._toPeer(rs, r, sp, this._envEntry(item), PRI_LOW);
+    return frames;
   }
 
   _bloomHasAuthor(rs, author, snap, fpItems) {
