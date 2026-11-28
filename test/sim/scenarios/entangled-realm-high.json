@@ -1,0 +1,7 @@
+{
+  "extends": "entangled-realm",
+  "name": "entangled-realm-high",
+  "description": "entangled-realm with dense friend lists: about 25 friends online per player (character + same-realm Battle.net).",
+  "friends": { "meanDegree": 27 },
+  "bnet": { "meanDegree": 44 }
+}

@@ -138,6 +138,7 @@ class World {
     }
 
     // Friend graphs.
+    this.offRealmEdges = { friends: 0, bnet: 0 };   // edges to players on realms that are not simulated (offRealm)
     this.charFriends = this._buildGraph(sc.friends, false, substream(sc.seed, 'friends'));
     this.bnetFriends = this._buildGraph(sc.bnet, true, substream(sc.seed, 'bnet'));
 
@@ -239,11 +240,17 @@ class World {
     for (let i = 0; i < N; i++) adj[i] = [];
     const all = null;
     const pickFrom = (arr) => arr[Math.floor(rng() * arr.length)];
+    const offS = R === 1 && o.offRealm ? (o.crossRealmShare || 0) : 0, offQ = offS > 0 ? 2 * offS / (1 + offS) : 0;
     for (let i = 0; i < N; i++) {
       let k = Math.min(o.maxDegree, lognormal(rng, o.meanDegree, o.degreeSigma)) / 2;
       let edges = Math.floor(k) + (rng() < k - Math.floor(k) ? 1 : 0);
       const r = this.realm[i], f = this.faction[i], g = this.guild[i];
       for (let e = 0; e < edges; e++) {
+        // offRealm (single-realm scenarios): a share crossRealmShare of the friend LIST sits on realms
+        // (rulesets) that are not simulated. Such a friend uses up a slot of the list, but the addon can
+        // never reach them (same-realm links only, Sync.lua). A phantom adds one list entry and a real
+        // edge two (one at each end), so the per-draw probability is 2s / (1 + s).
+        if (offQ && rng() < offQ) { this.offRealmEdges[isBnet ? 'bnet' : 'friends']++; continue; }
         let j = -1;
         const u = rng();
         if (g >= 0 && u < o.inGuildShare && this.guilds[g].members.length > 1) {
