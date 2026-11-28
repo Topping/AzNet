@@ -1,21 +1,30 @@
 'use strict';
 // Abstract engine: a compact JavaScript model of the AzNet protocol state
-// machine (Sync.lua + Wire.lua) with no Lua VMs, no strings and no crypto.
-// It keeps the mechanisms that decide traffic and convergence:
+// machine (Sync.lua + Store.lua + Wire.lua, ported up to 621840d) with no Lua
+// VMs, no strings and no crypto. It keeps the mechanisms that decide traffic
+// and convergence:
 //
-//   * per-channel Trickle beacon timers, suppression on matching digests
-//   * slotted probabilistic sync election on digest mismatch
-//   * S (Bloom summary) exchange incl. per-peer cooldowns, the 24-item cap,
-//     Bloom false positives as a function of filter load, reciprocal S
-//   * envelope/cert push on publish, cert memoisation, W requests,
-//     pending-cert queue, dirty-bridge relay beacons, friend/BNet beacons
+//   * per-channel Trickle beacon timers on GUILD and PARTY/RAID, suppression on
+//     matching digests (no YELL transport: InvalidChatType on the target client)
+//   * slotted probabilistic sync election on digest mismatch, crowd size from
+//     recent speakers or known online peers; a lagging broadcast peer gets a
+//     beacon pulled forward instead
+//   * additive envelope-only digest, one version per vote slot, quota on posts +
+//     replies, negative cache advertised in the Bloom summary
+//   * S (Bloom summary) as request Q / response A, 10-item / 14-frame batches,
+//     Bloom false positives from the filter load, sharding past 180 keys,
+//     per-peer 25 s / 90 s interval, follow-ups, deferred requests, stale pairs
+//   * newcomer catch-up from at most 2 serving peers, beacon reply to a newcomer,
+//     echo-cancelled guild relay of fresh unicast items
+//   * certs only where needed (per-peer memo, Bloom proof, per-channel memo),
+//     W requests, pending-cert queue, dirty-bridge relay, friend/BNet beacons
 //   * Wire: 3 priority queues, dedup keys, echo cancellation, chunking,
 //     600 B/s token bucket, combat pause
 //
 // What it abstracts away (see README "Modelling simplifications"): frame bytes
 // come from a calibrated size model, a listener's view of broadcast peers is
 // kept per channel instead of per listener, retention priority ignores trust
-// and vote score, per-author quotas / GC / TTL are not modelled.
+// and vote score, GC / TTL / cert eviction are not modelled.
 //
 // State is struct-of-arrays indexed by adopter slot so 10^5 nodes fit in RAM.
 
@@ -25,8 +34,10 @@ const { CH } = require('./world');
 const { TAG } = require('./metrics');
 const { substream } = require('./rng');
 
-const K_ENV = 1, K_CERT = 2, K_BEACON = 3, K_BEACON_BN = 4, K_BEACON_FR = 5, K_SYNC = 6, K_PROBE = 7;
+// Wire dedup-key kinds (kT < 16): ENV = env.id, CERT = K_<kid>, SYNC = SQ_<peer>, SYNC_A = SA_<peer>, BREP = BREP_<peer>.
+const K_ENV = 1, K_CERT = 2, K_BEACON = 3, K_BEACON_BN = 4, K_BEACON_FR = 5, K_SYNC = 6, K_PROBE = 7, K_SYNC_A = 8, K_BREP = 9;
 const PRI_HIGH = 0, PRI_NORMAL = 1, PRI_LOW = 2;
+const popcnt = (x) => { x -= (x >>> 1) & 0x55555555; x = (x & 0x33333333) + ((x >>> 2) & 0x33333333); return (Math.imul((x + (x >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24); };
 
 const DEFAULT_CAL = {
   B: 71, S: 194, W: 12, K_base: 95, V_base: 81,
@@ -40,13 +51,16 @@ function loadCalibration() {
   return { ...DEFAULT_CAL };
 }
 
-// Sliding 300 s "who spoke on this channel" tracker (Sync.lua's chanPeers), shared by all listeners.
+// Sliding "who spoke on this channel" tracker, shared by all listeners: Sync.lua's chanPeers (300 s) and the
+// known online peers last heard on the channel that crowdSize also counts (621840d: 600 s, PEER_ONLINE_TTL).
 class ChanStat {
   constructor() {
     this.map = new Map();               // sender slot -> last time
-    this.ring = new Int32Array(32);     // senders per 10 s bucket
-    this.epoch = new Int32Array(32).fill(-1);
+    this.ring = new Int32Array(64);     // senders per 10 s bucket
+    this.epoch = new Int32Array(64).fill(-1);
     this.last = [];                     // most recent distinct senders [slot, at]
+    this.certK = new Map();             // author -> last time its cert (K) was heard on the channel
+    this.certB = new Map();             // sender -> last time its beacon (pinning its key) was heard
   }
   note(slot, now) {
     const old = this.map.get(slot);
@@ -54,7 +68,7 @@ class ChanStat {
       const ob = Math.floor(old / 10), oi = ob & 31;
       if (this.epoch[oi] === ob && this.ring[oi] > 0) this.ring[oi]--;
     }
-    const nb = Math.floor(now / 10), ni = nb & 31;
+    const nb = Math.floor(now / 10), ni = nb & 63;
     if (this.epoch[ni] !== nb) { this.epoch[ni] = nb; this.ring[ni] = 0; }
     this.ring[ni]++;
     this.map.set(slot, now);
@@ -62,19 +76,19 @@ class ChanStat {
     for (let k = 0; k < L.length; k++) if (L[k][0] === slot) { L.splice(k, 1); break; }
     L.push([slot, now]);
     if (L.length > 4) L.shift();
-    if (this.map.size > 4096 && this.map.size > 8 * this.count(now - 300, now)) {
-      for (const [k, at] of this.map) if (now - at > 300) this.map.delete(k);
+    if (this.map.size > 4096 && this.map.size > 8 * this.count(now - 600, now, 600)) {
+      for (const [k, at] of this.map) if (now - at > 600) this.map.delete(k);
     }
   }
-  count(since, now) {
-    const lo = Math.floor(Math.max(since, now - 300) / 10), hi = Math.floor(now / 10);
+  count(since, now, win = 300) {
+    const lo = Math.floor(Math.max(since, now - win) / 10), hi = Math.floor(now / 10);
     let n = 0;
-    for (let b = Math.max(lo, hi - 30); b <= hi; b++) { const i = b & 31; if (this.epoch[i] === b) n += this.ring[i]; }
+    for (let b = Math.max(lo, hi - win / 10); b <= hi; b++) { const i = b & 63; if (this.epoch[i] === b) n += this.ring[i]; }
     return n;
   }
-  heard(slot, since, now) {
+  heard(slot, since, now, win = 300) {
     const at = this.map.get(slot);
-    return at !== undefined && at >= since && now - at <= 300;
+    return at !== undefined && at >= since && now - at <= win;
   }
 }
 
@@ -91,22 +105,32 @@ class AbstractEngine {
     this.cal = loadCalibration();
     const P = sc.protocol || {};
     this.BG = P.beaconGuildSec != null ? P.beaconGuildSec : 120;
-    this.BY = P.beaconYellSec != null ? P.beaconYellSec : 90;
     this.BF = P.beaconFriendsSec != null ? P.beaconFriendsSec : 180;
-    this.COOL = P.syncPeerCooldown != null ? P.syncPeerCooldown : 45;
+    this.COOL = P.syncPeerCooldown != null ? P.syncPeerCooldown : 90;   // Y.SYNC_PEER_COOLDOWN (digest unchanged)
+    this.MIN_INTERVAL = 25;              // Y.SYNC_PEER_MIN_INTERVAL (peer digest moved)
+    this.FOLLOWUP = 3.0;                 // Y.SYNC_PEER_FOLLOWUP_SEC
+    this.BATCH_ITEMS = 10;               // Y.SYNC_BATCH_ITEMS
+    this.MAX_FRAMES = 14;                // Y.SYNC_MAX_FRAMES: wire frames one S may trigger
+    this.MAX_STALE_TRIES = 2;            // requests per (my digest, peer digest) pair per 300 s
     this.RATE = P.rateBytesPerSec != null ? P.rateBytesPerSec : 600;
     this.BURST = P.burstBytes != null ? P.burstBytes : 1200;
 
     const n = this.n = world.nAdopters;
     const f64 = (fill) => { const a = new Float64Array(n); if (fill !== undefined) a.fill(fill); return a; };
-    this.nextGuild = f64(NaN); this.nextGroup = f64(NaN); this.nextYell = f64(NaN); this.nextFriends = f64(NaN);
+    this.nextGuild = f64(NaN); this.nextGroup = f64(NaN); this.nextFriends = f64(NaN);
     this.lastProbe = f64(-999); this.dirtyAt = f64(NaN); this.dirtyFrom = new Int8Array(n); this.lastDirtySent = f64(-999);
     this.tokens = f64(this.BURST); this.tokLast = f64(NaN);
-    this.certGuild = f64(-1e9); this.certGroup = f64(-1e9); this.certYell = f64(-1e9);
+    this.certGuild = f64(-1e9); this.certGroup = f64(-1e9);
     this.lastRx = f64(-1e9);
     this.h1 = new Int32Array(n); this.h2 = new Int32Array(n);
     this.envCount = new Int32Array(n);
-    this.annD1 = new Int32Array(n); this.annD2 = new Int32Array(n);
+    this.annD1 = new Int32Array(n); this.annD2 = new Int32Array(n); this.annHas = new Uint8Array(n); this.annCnt = new Int32Array(n);
+    this.catchUpUntil = f64(NaN);          // newcomer catch-up latched until (621840d)
+    this.serving = new Array(n).fill(null); // slot -> Map peer -> { startedAt, untilAt }: peers serving our catch-up
+    this.chosen = new Array(n).fill(null);  // slot -> Set of peers chosen during the catch-up window
+    this.relay = new Array(n).fill(null);   // slot -> Map item -> due time: pending echo-cancelled guild relays
+    this.relayCert = new Array(n).fill(null); // slot -> Map author -> last K sent on GUILD by the guild relay
+    this.fu = new Array(n).fill(null);     // slot -> Map peer -> pending follow-up request (Sync peerFollowUp)
     this.cursor = new Int32Array(n);
     this.q = new Array(n).fill(null);
     this.qk = new Array(n).fill(null); this.qk2 = new Array(n).fill(null);
@@ -115,6 +139,10 @@ class AbstractEngine {
     this.contacts = new Array(n).fill(null);
     this.slots = new Array(n).fill(null);
     this.pendCert = new Array(n).fill(null);
+    this.gone = new Array(n).fill(null);     // slot -> Set of superseded vote versions (held, not in the store)
+    this.rej = new Array(n).fill(null);      // slot -> Map item -> expiry: the negative cache
+    this.voteOlder = []; this.voteNewer = []; // item -> previous / next version of the same vote slot, or -1
+    this.voteSlot = new Map();               // voter * 2^20 + target item -> newest version
     this.pend = [];
     this.notFound = [];
     this.nameLen = new Uint8Array(world.N);
@@ -122,16 +150,15 @@ class AbstractEngine {
     this.itemLen = [];              // wire payload length of envelope items
     this.itemRoot = [];             // for replies: root post item
     this.authorItems = new Map();   // author player -> item indexes (Store's per-author quota)
+    this.authorAll = new Map();     // author player -> every item it signed (Bloom author lookups)
     this.QUOTA_UNVERIFIED = 20; this.QUOTA_VERIFIED = 80;
     this.guildStat = new Array(world.guilds.length).fill(null);
-    this.cellStat = new Map();
     this.ticksEvery = Math.max(1, Math.round(2.0 / sc.step));
     this.buckets = Array.from({ length: this.ticksEvery }, () => []);
     this.bucketOf = new Int32Array(n).fill(-1); this.bucketPos = new Int32Array(n);
     this.stepIdx = 0;
-    this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, bloomFalsePositives: 0, dropped: 0, throttled: 0,
-      sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sReciprocalTried: 0, sReciprocalSent: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
-    for (let s = 0; s < n; s++) this._mixCert(s, world.adPlayer[s]);
+    this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, rejectedCached: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, sSkippedStale: 0, sFollowUpTried: 0, sFollowUpSent: 0, sDeferredTried: 0, sDeferredSent: 0, sShardWalkTried: 0, sShardWalkSent: 0, sServingRefused: 0, catchUps: 0, servingChosen: 0, beaconReplies: 0, guildRelayed: 0, guildRelayCancelled: 0, bloomFalsePositives: 0, dropped: 0, throttled: 0,
+      sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sResponseSent: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
     this.warnedCap = false;
   }
 
@@ -148,41 +175,60 @@ class AbstractEngine {
     x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35);
     return x ^ (x >>> 16);
   }
-  _mixItem(s, item) { this.h1[s] ^= AbstractEngine.mix(item * 2 + 1); this.h2[s] ^= AbstractEngine.mix(item * 2654435761 + 97); }
-  _mixCert(s, author) { this.h1[s] ^= AbstractEngine.mix(author * 2 + 0x40000000); this.h2[s] ^= AbstractEngine.mix(author * 40503 + 0x1234567); }
+  // Store digest (fb309e0): envelopes only, additive and order-independent, so one item is added or removed in O(1).
+  _mixItem(s, item, sign = 1) {
+    this.h1[s] = (this.h1[s] + sign * AbstractEngine.mix(item * 2 + 1)) | 0;
+    this.h2[s] = (this.h2[s] + sign * AbstractEngine.mix(item * 2654435761 + 97)) | 0;
+  }
 
   // --------------------------------------------------------------- contacts
   _rec(s, peer) {
     let m = this.contacts[s];
     if (!m) m = this.contacts[s] = new Map();
     let r = m.get(peer);
-    if (!r) { r = { t: -Infinity, d1: 0, d2: 0, hasD: false, ch: CH.WHISPER, off: 0, syncAt: -999, sd1: 0, sd2: 0, hasSd: false, certU: -1e9, certP: -1e9 }; m.set(peer, r); }
+    if (!r) {
+      r = { t: -Infinity, d1: 0, d2: 0, hasD: false, cnt: -1, ch: CH.WHISPER, off: 0, syncAt: -999, sd1: 0, sd2: 0, hasSd: false,
+        stM1: 0, stM2: 0, stP1: 0, stP2: 0, stTries: 0, stUntil: 0, cursor: 0, brepAt: -999, rx: 0, rxF: 0, lastIn: -999, certU: -1e9, kids: null };
+      m.set(peer, r);
+    }
     return r;
   }
   _peek(s, peer) { const m = this.contacts[s]; return m ? m.get(peer) : undefined; }
+
+  // Sync's peerCerts (fb309e0): the certs a peer demonstrably holds (it relayed the cert or an envelope signed
+  // by it, its Bloom summary contains one, or we sent it), at most 256 per peer, per session.
+  _notePeerCert(rec, author) {
+    let k = rec.kids;
+    if (!k) k = rec.kids = new Set();
+    if (k.has(author)) return;
+    if (k.size >= 256) k.clear();
+    k.add(author);
+  }
+  _peerHasCert(rec, author) { return !!rec && !!rec.kids && rec.kids.has(author); }
 
   _guildStat(g) { return this.guildStat[g] || (this.guildStat[g] = new ChanStat()); }
   _chanStat(p, chan) {
     const w = this.world;
     if (chan === CH.GUILD) return w.guild[p] >= 0 ? this._guildStat(w.guild[p]) : null;
-    if (chan === CH.YELL) {
-      if (w.cell[p] < 0) return null;
-      const key = w.cellKey(p);
-      let st = this.cellStat.get(key);
-      if (!st) { st = new ChanStat(); this.cellStat.set(key, st); }
-      return st;
-    }
+    if (chan !== CH.PARTY && chan !== CH.RAID) return null;
     const g = w.groups.get(w.groupOf[p]);
     if (!g) return null;
     return g.stat || (g.stat = new ChanStat());
   }
+  // Sync's crowdSize (621840d): recent speakers (300 s) or, if more, the known online peers last heard on the
+  // channel (600 s, at most MAX_PEERS = 120 rows in the peer table) - Trickle keeps a converged channel quiet,
+  // so recent speakers alone undercount a large guild.
   _crowd(s, p, chan, now) {
     const st = this._chanStat(p, chan);
     if (!st) return 1;
-    const since = Math.max(now - 300, chan === CH.YELL ? this.world.cellAt[p] : this.world.loginAt[p]);
+    const login = this.world.loginAt[p];
+    const since = Math.max(now - 300, login);
     let c = st.count(since, now);
     if (st.heard(s, since, now)) c--;
-    return Math.max(1, c);
+    const since6 = Math.max(now - 600, login);
+    let k = st.count(since6, now, 600);
+    if (st.heard(s, since6, now, 600)) k--;
+    return Math.max(1, c, Math.min(120, k));
   }
   _guildHeard(p, f, now) {
     const w = this.world, g = w.guild[p];
@@ -203,7 +249,7 @@ class AbstractEngine {
       // Dedup-key index (Wire's queuedByKey) plus a per-(key, channel) count for echo cancellation.
       let ks = this.qk[s];
       if (!ks) { ks = this.qk[s] = new Set(); this.qk2[s] = new Map(); }
-      const ck = (e.kR * 8 + e.kT) * 8 + e.c, fk = ck * 2097152 + (e.to + 1);
+      const ck = (e.kR * 16 + e.kT) * 8 + e.c, fk = ck * 2097152 + (e.to + 1);
       if (ks.has(fk)) return true;
       ks.add(fk);
       const k2 = this.qk2[s];
@@ -220,7 +266,7 @@ class AbstractEngine {
 
   _unkey(s, e) {
     if (!e.kT) return;
-    const ck = (e.kR * 8 + e.kT) * 8 + e.c;
+    const ck = (e.kR * 16 + e.kT) * 8 + e.c;
     this.qk[s].delete(ck * 2097152 + (e.to + 1));
     const k2 = this.qk2[s], c = k2.get(ck);
     if (c > 1) k2.set(ck, c - 1); else k2.delete(ck);
@@ -230,7 +276,7 @@ class AbstractEngine {
     const Q = this.q[s];
     if (!Q || !this.qn[s]) return;
     const k2 = this.qk2[s];
-    if (!k2 || !k2.has((kR * 8 + kT) * 8 + chan)) return;
+    if (!k2 || !k2.has((kR * 16 + kT) * 8 + chan)) return;
     for (let p = PRI_NORMAL; p <= PRI_LOW; p++) {
       const q = Q[p];
       for (let k = q.length - 1; k >= 0; k--) {
@@ -314,12 +360,39 @@ class AbstractEngine {
   }
 
   // ----------------------------------------------------------- sync actions
+  // shouldSendCert(certChanKey(chan, target, ourKid), ttl). On a broadcast channel the memo is also set by
+  // hearing our cert there (621840d).
   _certMemo(s, chan, rec, ttl, now) {
-    if (chan === CH.GUILD) { if (now - this.certGuild[s] < ttl) return false; this.certGuild[s] = now; return true; }
-    if (chan === CH.YELL) { if (now - this.certYell[s] < ttl) return false; this.certYell[s] = now; return true; }
-    if (chan === CH.PARTY || chan === CH.RAID) { if (now - this.certGroup[s] < ttl) return false; this.certGroup[s] = now; return true; }
+    if (chan === CH.GUILD || chan === CH.PARTY || chan === CH.RAID) {
+      const p = this.world.adPlayer[s];
+      const own = chan === CH.GUILD ? this.certGuild[s] : this.certGroup[s];
+      if (now - Math.max(own, this._chanCertHeard(p, chan, p, false)) < ttl) return false;
+      if (chan === CH.GUILD) this.certGuild[s] = now; else this.certGroup[s] = now;
+      return true;
+    }
     if (now - rec.certU < ttl) return false;
     rec.certU = now;
+    return true;
+  }
+
+  // When a listener on `chan` last heard `author`'s cert there (a K, or with withBeacon a beacon from the author
+  // itself, which pins the key): Sync then counts the cert as sent on that channel. -1e9 if not since login.
+  _chanCertHeard(p, chan, author, withBeacon) {
+    const st = this._chanStat(p, chan);
+    if (!st) return -1e9;
+    const login = this.world.loginAt[p];
+    let at = st.certK.get(author);
+    let best = at !== undefined && at >= login ? at : -1e9;
+    if (withBeacon) { at = st.certB.get(author); if (at !== undefined && at >= login && at > best) best = at; }
+    return best;
+  }
+  // shouldSendCert(certChanKey("GUILD", nil, kid), 600) for another author's cert (the guild relay).
+  _relayCertMemo(s, p, author, now) {
+    let m = this.relayCert[s];
+    if (!m) m = this.relayCert[s] = new Map();
+    const own = m.has(author) ? m.get(author) : -1e9;
+    if (now - Math.max(own, this._chanCertHeard(p, CH.GUILD, author, true)) < 600) return false;
+    m.set(author, now);
     return true;
   }
 
@@ -330,14 +403,17 @@ class AbstractEngine {
     const w = this.world;
     const push = (chan, to, ttl) => {
       const rec = to >= 0 ? this._rec(s, to) : null;
-      if (this._certMemo(s, chan, rec, ttl, now)) { const k = this._certEntry(p); k.c = chan; k.to = to; this._enqueue(s, PRI_HIGH, k); }
+      // A unicast peer that demonstrably holds our cert gets none (fb309e0).
+      if (!(rec && this._peerHasCert(rec, p)) && this._certMemo(s, chan, rec, ttl, now)) {
+        const k = this._certEntry(p); k.c = chan; k.to = to; this._enqueue(s, PRI_HIGH, k);
+        if (rec) this._notePeerCert(rec, p);
+      }
       const e = this._envEntry(item); e.c = chan; e.to = to;
       this._enqueue(s, PRI_HIGH, e);
     };
     if (w.guild[p] >= 0) push(CH.GUILD, -1, 600);
     const gc = w.groupChan(p);
     if (gc >= 0) push(gc, -1, 600);
-    if (!w.combat[p] && !w.instance[p]) push(CH.YELL, -1, 180);
 
     const notified = [];
     const bn = w.bnetFriends[p];
@@ -390,37 +466,207 @@ class AbstractEngine {
       if (!st) return;
       for (const [slot, at] of st.last) if (slot !== s && at >= since && now - at <= 600) out.push([w.adPlayer[slot], at, chan]);
     };
-    add(this._chanStat(p, CH.YELL), CH.YELL, w.cellAt[p]);
     const gc = w.groupChan(p);
     if (gc >= 0) add(this._chanStat(p, gc), gc, w.loginAt[p]);
     out.sort((a, b) => b[1] - a[1]);
     return out;
   }
 
-  _sendSyncSummary(s, p, peer, d1, d2, hasHint, now, cause) {
-    const ok = this._sendSyncSummary0(s, p, peer, d1, d2, hasHint, now);
+  _sendSyncSummary(s, p, peer, d1, d2, hasHint, now, cause, opts) {
+    const ok = this._sendSyncSummary0(s, p, peer, d1, d2, hasHint, now, opts);
     this.st[cause + 'Tried']++;
     if (ok) this.st[cause + 'Sent']++;
     return ok;
   }
 
-  _sendSyncSummary0(s, p, peer, d1, d2, hasHint, now) {
-    const rec = this._rec(s, peer);
-    const differs = hasHint && !(rec.hasSd && rec.sd1 === d1 && rec.sd2 === d2);
-    if (now - rec.syncAt < (differs ? 6.0 : this.COOL)) { this.st.sSkippedCooldown++; return false; }
-    rec.syncAt = now;
-    if (hasHint) { rec.sd1 = d1; rec.sd2 = d2; rec.hasSd = true; }
-    const sl = this.slots[s];
-    if (sl) sl.delete(peer);
-    if (now - rec.certP >= 1800) { rec.certP = now; this._toPeer(s, p, peer, this._certEntry(p), PRI_LOW); }
-    const m = this.m, W = m.W, base = s * W;
-    const snap = m.hold.slice(base, base + W);
-    this.st.sSent++;
-    return this._toPeer(s, p, peer, {
-      tag: TAG.S, len: this.cal.S, kT: K_SYNC, kR: peer, snap,
-      d1: this.h1[s], d2: this.h2[s], cnt: this.envCount[s], n: this.envCount[s] + m.certs[s].size, at: now,
-    }, PRI_LOW);
+  // The peer digest Sync would use: the hint, else the last digest this node heard from the peer
+  // (rdb.peers[peer].digest). Sets this.kd1 / this.kd2 and returns whether one is known.
+  _knownDigest(s, peer, rec, hasHint, d1, d2) {
+    if (hasHint) { this.kd1 = d1; this.kd2 = d2; return true; }
+    if (rec && rec.hasD) { this.kd1 = rec.d1; this.kd2 = rec.d2; return true; }
+    const w = this.world;
+    if (w.adopter[peer] && this.annHas[w.slot[peer]]) { const ps = w.slot[peer]; this.kd1 = this.annD1[ps]; this.kd2 = this.annD2[ps]; return true; }
+    return false;
   }
+  _knownCount(peer, rec) {
+    if (rec && rec.cnt >= 0) return rec.cnt;
+    const w = this.world;
+    return w.adopter[peer] ? this.annCnt[w.slot[peer]] : 0;
+  }
+  _fuMap(s) { return this.fu[s] || (this.fu[s] = new Map()); }
+  _fuDel(s, peer) { const f = this.fu[s]; if (f) f.delete(peer); }
+  _slotDel(s, peer) { const sl = this.slots[s]; if (sl) sl.delete(peer); }
+
+  // Y.SendSyncSummary (fef1fdd): per-peer interval 25 s when the peer's digest moved since our last request,
+  // 90 s when it did not, FOLLOWUP s for a pagination follow-up, 0 when forced; a request that is too early
+  // is deferred to a follow-up; a (my digest, peer digest) pair that already had its tries is left alone for
+  // 300 s.
+  _sendSyncSummary0(s, p, peer, d1, d2, hasHint, now, opts) {
+    const rec = this._rec(s, peer);
+    if (rec.off > now) { this._fuDel(s, peer); this._slotDel(s, peer); return false; }
+    const known = this._knownDigest(s, peer, rec, hasHint, d1, d2), k1 = this.kd1, k2 = this.kd2;
+    const m1 = this.h1[s], m2 = this.h2[s];
+    if (known && k1 === m1 && k2 === m2) {
+      if (this._isServing(s, peer)) this._clearCatchUp(s);
+      this._fuDel(s, peer); this._slotDel(s, peer);
+      return false;
+    }
+    const force = !!(opts && opts.force), isFollowUp = !!(opts && opts.followUp);
+    const fu = this._fuMap(s);
+    // Newcomer catch-up (621840d): while latched, at most MAX_SERVING_PEERS peers may serve us.
+    this._pruneServing(s, now);
+    const peerCount = this._knownCount(peer, rec), myCount = this.envCount[s];
+    if ((myCount === 0 && peerCount > 0) || peerCount - myCount >= this.BATCH_ITEMS) this._latchCatchUp(s, now);
+    if (this.catchUpUntil[s] === this.catchUpUntil[s] && !this._acquireServing(s, peer, now, force)) {
+      this._slotDel(s, peer);
+      if (known && !fu.has(peer)) fu.set(peer, { due: now + (this.retryWait || 8.0), known, k1, k2, deferred: true });
+      this.st.sServingRefused++;
+      return false;
+    }
+    const samePair = known && rec.stTries > 0 && rec.stM1 === m1 && rec.stM2 === m2 && rec.stP1 === k1 && rec.stP2 === k2;
+    // Bloom shards (0a35465): every shard gets its own tries before a pair counts as stale.
+    const bits = this._shardBits(s, opts && opts.minBits || 0), mod = 1 << bits;
+    if (!force && samePair && rec.stTries >= this.MAX_STALE_TRIES * mod && now < rec.stUntil) {
+      this.st.sSkippedStale++;
+      fu.delete(peer); this._slotDel(s, peer);
+      return false;
+    }
+    const lastAt = rec.syncAt, moved = known && !(rec.hasSd && rec.sd1 === k1 && rec.sd2 === k2);
+    const minWait = force ? 0 : isFollowUp ? this.FOLLOWUP : moved ? this.MIN_INTERVAL : this.COOL;
+    if (now - lastAt < minWait) {
+      if (moved && !fu.has(peer)) fu.set(peer, { due: lastAt + minWait, known, k1, k2, deferred: true });
+      this.st.sSkippedCooldown++;
+      return false;
+    }
+    let sIdx = opts && opts.shardIdx;
+    if (sIdx == null) {
+      sIdx = rec.cursor % mod;
+      if (!(opts && opts.sameShard)) rec.cursor = (sIdx + 1) % mod;
+    } else sIdx %= mod;
+    rec.syncAt = now; rec.rx = 0; rec.rxF = 0;
+    if (known) { rec.sd1 = k1; rec.sd2 = k2; rec.hasSd = true; }
+    this._slotDel(s, peer);
+    if (known) {
+      if (!force && samePair) rec.stTries++;
+      else { rec.stM1 = m1; rec.stM2 = m2; rec.stP1 = k1; rec.stP2 = k2; rec.stTries = 1; }
+      rec.stUntil = now + 300;
+    } else if (force) rec.stTries = 0;
+    const rem = opts && opts.rem != null ? opts.rem : mod - 1;
+    fu.set(peer, { due: now + this.FOLLOWUP, known, k1, k2, deferred: false, last: sIdx, bits, rem });
+    this.st.sSent++;
+    return this._toPeer(s, p, peer, this._summary(s, peer, 'Q', now, sIdx, bits), PRI_LOW);
+  }
+
+  // ------------------------------------------------- newcomer catch-up (621840d)
+  _isServing(s, peer) { const sv = this.serving[s], ch = this.chosen[s]; return !!((sv && sv.has(peer)) || (ch && ch.has(peer))); }
+  _latchCatchUp(s, now) { if (this.catchUpUntil[s] !== this.catchUpUntil[s]) { this.catchUpUntil[s] = now + 120; this.st.catchUps++; } }
+  _clearCatchUp(s) { this.catchUpUntil[s] = NaN; this.serving[s] = null; this.chosen[s] = null; }
+  // pruneServingPeers: sets this.srvActive / this.srvChosen.
+  _pruneServing(s, now) {
+    this.srvActive = 0; this.srvChosen = 0;
+    if (this.serving[s] === null && this.chosen[s] === null && this.catchUpUntil[s] !== this.catchUpUntil[s]) return;
+    if (this.catchUpUntil[s] === this.catchUpUntil[s] && now >= this.catchUpUntil[s]) { this._clearCatchUp(s); return; }
+    const sv = this.serving[s];
+    if (sv && sv.size) {
+      const m1 = this.h1[s], m2 = this.h2[s];
+      for (const [peer, r] of sv) {              // (deleting the current entry while iterating a Map is safe)
+        const rec = this._peek(s, peer);
+        if (this._knownDigest(s, peer, rec, false, 0, 0) && this.kd1 === m1 && this.kd2 === m2) { this._clearCatchUp(s); this.srvActive = 0; return; }
+        const off = rec && rec.off > now;
+        if (now >= r.untilAt || off) { sv.delete(peer); if (off && this.chosen[s]) this.chosen[s].delete(peer); }
+        else this.srvActive++;
+      }
+    }
+    this.srvChosen = this.chosen[s] ? this.chosen[s].size : 0;
+  }
+  // acquireServingSlot: true if `peer` may serve us now; else this.retryWait says when to try again (or 0).
+  _acquireServing(s, peer, now, allowSecondNow) {
+    this._pruneServing(s, now);
+    const active = this.srvActive, chosenN = this.srvChosen;
+    this.retryWait = 0;
+    let sv = this.serving[s];
+    const ex = sv && sv.get(peer);
+    if (ex) { ex.untilAt = now + 90; return true; }
+    let ch = this.chosen[s];
+    if (ch && ch.has(peer)) { (sv || (this.serving[s] = new Map())).set(peer, { startedAt: now, untilAt: now + 90 }); return true; }
+    if (chosenN >= 2 || active >= 2) return false;
+    if (!sv) sv = this.serving[s] = new Map();
+    if (active === 1 && !allowSecondNow) {
+      // Give the primary server a 6 s head start, so most catch-ups finish from one peer.
+      for (const [name, r] of sv) {
+        const rec = this._peek(s, name);
+        if (now - r.startedAt < 6.0 || now - (rec ? rec.lastIn : -999) < 4.0) { this.retryWait = 6.0; return false; }
+      }
+    }
+    sv.set(peer, { startedAt: now, untilAt: now + 90 });
+    if (!ch) ch = this.chosen[s] = new Set();
+    ch.add(peer);
+    this.st.servingChosen++;
+    return true;
+  }
+
+  // Sync.Tick's requester-driven follow-up loop (fef1fdd): re-request when the responder hit its batch cap,
+  // or when a deferred request's peer holds at least as much as we do; keep waiting while its stream runs.
+  _followUps(s, p, now) {
+    const fu = this.fu[s];
+    if (!fu || !fu.size) return;
+    let fired = 0;
+    const m1 = this.h1[s], m2 = this.h2[s];
+    // Iterating the Map directly is safe: entries are only deleted, or re-set for the current peer with a later
+    // due time (a re-added entry is visited again and skipped).
+    for (const [peer, f] of fu) {
+      if (now < f.due) continue;
+      const rec = this._peek(s, peer);
+      if (!rec || rec.off > now) { fu.delete(peer); continue; }
+      const known = this._knownDigest(s, peer, rec, false, 0, 0);
+      if (known && this.kd1 === m1 && this.kd2 === m2) { fu.delete(peer); continue; }
+      const hitCap = rec.rx >= this.BATCH_ITEMS || rec.rxF >= this.MAX_FRAMES - 2;
+      const k1 = known ? this.kd1 : f.k1, k2 = known ? this.kd2 : f.k2, hint = known || f.known;
+      if (hitCap) {
+        if (fired < 2) {
+          fu.delete(peer);
+          // Stay on the same shard if it truncated, so it is drained before moving on.
+          if (this._sendSyncSummary(s, p, peer, k1, k2, hint, now, 'sFollowUp',
+            { followUp: true, shardIdx: f.last, minBits: f.bits, rem: f.rem, sameShard: true })) fired++;
+        }
+      } else if (!f.deferred && (f.rem || 0) > 0 && now - rec.lastIn >= 1.5) {
+        // Shard walk (0a35465): the next shard once the stream for this one has paused.
+        if (fired < 2) {
+          fu.delete(peer);
+          if (this._sendSyncSummary(s, p, peer, k1, k2, hint, now, 'sShardWalk', { followUp: true, minBits: f.bits, rem: f.rem - 1 })) fired++;
+        }
+      } else if (f.deferred && this._knownCount(peer, rec) >= this.envCount[s]) {
+        if (fired < 2) {
+          fu.delete(peer);
+          if (this._sendSyncSummary(s, p, peer, k1, k2, hint, now, 'sDeferred')) fired++;
+        }
+      } else if (!f.deferred && now - rec.lastIn < 2.0) {
+        f.due = now + 2.0;
+      } else {
+        fu.delete(peer);
+      }
+    }
+  }
+
+  // Y.MakeSummary: S \t Q|A \t digest \t shard \t salt:bloom (9af45e8). Q = request, A = the response to a Q.
+  // the Bloom covers shard sIdx of 2^bits (0a35465).
+  _summary(s, peer, kind, now, sIdx, bits) {
+    const { snap, n } = this._snapshot(s, now, sIdx, bits);
+    return {
+      tag: TAG.S, len: this.cal.S, kT: kind === 'A' ? K_SYNC_A : K_SYNC, kR: peer, kind, snap, sIdx, bits,
+      d1: this.h1[s], d2: this.h2[s], cnt: this.envCount[s], n, at: now,
+    };
+  }
+
+  // Store.BloomShardBits: the fewest shard bits (>= minBits, <= 4) with at most 180 keys per 1024-bit filter.
+  _shardBits(s, minBits) {
+    let bits = Math.max(0, Math.min(4, minBits | 0));
+    const c = this.rej[s], total = this.envCount[s] + (c ? c.size : 0);
+    while (bits < 4 && total > 180 * (1 << bits)) bits++;
+    return bits;
+  }
+  // Byte 9 of SHA-256(id:ts) stands in as a fixed per-item hash byte.
+  static shardByte(item) { return AbstractEngine.mix(Math.imul(item, 0x9e3779b1) + 0x51ed27) & 255; }
 
   _beaconFriends(s, p, max, now) {
     const w = this.world;
@@ -456,7 +702,6 @@ class AbstractEngine {
 
   _suppress(s, chan, ref) {
     if (chan === CH.GUILD) { const v = ref + this.BG * 0.85 + this._rnd(s) * this.BG * 0.65; if (!(this.nextGuild[s] >= v)) this.nextGuild[s] = v; }
-    else if (chan === CH.YELL) { const v = ref + this.BY * 0.85 + this._rnd(s) * this.BY * 0.65; if (!(this.nextYell[s] >= v)) this.nextYell[s] = v; }
     else if (chan === CH.PARTY || chan === CH.RAID) { const v = ref + this.BG * 0.85 + this._rnd(s) * this.BG * 0.65; if (!(this.nextGroup[s] >= v)) this.nextGroup[s] = v; }
   }
 
@@ -469,67 +714,133 @@ class AbstractEngine {
     if (unicast) { rec = this._rec(rs, sp); rec.t = now; rec.ch = chan; rec.off = 0; }
     switch (e.tag) {
       case TAG.B: {
-        if (rec) { rec.d1 = e.d1; rec.d2 = e.d2; rec.hasD = true; }
+        if (!rec) rec = this._peek(rs, sp);         // TouchPeer: a broadcast beacon updates a known peer too
+        if (rec) { rec.d1 = e.d1; rec.d2 = e.d2; rec.hasD = true; rec.cnt = e.cnt; }
+        // Pinning the announced key counts as the cert being sent on a broadcast channel: cancel our queued copy.
+        if (!unicast) this._cancelEcho(rs, K_CERT, sp, chan);
         if (e.d1 === this.h1[rs] && e.d2 === this.h2[rs]) {
-          const sl = this.slots[rs];
-          if (sl) sl.delete(sp);
+          if (this._isServing(rs, sp)) this._clearCatchUp(rs);
+          this._slotDel(rs, sp);
+          this._fuDel(rs, sp);
+          if (rec) rec.stTries = 0;
           this._suppress(rs, chan, now);
           return;
         }
-        if (unicast) { this._sendSyncSummary(rs, r, sp, e.d1, e.d2, true, now, 'sBeacon'); return; }
-        this._suppress(rs, chan, now - this.BY * 0.5);
+        const myCount = this.envCount[rs], peerCount = e.cnt;
+        const newcomer = peerCount === 0 || myCount - peerCount >= this.BATCH_ITEMS;
+        if (unicast) {
+          if (!newcomer) { this._sendSyncSummary(rs, r, sp, e.d1, e.d2, true, now, 'sBeacon'); return; }
+          // 621840d: no Bloom summary at a cold / backlogged peer - answer with our beacon, so the newcomer picks
+          // its (at most 2) servers itself.
+          if (now - rec.brepAt >= this.MIN_INTERVAL) {
+            rec.brepAt = now;
+            const b = this._beacon(rs); b.kT = K_BREP; b.kR = sp;
+            this._toPeer(rs, r, sp, b, PRI_LOW);
+            this.st.beaconReplies++;
+          }
+          return;
+        }
         let crowd = crowdBase;
-        // A listener only knows the senders it has heard itself: since login, or since it walked into range.
-        const since = chan === CH.YELL ? this.world.cellAt[r] : this.world.loginAt[r];
+        // A listener only knows the senders it has heard itself since login.
+        const since = this.world.loginAt[r];
         if (since > now - 300) crowd = f.st.count(since, now);
         if (f.st.heard(rs, now - 300, now)) crowd--;
-        if (crowd < 1) crowd = 1;
-        const target = this.envCount[rs] >= e.cnt ? 2.2 : 1.2;
-        const prob = Math.min(1, target / crowd);
-        if (this._rnd(rs) <= prob) {
-          let sl = this.slots[rs];
-          if (!sl) sl = this.slots[rs] = new Map();
-          if (!sl.has(sp)) sl.set(sp, { due: now + 0.6 + this._rnd(rs) * Math.min(10, 1.2 + crowd * 0.12), d1: e.d1, d2: e.d2 });
+        const fullCrowd = Math.max(1, crowd, this._crowd(rs, r, chan, now));
+        if (myCount > peerCount) {
+          // Lagging peer on a broadcast channel: ~2 electees pull their next beacon forward, so ONE up-to-date
+          // beacon goes out (Trickle suppresses the rest) and the lagging peer pulls.
+          if (this._rnd(rs) <= Math.min(1, 2.2 / fullCrowd)) {
+            const replyAt = now + 0.35 + this._rnd(rs) * Math.min(4.0, 0.6 + fullCrowd * 0.08);
+            if (chan === CH.GUILD) { if (!(this.nextGuild[rs] <= replyAt)) this.nextGuild[rs] = replyAt; }
+            else if (!(this.nextGroup[rs] <= replyAt)) this.nextGroup[rs] = replyAt;
+          }
+          return;
+        }
+        // The broadcast peer holds at least as much as we do: volunteer to pull.
+        this._suppress(rs, chan, now - 45);
+        this._pruneServing(rs, now);
+        const active = this.srvActive, chosenN = this.srvChosen;
+        if ((myCount === 0 && peerCount > 0) || peerCount - myCount >= this.BATCH_ITEMS) this._latchCatchUp(rs, now);
+        const inCU = this.catchUpUntil[rs] === this.catchUpUntil[rs];
+        let sl = this.slots[rs];
+        if ((!inCU || (active < 2 && chosenN < 2)) && !(sl && sl.has(sp))) {
+          const first = inCU && active === 0;
+          if (this._rnd(rs) <= (first ? 1 : Math.min(1, 1.8 / fullCrowd))) {
+            const delay = first ? 0.2 + this._rnd(rs) * 0.8 : 0.6 + this._rnd(rs) * Math.min(10, 1.2 + fullCrowd * 0.12);
+            if (!sl) sl = this.slots[rs] = new Map();
+            sl.set(sp, { due: now + delay, d1: e.d1, d2: e.d2 });
+          }
         }
         return;
       }
       case TAG.S: {
-        if (rec) { rec.d1 = e.d1; rec.d2 = e.d2; rec.hasD = true; }
-        const sl = this.slots[rs];
-        if (sl) sl.delete(sp);
-        if (e.d1 === this.h1[rs] && e.d2 === this.h2[rs]) return;
-        this._answerSummary(rs, r, sp, ss, e, now);
-        this._sendSyncSummary(rs, r, sp, e.d1, e.d2, true, now, 'sReciprocal');
+        rec.d1 = e.d1; rec.d2 = e.d2; rec.hasD = true; rec.lastIn = now;
+        this._slotDel(rs, sp);
+        if (e.d1 === this.h1[rs] && e.d2 === this.h2[rs]) {
+          if (this._isServing(rs, sp)) this._clearCatchUp(rs);
+          this._fuDel(rs, sp); rec.stTries = 0;
+          return;
+        }
+        const cands = this._missing(rs, e);
+        // Termination: only a request is answered with a summary, once, queued behind the envelopes, and only if
+        // the requester may hold something we lack and (621840d) we have a free serving-peer slot.
+        const wantA = e.kind === 'Q' && !this.missSubset;
+        this._pruneServing(rs, now);
+        const peerCnt = this._knownCount(sp, rec), myCount = this.envCount[rs];
+        if ((myCount === 0 && peerCnt > 0) || peerCnt - myCount >= this.BATCH_ITEMS) this._latchCatchUp(rs, now);
+        let okSlot = true;
+        if (wantA && this.catchUpUntil[rs] === this.catchUpUntil[rs]) okSlot = this._acquireServing(rs, sp, now, true);
+        const needA = wantA && okSlot;
+        this._serve(rs, r, sp, rec, cands, e.snap, this.missFp, needA ? this.MAX_FRAMES - 1 : this.MAX_FRAMES);
+        if (wantA && !okSlot && !this._fuMap(rs).has(sp)) {
+          this._fuMap(rs).set(sp, { due: now + (this.retryWait || 8.0), known: true, k1: e.d1, k2: e.d2, deferred: true });
+        }
+        if (needA) {
+          rec.rx = 0; rec.rxF = 0;
+          const myBits = this._shardBits(rs, 0), mod = 1 << myBits, aIdx = e.sIdx % mod;
+          rec.cursor = (aIdx + 1) % mod;
+          this._fuMap(rs).set(sp, { due: now + this.FOLLOWUP, known: true, k1: e.d1, k2: e.d2, deferred: false, last: aIdx, bits: myBits, rem: mod - 1 });
+          this.st.sResponseSent++;
+          this._toPeer(rs, r, sp, this._summary(rs, sp, 'A', now, aIdx, myBits), PRI_LOW);
+        }
         return;
       }
       case TAG.W: {
         if (e.reqCert >= 0) {
-          if (this.m.hasCert(r, e.reqCert)) this._toPeer(rs, r, sp, this._certEntry(e.reqCert), PRI_LOW);
+          if (this.m.hasCert(r, e.reqCert)) { this._toPeer(rs, r, sp, this._certEntry(e.reqCert), PRI_LOW); this._notePeerCert(rec, e.reqCert); }
         } else if (this.m.has(r, e.reqItem)) {
-          this._toPeer(rs, r, sp, this._certEntry(this.m.items[e.reqItem].author), PRI_LOW);
-          this._toPeer(rs, r, sp, this._envEntry(e.reqItem), PRI_LOW);
+          this._sendEnvelopeTo(rs, r, sp, rec, e.reqItem, null, null);
         }
         return;
       }
       case TAG.K: {
         this._cancelEcho(rs, K_CERT, e.a, chan);
+        if (!rec) rec = this._peek(rs, sp);
+        if (rec) { this._notePeerCert(rec, e.a); rec.lastIn = now; if (unicast) rec.rxF++; }
         const newCert = this.m.gainCert(r, e.a, now);
         this.m.itemRx(3, newCert ? 1 : 0, e.len, chan);
         if (newCert) {
-          this._mixCert(rs, e.a);
           const pc = this.pendCert[rs];
           if (pc && pc.has(e.a)) {
             const list = pc.get(e.a);
             pc.delete(e.a);
-            for (const item of list) this.m.itemRx(this.m.itemCls[item], this._store(rs, r, item, chan, now, sp) ? 1 : 2, this.itemLen[item], chan);
+            for (const item of list) this.m.itemRx(this.m.itemCls[item], this._store(rs, r, item, chan, now, sp), this.itemLen[item], chan);
           }
         }
         return;
       }
       default: {                       // envelope (P / R / V)
         const item = e.item;
+        // A guildmate relayed it first: drop our pending guild relay of it (621840d).
+        if (chan === CH.GUILD && this.relay[rs] && this.relay[rs].delete(item)) this.st.guildRelayCancelled++;
         this._cancelEcho(rs, K_ENV, item, chan);
         const author = this.m.items[item].author;
+        // Whoever relays an envelope holds the cert it was verified with. (A broadcast relayer is remembered
+        // only if we already have a unicast record for it: the abstract engine keeps no per-listener table of
+        // broadcast peers.)
+        if (!rec) rec = this._peek(rs, sp);
+        if (rec) { this._notePeerCert(rec, author); rec.lastIn = now; if (unicast) { rec.rx++; rec.rxF += e.nf; } }
+        if (this._rejHas(rs, item, now)) { this.st.rejectedCached++; this.m.itemRx(this.m.itemCls[item], 2, e.len, chan); return; }
         if (!this.m.hasCert(r, author)) {
           let pc = this.pendCert[rs];
           if (!pc) pc = this.pendCert[rs] = new Map();
@@ -541,8 +852,30 @@ class AbstractEngine {
           this._toPeer(rs, r, sp, { tag: TAG.W, len: this.cal.W, reqCert: author, reqItem: -1 }, PRI_NORMAL);
           return;
         }
-        if (this.m.has(r, item)) { this.st.duplicate++; this.m.itemRx(this.m.itemCls[item], 0, e.len, chan); return; }
-        this.m.itemRx(this.m.itemCls[item], this._store(rs, r, item, chan, now, sp) ? 1 : 2, e.len, chan);
+        if (this.m.has(r, item)) {
+          this.st.duplicate++;
+          if (this.gone[rs] && this.gone[rs].has(item)) this._rejRemember(rs, item, now);   // an older version of a vote we hold
+          this.m.itemRx(this.m.itemCls[item], 0, e.len, chan);
+          return;
+        }
+        const res = this._store(rs, r, item, chan, now, sp);
+        this.m.itemRx(this.m.itemCls[item], res, e.len, chan);
+        if (res !== 1) return;
+        if (unicast) {
+          const sv = this.serving[rs], cur = sv && sv.get(sp);
+          if (cur) {
+            cur.untilAt = now + 90;
+            if (this._knownDigest(rs, sp, rec, false, 0, 0) && this.kd1 === this.h1[rs] && this.kd2 === this.h2[rs]) this._clearCatchUp(rs);
+          }
+          // Echo-cancelled guild relay of a fresh unicast item (not during our own catch-up): one GUILD frame
+          // instead of every guildmate pulling it by whisper (621840d).
+          if (this.catchUpUntil[rs] !== this.catchUpUntil[rs] && this.world.guild[r] >= 0 && now - this.m.items[item].t <= 90) {
+            let q = this.relay[rs];
+            if (!q) q = this.relay[rs] = new Map();
+            if (q.size < 24 && !q.has(item)) q.set(item, now + 0.5 + this._rnd(rs) * 3.5);
+          }
+        }
+        this._armDirty(rs, r, item, chan, now);
         const root = this.itemRoot[item];
         if (root >= 0 && !this.m.has(r, root)) {
           this._toPeer(rs, r, sp, { tag: TAG.W, len: this.cal.W + 2, reqCert: -1, reqItem: root }, PRI_NORMAL);
@@ -551,12 +884,12 @@ class AbstractEngine {
     }
   }
 
-  // Store's per-author quota: a node keeps at most 20 envelopes' worth of posts/replies from an author
-  // it has never heard directly (80 once the key is direct-verified). Votes are always accepted.
+  // Store's per-author quota: a node keeps at most 20 posts + replies from an author it has never heard
+  // directly (80 once the key is direct-verified). Votes are neither limited nor counted (a97039b).
   _overQuota(r, rs, item, sp) {
     const it = this.m.items[item];
     if (it.kind === 'V') return false;
-    const list = this.authorItems.get(it.author);
+    const list = this.authorItems.get(it.author);     // posts + replies only
     if (!list || list.length <= this.QUOTA_UNVERIFIED) return false;
     let held = 0;
     for (let k = 0; k < list.length; k++) if (this.m.has(r, list[k])) held++;
@@ -572,61 +905,199 @@ class AbstractEngine {
     return false;
   }
 
-  // Store.IngestEnvelope success path + the dirty-bridge relay arming in Sync's E handler.
-  _store(rs, r, item, chan, now, sp) {
-    if (this._overQuota(r, rs, item, sp)) { this.st.rejectedQuota++; return false; }
-    if (!this.m.gain(r, item, now)) { this.st.duplicate++; return false; }
-    this._mixItem(rs, item);
-    this.envCount[rs]++;
-    this.st.accepted++;
-    if (this.dirtyAt[rs] === this.dirtyAt[rs]) return true;
-    const w = this.world;
-    const hasBridge = w.guild[r] >= 0 || w.bnetFriends[r].length > 0 || this._onlineCharFriends(r).length > 0;
-    if (!hasBridge) return true;
-    const wait = this.m.items[item].kind === 'V' ? 12 + this._rnd(rs) * 8 : 2.5 + this._rnd(rs) * 2.5;
-    this.dirtyAt[rs] = Math.max(now + wait, this.lastDirtySent[rs] + 12);
-    this.dirtyFrom[rs] = chan;
+  // ---------------------------------------------------------- store state
+  // In the store = held (metrics bit set) and not superseded by a newer version of the same vote.
+  _inStore(rs, r, item) { return this.m.has(r, item) === 1 && !(this.gone[rs] && this.gone[rs].has(item)); }
+
+  // A vote keeps its slot id when the voter changes it; the store holds one version per slot (4509b34).
+  // Returns true if a newer version of `item` is in the store.
+  _newerVoteHeld(rs, r, item) {
+    for (let v = this.voteNewer[item]; v >= 0; v = this.voteNewer[v]) if (this._inStore(rs, r, v)) return true;
+    return false;
+  }
+  // Drop older versions of vote `item` from the store and the digest (the metrics bit stays set).
+  _dropOlderVotes(rs, r, item) {
+    for (let v = this.voteOlder[item]; v >= 0; v = this.voteOlder[v]) {
+      if (!this._inStore(rs, r, v)) continue;
+      (this.gone[rs] || (this.gone[rs] = new Set())).add(v);
+      this._mixItem(rs, v, -1);
+      this.envCount[rs]--;
+    }
+  }
+
+  // Store's negative cache (a97039b): refused item versions, 512 per node, 1 h, per session. Advertised in
+  // our Bloom summary as if held, so peers stop offering them.
+  _rejRemember(rs, item, now) {
+    let c = this.rej[rs];
+    if (!c) c = this.rej[rs] = new Map();
+    if (!c.has(item) && c.size >= 512) {
+      let soonK = -1, soonAt = Infinity;
+      for (const [k, exp] of c) { if (exp <= now) c.delete(k); else if (exp < soonAt) { soonK = k; soonAt = exp; } }
+      if (c.size >= 512 && soonK >= 0) c.delete(soonK);
+    }
+    c.set(item, now + 3600);
+  }
+  _rejHas(rs, item, now) {
+    const c = this.rej[rs];
+    if (!c) return false;
+    const exp = c.get(item);
+    if (exp === undefined) return false;
+    if (exp <= now) { c.delete(item); return false; }
     return true;
   }
 
-  // Store.MissingForBloom(bf, 24) + the enqueue loop in Sync's S handler.
-  _answerSummary(rs, r, sp, ss, e, now) {
+  // Store.IngestEnvelope after the cert check. Returns 1 = stored, 0 = duplicate (an older version of a vote we
+  // hold), 2 = refused.
+  _store(rs, r, item, chan, now, sp) {
+    if (this.voteNewer[item] >= 0 && this._newerVoteHeld(rs, r, item)) { this.st.duplicate++; this._rejRemember(rs, item, now); return 0; }
+    if (this._overQuota(r, rs, item, sp)) { this.st.rejectedQuota++; this._rejRemember(rs, item, now); return 2; }
+    if (!this.m.gain(r, item, now)) { this.st.duplicate++; return 0; }
+    this._mixItem(rs, item);
+    this.envCount[rs]++;
+    if (this.voteOlder[item] >= 0) this._dropOlderVotes(rs, r, item);
+    this.st.accepted++;
+    return 1;
+  }
+
+  // Sync's E handler: arm the scoped cross-bridge relay (not for envelopes flushed from the pending-cert queue,
+  // which Sync hands to Store.IngestEnvelope directly).
+  _armDirty(rs, r, item, chan, now) {
+    if (this.dirtyAt[rs] === this.dirtyAt[rs]) return;
+    const w = this.world;
+    const hasBridge = w.guild[r] >= 0 || w.bnetFriends[r].length > 0 || this._onlineCharFriends(r).length > 0;
+    if (!hasBridge) return;
+    const wait = this.m.items[item].kind === 'V' ? 12 + this._rnd(rs) * 8 : 2.5 + this._rnd(rs) * 2.5;
+    this.dirtyAt[rs] = Math.max(now + wait, this.lastDirtySent[rs] + 12);
+    this.dirtyFrom[rs] = chan;
+  }
+
+  // What our Bloom summary covers: the store (minus superseded votes) plus the live negative cache, restricted
+  // to shard sIdx of 2^bits. Returns the snapshot words and how many keys went into the filter.
+  _snapshot(s, now, sIdx = 0, bits = 0) {
+    const m = this.m, W = m.W, base = s * W;
+    const snap = m.hold.slice(base, base + W);
+    const mask = bits ? this._shardMask(bits, sIdx) : null;
+    const g = this.gone[s];
+    if (g) for (const it of g) snap[it >>> 5] &= ~(1 << (it & 31));
+    let n = 0;
+    if (mask) { for (let k = 0; k < W; k++) { snap[k] &= mask[k]; n += popcnt(snap[k]); } }
+    else n = this.envCount[s];
+    const c = this.rej[s];
+    if (c) {
+      for (const [it, exp] of c) {
+        if (exp <= now) { c.delete(it); continue; }
+        const wi = it >>> 5, bit = 1 << (it & 31);
+        if (mask && !(mask[wi] & bit)) continue;
+        if (!(snap[wi] & bit)) { snap[wi] |= bit; n++; }
+      }
+    }
+    return { snap, n };
+  }
+
+  // Bit mask of the envelope items in shard idx of 2^bits (cert pseudo items excluded), rebuilt when items are added.
+  _shardMask(bits, idx) {
+    const m = this.m, nItems = m.items.length;
+    if (this.maskItems !== nItems || this.maskW !== m.W) { this.masks = new Map(); this.maskItems = nItems; this.maskW = m.W; }
+    const key = bits * 16 + idx;
+    let mask = this.masks.get(key);
+    if (!mask) {
+      mask = new Uint32Array(m.W);
+      const mod = 1 << bits;
+      for (let it = 0; it < nItems; it++) {
+        if (m.itemCls[it] !== 3 && AbstractEngine.shardByte(it) % mod === idx) mask[it >>> 5] |= 1 << (it & 31);
+      }
+      this.masks.set(key, mask);
+    }
+    return mask;
+  }
+
+  // Store.MissingForBloom(bf, SYNC_BATCH_ITEMS): the prioritised envelopes missing from the peer's summary (at
+  // most BATCH_ITEMS) and whether the peer's store is a subset of ours. Sets this.missFp (false-positive items).
+  _missing(rs, e) {
     const m = this.m, W = m.W, base = rs * W, snap = e.snap;
     const fp = Math.pow(1 - Math.exp(-3 * e.n / 1024), 3);   // k=3 hashes, 1024 bits
     const items = m.items;
     const cands = [];
+    let fpItems = null;
+    const gone = this.gone[rs];
+    const mask = e.bits ? this._shardMask(e.bits, e.sIdx) : null;
     for (let k = 0; k < W; k++) {
       let word = m.hold[base + k] & ~(k < snap.length ? snap[k] : 0);
+      if (mask) word &= mask[k];
       while (word) {
         const b = 31 - Math.clz32(word & -word);
         word &= word - 1;
         const item = (k << 5) + b;
         if (m.itemCls[item] === 3) continue;                 // cert-tracking pseudo items
-        if (this._rnd(rs) < fp) { this.st.bloomFalsePositives++; continue; }
+        if (gone && gone.has(item)) continue;              // superseded vote version
+        if (this._rnd(rs) < fp) { this.st.bloomFalsePositives++; (fpItems || (fpItems = [])).push(item); continue; }
         cands.push(item);
       }
     }
     this.st.sAnswered++;
-    if (!cands.length) return;
-    if (cands.length > 24) {
-      // retentionPriority without trust/score terms: kind bonus + timestamp, newest first.
+    // MissingForBloom's 4th result (9af45e8): our digest minus every missing envelope. Equal to the requester's
+    // digest <=> its store is a subset of ours, so it has nothing to send us.
+    let c1 = this.h1[rs], c2 = this.h2[rs];
+    for (let k = 0; k < cands.length; k++) {
+      const it = cands[k];
+      c1 = (c1 - AbstractEngine.mix(it * 2 + 1)) | 0;
+      c2 = (c2 - AbstractEngine.mix(it * 2654435761 + 97)) | 0;
+    }
+    const subset = c1 === e.d1 && c2 === e.d2;
+    if (cands.length > 1) {
+      // retentionPriority without trust/score terms: kind bonus + timestamp, highest first.
       const pr = (i) => (items[i].kind === 'P' ? 7200 : items[i].kind === 'R' ? 3600 : 0) + items[i].t;
       cands.sort((a, b) => pr(b) - pr(a));
-      cands.length = 24;
+      if (cands.length > this.BATCH_ITEMS) cands.length = this.BATCH_ITEMS;
     }
-    const certsSeen = [];
-    const peerCerts = m.certs[ss];
-    for (const item of cands) {
-      const a = items[item].author;
-      if (!certsSeen.includes(a)) {
-        // The peer's Bloom was built when it queued the S: certs learned since are not in it.
-        const learned = peerCerts.get(a);
-        const peerHas = (learned !== undefined && learned <= e.at) || this._rnd(rs) < fp;
-        if (!peerHas) { certsSeen.push(a); this.st.sAnswerCerts++; this._toPeer(rs, r, sp, this._certEntry(a), PRI_LOW); }
-      }
-      this.st.sAnswerEnvs++;
-      this._toPeer(rs, r, sp, this._envEntry(item), PRI_LOW);
+    this.missFp = fpItems;
+    this.missSubset = subset;
+    return cands;
+  }
+
+  // The enqueue loop of Sync's S handler (9d4a68a): stop before an item whose cert + envelope frames would
+  // overflow the frame budget, except for the first item. Returns how many items were queued.
+  _serve(rs, r, sp, rec, cands, snap, fpItems, budget) {
+    let used = 0, sent = 0;
+    for (let k = 0; k < cands.length; k++) {
+      const n = this._sendEnvelopeTo(rs, r, sp, rec, cands[k], snap, fpItems, sent === 0 ? Infinity : budget - used);
+      if (n < 0) break;
+      used += n; sent++;
     }
+    return sent;
+  }
+
+  // Sync's sendEnvelopeTo (fb309e0, 9d4a68a): the cert goes first only if the peer cannot be shown to hold it -
+  // it is the author, our memo says so, or its Bloom summary (`snap`, plus the items that hit as false
+  // positives) contains an envelope signed by that key. Returns the wire frames queued, or -1 if they would
+  // not fit in `frameCap`.
+  _sendEnvelopeTo(rs, r, sp, rec, item, snap, fpItems, frameCap = Infinity) {
+    const a = this.m.items[item].author;
+    if (snap && !this._peerHasCert(rec, a) && this._bloomHasAuthor(rs, a, snap, fpItems)) this._notePeerCert(rec, a);
+    const needCert = a !== sp && !this._peerHasCert(rec, a);
+    const len = this.itemLen[item], limit = this._isBnetPeer(r, sp) ? 1000 : 250;
+    const frames = (needCert ? 1 : 0) + (len <= limit ? 1 : Math.ceil(len / 215));
+    if (frames > frameCap) return -1;
+    if (needCert) {
+      this.st.sAnswerCerts++;
+      this._toPeer(rs, r, sp, this._certEntry(a), PRI_LOW);
+      this._notePeerCert(rec, a);
+    }
+    this.st.sAnswerEnvs++;
+    this._toPeer(rs, r, sp, this._envEntry(item), PRI_LOW);
+    return frames;
+  }
+
+  _bloomHasAuthor(rs, author, snap, fpItems) {
+    const list = this.authorAll.get(author);
+    if (!list) return false;
+    const m = this.m, base = rs * m.W;
+    for (let k = 0; k < list.length; k++) {
+      const it = list[k], wi = it >>> 5, bit = 1 << (it & 31);
+      if ((m.hold[base + wi] & bit) && wi < snap.length && (snap[wi] & bit)) return true;
+    }
+    if (fpItems) for (const it of fpItems) if (this.m.items[it].author === author) return true;
+    return false;
   }
 
   // ------------------------------------------------------------------- tick
@@ -635,7 +1106,6 @@ class AbstractEngine {
     if (w.combat[p]) return;
     if (this.nextGuild[s] !== this.nextGuild[s]) this.nextGuild[s] = now + 4 + this._rnd(s) * 18;
     if (this.nextGroup[s] !== this.nextGroup[s]) this.nextGroup[s] = now + 5 + this._rnd(s) * 15;
-    if (this.nextYell[s] !== this.nextYell[s]) this.nextYell[s] = now + 6 + this._rnd(s) * 24;
     if (this.nextFriends[s] !== this.nextFriends[s]) this.nextFriends[s] = now + 3 + this._rnd(s) * 12;
 
     const sl = this.slots[s];
@@ -644,14 +1114,32 @@ class AbstractEngine {
       for (const [peer, slot] of sl) {
         if (now < slot.due) continue;
         sl.delete(peer);
-        const ps = w.slot[peer];
-        if ((this.annD1[ps] !== this.h1[s] || this.annD2[ps] !== this.h2[s]) && fired < 2) {
+        const known = this._knownDigest(s, peer, this._peek(s, peer), false, 0, 0);
+        if (!(known && this.kd1 === this.h1[s] && this.kd2 === this.h2[s]) && fired < 2) {
           if (this._sendSyncSummary(s, p, peer, slot.d1, slot.d2, true, now, 'sSlot')) fired++;
         }
       }
     }
+    this._followUps(s, p, now);
 
+    // Drain the jittered, echo-cancelled guild relays: at most 2 envelopes per tick (621840d).
     const inGuild = w.guild[p] >= 0;
+    const rq = this.relay[s];
+    if (inGuild && rq && rq.size) {
+      let relayed = 0;
+      for (const [item, due] of rq) {
+        if (now < due) continue;
+        rq.delete(item);
+        const a = this.m.items[item].author;
+        if (a === p ? this._certMemo(s, CH.GUILD, null, 600, now) : this._relayCertMemo(s, p, a, now)) {
+          const k = this._certEntry(a); k.c = CH.GUILD; k.to = -1; this._enqueue(s, PRI_LOW, k);
+        }
+        const e = this._envEntry(item); e.c = CH.GUILD; e.to = -1; this._enqueue(s, PRI_LOW, e);
+        this.st.guildRelayed++;
+        if (++relayed >= 2) break;
+      }
+    }
+
     if (inGuild && now >= this.nextGuild[s]) {
       this.nextGuild[s] = now + this.BG + this._rnd(s) * Math.min(180, this._crowd(s, p, CH.GUILD, now) * 2.5);
       const b = this._beacon(s); b.c = CH.GUILD; b.to = -1; b.kT = K_BEACON; b.kR = 0;
@@ -661,11 +1149,6 @@ class AbstractEngine {
     if (gc >= 0 && now >= this.nextGroup[s]) {
       this.nextGroup[s] = now + this.BG + this._rnd(s) * 30;
       const b = this._beacon(s); b.c = gc; b.to = -1; b.kT = K_BEACON; b.kR = 0;
-      this._enqueue(s, PRI_LOW, b);
-    }
-    if (!w.instance[p] && now >= this.nextYell[s]) {
-      this.nextYell[s] = now + this.BY + this._rnd(s) * Math.min(180, this._crowd(s, p, CH.YELL, now) * 2.5);
-      const b = this._beacon(s); b.c = CH.YELL; b.to = -1; b.kT = K_BEACON; b.kR = 0;
       this._enqueue(s, PRI_LOW, b);
     }
     if (now >= this.nextFriends[s]) {
@@ -713,9 +1196,21 @@ class AbstractEngine {
     const item = this.m.newItem(a.kind, author, t);
     this.itemLen[item] = this._payloadLen(a, author);
     this.itemRoot[item] = a.kind === 'R' ? target : -1;
-    let list = this.authorItems.get(author);
-    if (!list) { list = []; this.authorItems.set(author, list); }
-    list.push(item);
+    if (a.kind !== 'V') {
+      let list = this.authorItems.get(author);
+      if (!list) { list = []; this.authorItems.set(author, list); }
+      list.push(item);
+    }
+    let all = this.authorAll.get(author);
+    if (!all) { all = []; this.authorAll.set(author, all); }
+    all.push(item);
+    this.voteOlder[item] = -1; this.voteNewer[item] = -1;
+    if (a.kind === 'V' && target >= 0) {
+      // A changed vote is a new version (new item) of the same slot (voter, target).
+      const key = author * 1048576 + target, prev = this.voteSlot.get(key);
+      if (prev !== undefined) { this.voteOlder[item] = prev; this.voteNewer[prev] = item; }
+      this.voteSlot.set(key, item);
+    }
     if (!this.warnedCap && item > 1400) {
       this.warnedCap = true;
       process.stderr.write('\n[abstract] warning: >1400 items in play; Store GC/eviction (MAX_ENVS=1500) is not modelled.\n');
@@ -734,7 +1229,7 @@ class AbstractEngine {
       for (let s = 0; s < this.n; s++) {
         const p = w.adPlayer[s];
         if (w.cold[p]) continue;
-        if (m.gainCert(p, author, -1)) this._mixCert(s, author);
+        m.gainCert(p, author, -1);
         if (p !== author && it.kind !== 'V') {
           const mine = this.authorItems.get(author);
           let held = 0;
@@ -752,6 +1247,7 @@ class AbstractEngine {
     const s = this.world.slot[actor];
     const item = this._newItem(a, actor, target, t);
     this.m.gain(actor, item, t);
+    if (this.voteOlder[item] >= 0) this._dropOlderVotes(s, actor, item);
     this._mixItem(s, item);
     this.envCount[s]++;
     this.m.trackCert(actor, t);
@@ -765,14 +1261,17 @@ class AbstractEngine {
     const s = this.world.slot[i];
     // Fresh Lua session: queues, timers and per-session memos reset; the peer table (SavedVariables) survives.
     this.q[s] = null; this.qn[s] = 0; this.qk[s] = null; this.qk2[s] = null;
-    this.slots[s] = null; this.pendCert[s] = null;
+    this.slots[s] = null; this.pendCert[s] = null; this.rej[s] = null; this.fu[s] = null;
+    this._clearCatchUp(s); this.relay[s] = null; this.relayCert[s] = null;
     this.tokens[s] = this.BURST; this.tokLast[s] = NaN;
-    this.certGuild[s] = this.certGroup[s] = this.certYell[s] = -1e9;
+    this.certGuild[s] = this.certGroup[s] = -1e9;
     this.dirtyAt[s] = NaN; this.lastDirtySent[s] = -999; this.lastProbe[s] = -999;
     const m = this.contacts[s];
-    if (m) for (const r of m.values()) { r.syncAt = -999; r.hasSd = false; r.certU = -1e9; r.certP = -1e9; }
+    if (m) for (const r of m.values()) {
+      r.syncAt = -999; r.hasSd = false; r.certU = -1e9; r.kids = null;
+      r.stTries = 0; r.cursor = 0; r.rx = 0; r.rxF = 0; r.lastIn = -999; r.brepAt = -999;
+    }
     this.nextGuild[s] = t + 4 + this._rnd(s) * 16;
-    this.nextYell[s] = t + 6 + this._rnd(s) * 20;
     this.nextFriends[s] = t + 3 + this._rnd(s) * 10;
     this.nextGroup[s] = NaN;
     const b = (this.stepIdx + Math.floor(this._rnd(s) * this.ticksEvery)) % this.ticksEvery;
@@ -807,14 +1306,22 @@ class AbstractEngine {
     const nf = this.notFound; this.notFound = [];
     for (let k = 0; k < nf.length; k += 2) {
       // "No player named X": Sync marks the peer offline for 30 minutes.
-      if (w.online[w.adPlayer[nf[k]]]) this._rec(nf[k], nf[k + 1]).off = t + 1800;
+      const s = nf[k], peer = nf[k + 1];
+      if (!w.online[w.adPlayer[s]]) continue;
+      this._rec(s, peer).off = t + 1800;
+      if (this.serving[s]) this.serving[s].delete(peer);
+      if (this.chosen[s]) this.chosen[s].delete(peer);
+      this._fuDel(s, peer); this._slotDel(s, peer);
     }
     for (let k = 0; k < batch.length; k++) {
       const f = batch[k], e = f.e;
-      if (e.tag === TAG.B || e.tag === TAG.S) { this.annD1[f.s] = e.d1; this.annD2[f.s] = e.d2; }
+      if (e.tag === TAG.B || e.tag === TAG.S) { this.annD1[f.s] = e.d1; this.annD2[f.s] = e.d2; this.annHas[f.s] = 1; }
+      if (e.tag === TAG.B) this.annCnt[f.s] = e.cnt;
       if (f.aud) {
         const st = f.st, sp = w.adPlayer[f.s];
         st.note(f.s, t);
+        if (e.tag === TAG.B) st.certB.set(sp, t);
+        else if (e.tag === TAG.K) st.certK.set(e.a, t);
         const crowdBase = e.tag === TAG.B ? st.count(t - 300, t) : 1;
         const aud = f.aud;
         for (let j = 0; j < aud.length; j++) {

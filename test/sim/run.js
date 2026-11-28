@@ -46,6 +46,8 @@ Experiments (run as parallel worker processes)
   --cols a,b,c             table columns (see --list-metrics)
   --calibrate              run lua AND abstract on the same scenario and report the error per metric
   --calibrate-all          re-run the whole standing calibration set and write results + calibration-summary.md
+                           (both exit non-zero when a gated metric is out of tolerance: lib/calibration-gate.json)
+  --no-gate                with --calibrate / --calibrate-all: report the gate but always exit 0
   --probe                  measure idle traffic and the network-wide cost of single events (post, vote, login, ...);
                            noisy per run, so use --seeds 8 or more; --probe-gap S and --probe-reps N tune it
   --seeds N                with --calibrate / --sweep / --probe: repeat over N seeds (seed, seed+1, ...)
@@ -81,6 +83,7 @@ function parseArgs(argv) {
       case '--cols': a.cols = next().split(','); break;
       case '--calibrate': a.calibrate = true; break;
       case '--calibrate-all': a.calibrateAll = true; break;
+      case '--no-gate': a.noGate = true; break;
       case '--probe': a.probe = true; break;
       case '--probe-child': a.probeChild = next(); break;
       case '--probe-gap': a.probeGap = Number(next()); break;

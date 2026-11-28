@@ -61,14 +61,31 @@ test('trace export: node mode for small runs, cluster mode above trace.maxNodes'
   assert.equal(big.nodes.size.reduce((a, b) => a + b, 0), big.meta.adopters);
 });
 
-test('client rules: YELL fails under forever, delivers under classic-yell; the bucket throttles', () => {
+test('client rules: the addon has no YELL transport under any profile; the bucket throttles', () => {
   const run = (limits) => runSim(loadScenario('capital-rush', { engine: 'abstract', duration: 300, 'client.limits': limits })).summary;
   const forever = run('forever'), classic = run('classic-yell'), none = run('none');
-  assert.equal(forever.server.byChannel.YELL.frames, 0);
-  assert.ok(forever.limits.invalidChatType > 0);
-  assert.ok(classic.server.byChannel.YELL.frames > 0);
-  assert.ok(none.server.byChannel.YELL.frames > 0 && none.limits.invalidChatType === 0, 'profile none refuses nothing');
+  for (const s of [forever, classic, none]) {
+    assert.equal(s.server.byChannel.YELL.frames, 0);
+    assert.equal(s.limits.invalidChatType, 0);
+  }
+  assert.ok(forever.server.byChannel.GUILD.frames > 0);
   assert.ok(forever.limits.unverified.length > 0, 'unverified assumptions are reported');
+});
+
+test('calibration gate: tolerance is the loosest of rel, k x Lua sd and abs; the gated set is data', () => {
+  const { gateCheck, toleranceFor, loadGate } = require('./lib/calibrate');
+  const t = { rel: 0.1, k: 3, abs: 0 };
+  assert.equal(gateCheck(t, 100, 109, 0).pass, true);
+  assert.equal(gateCheck(t, 100, 111, 0).pass, false);
+  const bySd = gateCheck(t, 100, 111, 5);              // 3 x 5 = 15 > 10
+  assert.equal(bySd.pass, true); assert.equal(bySd.by, 'sd');
+  assert.equal(gateCheck({ rel: 0.02, k: 3, abs: 0.01 }, 0, 0.005, null).pass, true);
+  const gate = loadGate();
+  for (const k of ['conv.posts', 'conv.votes', 'conv.certs', 'cold.p50', 'tx.avg', 'tx.p99', 'rx.avg', 'rx.p99',
+    'B/s', 'S/s', 'W/s', 'K/s', 'E/s', 'amp.deliv/needed', 'throttled']) {
+    assert.ok(toleranceFor(gate, 'single-guild', k), `${k} is gated`);
+  }
+  assert.equal(toleranceFor(gate, 'single-guild', 'srv.peak/s'), null);
 });
 
 test('amplification accounting is consistent and budgets are scored', () => {

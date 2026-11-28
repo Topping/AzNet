@@ -3,6 +3,10 @@
 // same scenario and seeds (as parallel worker processes), and report the
 // abstract model's error per metric. With --fit, the abstract frame-size model
 // is first refitted from one in-process Lua run.
+//
+// Gate: metrics listed in calibration-gate.json must agree within
+// max(rel * |lua|, k * lua-sd-across-seeds, abs); any miss sets a non-zero
+// exit code (run.js --no-gate reports without failing).
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -13,6 +17,7 @@ const { runMany, poolLine } = require('./pool');
 const { DEFAULT_CAL } = require('./engine-abstract');
 
 const CAL_FILE = path.join(__dirname, 'calibration.json');
+const GATE_FILE = path.join(__dirname, 'calibration-gate.json');
 
 const COMPARE = [
   'conv.posts', 'conv.replies', 'conv.votes', 'conv.certs', 'digest.agree',
@@ -21,11 +26,44 @@ const COMPARE = [
   'peak.tx1s.max', 'peak.rx1s.p99',
   'srv.deliv/s', 'srv.peak/s', 'srv.frames/s',
   'GUILD/s', 'YELL/s', 'PARTY/s', 'RAID/s', 'WHISPER/s', 'BNET/s',
-  'B/s', 'S/s', 'K/s', 'P/s', 'V/s',
+  'B/s', 'S/s', 'W/s', 'K/s', 'E/s', 'P/s', 'R/s', 'V/s',
   'whisper.offline', 'whisper.nonAzNet',
   'amp.deliv/needed', 'amp.dup', 'amp.wasted', 'amp.P', 'amp.V', 'amp.K', 'bytes/content',
   'msg60.p99', 'bytes60.p99', 'wtargets.p99', 'throttled',
 ];
+
+// Metrics the report has no short key for: W and R frame rates, and E = every envelope frame (P + R + V + D).
+const EXTRA = {
+  'W/s': (s) => frameRate(s, ['W']),
+  'R/s': (s) => frameRate(s, ['R']),
+  'E/s': (s) => frameRate(s, ['P', 'R', 'V', 'D']),
+};
+function frameRate(s, tags) {
+  const ft = s.server && s.server.byFrameType;
+  if (!ft) return null;
+  let v = 0;
+  for (const t of tags) if (ft[t]) v += ft[t].deliveriesPerSec || 0;
+  return v;
+}
+function metricOf(summary, key) { return EXTRA[key] ? EXTRA[key](summary) : report.metricValue(summary, key); }
+
+function loadGate() { return JSON.parse(fs.readFileSync(GATE_FILE, 'utf8')); }
+
+// Tolerance of one gated metric in one scenario, or null if the metric is not gated.
+function toleranceFor(gate, scenario, key) {
+  const m = gate.metrics[key];
+  if (!m) return null;
+  const sc = (gate.scenarios && gate.scenarios[scenario] && gate.scenarios[scenario][key]) || {};
+  return { ...gate.defaults, ...m, ...sc };
+}
+
+// Returns { tol, by, pass } for |a - l| against max(rel * |l|, k * sd, abs).
+function gateCheck(t, l, a, sd) {
+  const parts = [['rel', t.rel * Math.abs(l)], ['sd', t.k * (sd || 0)], ['abs', t.abs || 0]];
+  let tol = 0, by = 'rel';
+  for (const [name, v] of parts) if (v > tol) { tol = v; by = name; }
+  return { tol, by, pass: Math.abs(a - l) <= tol + 1e-12 };
+}
 
 function linfit(pairs) {
   const n = pairs.length;
@@ -82,21 +120,33 @@ async function calibrate(args) {
   const lua = results.filter(r => r.task.engine === 'lua').map(r => r.summary);
   const abs = results.filter(r => r.task.engine === 'abstract').map(r => r.summary);
 
-  const vals = (list, key) => list.map(s => report.metricValue(s, key)).filter(x => typeof x === 'number');
+  const vals = (list, key) => list.map(s => metricOf(s, key)).filter(x => typeof x === 'number');
   const mean = (v) => (v.length ? v.reduce((p, c) => p + c, 0) / v.length : null);
   const sd = (v) => { if (v.length < 2) return null; const m = mean(v); return Math.sqrt(v.reduce((p, c) => p + (c - m) * (c - m), 0) / (v.length - 1)); };
-  const rows = [];
+  const gate = loadGate();
+  const rows = [], gated = [];
   for (const key of COMPARE) {
     const l = mean(vals(lua, key)), a = mean(vals(abs, key));
-    if ((l == null || l === 0) && (a == null || a === 0)) continue;
+    const t = toleranceFor(gate, base.name, key);
+    if ((l == null || l === 0) && (a == null || a === 0)) continue;     // absent in both engines: nothing to compare
     const err = l ? (100 * (a - l) / l) : null;
-    rows.push([key, l, a, err == null ? 'n/a' : (err >= 0 ? '+' : '') + err.toFixed(1) + '%', seeds > 1 ? sd(vals(lua, key)) : 'n/a']);
+    const s = seeds > 1 ? sd(vals(lua, key)) : null;
+    let tolCell = '', gateCell = '';
+    if (t && l != null && a != null) {
+      const g = gateCheck(t, l, a, s);
+      tolCell = '±' + report.fmtCell(g.tol) + ' (' + g.by + ')';
+      gateCell = g.pass ? 'pass' : 'FAIL';
+      gated.push({ metric: key, lua: l, abstract: a, error: err, tolerance: g.tol, by: g.by, pass: g.pass });
+    }
+    rows.push([key, l, a, err == null ? 'n/a' : (err >= 0 ? '+' : '') + err.toFixed(1) + '%', s == null ? 'n/a' : s, tolCell, gateCell]);
   }
-  const headers = ['metric', 'lua (real addon)', 'abstract', 'error', 'lua sd across seeds'];
+  const headers = ['metric', 'lua (real addon)', 'abstract', 'error', 'lua sd across seeds', 'tolerance', 'gate'];
+  const failed = gated.filter(g => !g.pass);
+  const gateResult = { pass: failed.length === 0, gated: gated.length, passed: gated.length - failed.length, failed, metrics: gated };
   const result = {
     scenario: base.name, players: base.players, adopters: lua[0].adopters, duration: base.duration, seeds,
     limits: lua[0].limits ? lua[0].limits.profile : null,
-    luaWallSec: lua.map(s => s.wallSec), abstractWallSec: abs.map(s => s.wallSec), pool, headers, rows,
+    luaWallSec: lua.map(s => s.wallSec), abstractWallSec: abs.map(s => s.wallSec), pool, headers, rows, gate: gateResult,
   };
   if (args.json) console.log(JSON.stringify(result, null, 1));
   else if (!args.silentTable) {
@@ -104,15 +154,23 @@ async function calibrate(args) {
     console.log(`  per-run wall time: lua ${lua.map(s => s.wallSec + 's').join(', ')} | abstract ${abs.map(s => s.wallSec + 's').join(', ')}`);
     console.log('  ' + poolLine(pool) + '\n');
     report.table(headers, rows);
+    console.log('\n  ' + gateLine(result));
   }
+  if (!gateResult.pass && !args.noGate && !args.inSet) process.exitCode = 1;
   if (args.out) {
     fs.mkdirSync(args.out, { recursive: true });
     const f = path.join(args.out, `${base.name}.calibration`);
     fs.writeFileSync(f + '.json', JSON.stringify(result, null, 1));
-    fs.writeFileSync(f + '.md', report.markdownTable(headers, rows) + '\n');
+    fs.writeFileSync(f + '.md', report.markdownTable(headers, rows) + '\n\n' + gateLine(result) + '\n');
     if (!args.json && !args.silentTable) console.log(`\n  Wrote ${f}.{json,md}`);
   }
   return result;
+}
+
+function gateLine(r) {
+  const g = r.gate;
+  const fails = g.failed.map(x => `${x.metric} (${x.error == null ? 'n/a' : (x.error >= 0 ? '+' : '') + x.error.toFixed(1) + '%'}, tolerance ±${report.fmtCell(x.tolerance)})`);
+  return `Gate ${g.pass ? 'PASS' : 'FAIL'}: ${g.passed}/${g.gated} gated metrics within tolerance${fails.length ? '; out: ' + fails.join(', ') : ''}`;
 }
 
 // The standing calibration set: one command re-runs all of it after a protocol change.
@@ -134,7 +192,7 @@ async function calibrateAll(args) {
   const results = [];
   for (const spec of CALIBRATION_SET) {
     if (!args.quiet) process.stderr.write(`== ${spec.scenario}${spec.set ? ' ' + JSON.stringify(spec.set) : ''}\n`);
-    results.push(await calibrate({ ...args, scenario: spec.scenario, seeds: args.seeds || spec.seeds, set: { ...(spec.set || {}), ...args.set }, out, json: false, quiet: true, fit: false, silentTable: true }));
+    results.push(await calibrate({ ...args, scenario: spec.scenario, seeds: args.seeds || spec.seeds, set: { ...(spec.set || {}), ...args.set }, out, json: false, quiet: true, fit: false, silentTable: true, inSet: true }));
   }
   const head = ['scenario', 'AzNet clients', 'sim s', 'seeds', 'rules', 'Lua wall s', 'abstract wall s', ...SUMMARY_COLS];
   const rows = results.sort((a, b) => a.adopters - b.adopters).map((r) => {
@@ -142,14 +200,34 @@ async function calibrateAll(args) {
     const avg = (v) => v.reduce((p, c) => p + c, 0) / v.length;
     return [r.scenario, r.adopters, r.duration, r.seeds, r.limits, Math.round(avg(r.luaWallSec) * 10) / 10, Math.round(avg(r.abstractWallSec) * 100) / 100, ...SUMMARY_COLS.map(c => (m.has(c) ? m.get(c)[3] : '–'))];
   });
-  const md = '| ' + head.join(' | ') + ' |\n|' + head.map(() => '---').join('|') + '|\n' + rows.map(r => '| ' + r.join(' | ') + ' |').join('\n') + '\n';
+  // Gate table: one row per scenario, one column per gated metric.
+  const gateKeys = [...new Set(results.flatMap(r => r.gate.metrics.map(g => g.metric)))];
+  const gHead = ['scenario', 'gate', 'passed', ...gateKeys];
+  const gRows = results.map((r) => {
+    const by = new Map(r.gate.metrics.map(g => [g.metric, g]));
+    return [r.scenario, r.gate.pass ? 'PASS' : 'FAIL', `${r.gate.passed}/${r.gate.gated}`, ...gateKeys.map((k) => {
+      const g = by.get(k);
+      if (!g) return '–';
+      const e = g.error == null ? 'n/a' : (g.error >= 0 ? '+' : '') + g.error.toFixed(1) + '%';
+      return g.pass ? e : `**${e} FAIL**`;
+    })];
+  });
+  const allPass = results.every(r => r.gate.pass);
+  const nG = results.reduce((p, r) => p + r.gate.gated, 0), nP = results.reduce((p, r) => p + r.gate.passed, 0);
+  const md = '| ' + head.join(' | ') + ' |\n|' + head.map(() => '---').join('|') + '|\n' + rows.map(r => '| ' + r.join(' | ') + ' |').join('\n') + '\n'
+    + `\n## Calibration gate: ${allPass ? 'PASS' : 'FAIL'} (${nP}/${nG} gated metric checks within tolerance)\n\n`
+    + 'Tolerances: test/sim/lib/calibration-gate.json. Cells give the abstract error relative to the real addon.\n\n'
+    + '| ' + gHead.join(' | ') + ' |\n|' + gHead.map(() => '---').join('|') + '|\n' + gRows.map(r => '| ' + r.join(' | ') + ' |').join('\n') + '\n';
   fs.mkdirSync(out, { recursive: true });
   fs.writeFileSync(path.join(out, 'calibration-summary.md'), md);
   const wall = Math.round((Date.now() - t0) / 100) / 10;
   console.log('\nAbstract model error relative to the real addon (negative = abstract lower):\n');
   report.table(head, rows);
+  console.log(`\nCalibration gate: ${allPass ? 'PASS' : 'FAIL'} - ${nP}/${nG} gated metric checks within tolerance (${path.relative(process.cwd(), GATE_FILE)})\n`);
+  for (const r of results) console.log(`  ${r.scenario.padEnd(16)} ${gateLine(r)}`);
   console.log(`\n  Recalibrated ${results.length} scenarios in ${wall}s wall. Wrote ${path.join(out, 'calibration-summary.md')} and per-scenario files.`);
-  return { results, wallSec: wall };
+  if (!allPass && !args.noGate) process.exitCode = 1;
+  return { results, wallSec: wall, gatePass: allPass };
 }
 
-module.exports = { calibrate, calibrateAll, fitSizes, COMPARE, CALIBRATION_SET };
+module.exports = { calibrate, calibrateAll, fitSizes, gateCheck, toleranceFor, loadGate, COMPARE, CALIBRATION_SET };
