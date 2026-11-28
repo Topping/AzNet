@@ -104,6 +104,7 @@ class AbstractEngine {
     this.annD1 = new Int32Array(n); this.annD2 = new Int32Array(n);
     this.cursor = new Int32Array(n);
     this.q = new Array(n).fill(null);
+    this.qk = new Array(n).fill(null); this.qk2 = new Array(n).fill(null);
     this.qn = new Int32Array(n);
     this.isActive = new Uint8Array(n); this.active = [];
     this.contacts = new Array(n).fill(null);
@@ -184,10 +185,14 @@ class AbstractEngine {
     let Q = this.q[s];
     if (!Q) Q = this.q[s] = [[], [], []];
     if (e.kT) {
-      for (let p = 0; p < 3; p++) {
-        const q = Q[p];
-        for (let k = 0; k < q.length; k++) { const x = q[k]; if (x.kT === e.kT && x.kR === e.kR && x.c === e.c && x.to === e.to) return true; }
-      }
+      // Dedup-key index (Wire's queuedByKey) plus a per-(key, channel) count for echo cancellation.
+      let ks = this.qk[s];
+      if (!ks) { ks = this.qk[s] = new Set(); this.qk2[s] = new Map(); }
+      const ck = (e.kR * 8 + e.kT) * 8 + e.c, fk = ck * 2097152 + (e.to + 1);
+      if (ks.has(fk)) return true;
+      ks.add(fk);
+      const k2 = this.qk2[s];
+      k2.set(ck, (k2.get(ck) || 0) + 1);
     }
     const limit = e.c === CH.BNET ? 1000 : 250;
     e.nf = e.len <= limit ? 1 : Math.ceil(e.len / 215);
@@ -198,14 +203,24 @@ class AbstractEngine {
     return true;
   }
 
+  _unkey(s, e) {
+    if (!e.kT) return;
+    const ck = (e.kR * 8 + e.kT) * 8 + e.c;
+    this.qk[s].delete(ck * 2097152 + (e.to + 1));
+    const k2 = this.qk2[s], c = k2.get(ck);
+    if (c > 1) k2.set(ck, c - 1); else k2.delete(ck);
+  }
+
   _cancelEcho(s, kT, kR, chan) {
     const Q = this.q[s];
     if (!Q || !this.qn[s]) return;
+    const k2 = this.qk2[s];
+    if (!k2 || !k2.has((kR * 8 + kT) * 8 + chan)) return;
     for (let p = PRI_NORMAL; p <= PRI_LOW; p++) {
       const q = Q[p];
       for (let k = q.length - 1; k >= 0; k--) {
         const x = q[k];
-        if (x.kT === kT && x.kR === kR && x.sent === 0 && x.c === chan) { q.splice(k, 1); this.qn[s]--; this.st.suppressedEcho++; }
+        if (x.kT === kT && x.kR === kR && x.sent === 0 && x.c === chan) { q.splice(k, 1); this.qn[s]--; this._unkey(s, x); this.st.suppressedEcho++; }
       }
     }
   }
@@ -233,11 +248,11 @@ class AbstractEngine {
         const flen = e.nf === 1 ? e.len : (e.sent < e.nf - 1 ? 215 : e.len - 215 * (e.nf - 1)) + this.cal.chunkHeader;
         const cost = flen + 16;
         if (this.tokens[s] < Math.min(this.BURST, cost)) return;
-        if (!this._rawSend(s, p, e, flen, now)) { q.shift(); this.qn[s]--; this.st.dropped++; continue; }
+        if (!this._rawSend(s, p, e, flen, now)) { q.shift(); this.qn[s]--; this._unkey(s, e); this.st.dropped++; continue; }
         this.tokens[s] -= cost;
         sent++;
         this.st.framesSent++;
-        if (++e.sent >= e.nf) { q.shift(); this.qn[s]--; }
+        if (++e.sent >= e.nf) { q.shift(); this.qn[s]--; this._unkey(s, e); }
       }
     }
   }
@@ -677,7 +692,7 @@ class AbstractEngine {
   onLogin(i, cold, t) {
     const s = this.world.slot[i], rng = this.rng;
     // Fresh Lua session: queues, timers and per-session memos reset; the peer table (SavedVariables) survives.
-    this.q[s] = null; this.qn[s] = 0;
+    this.q[s] = null; this.qn[s] = 0; this.qk[s] = null; this.qk2[s] = null;
     this.slots[s] = null; this.pendCert[s] = null;
     this.tokens[s] = this.BURST; this.tokLast[s] = NaN;
     this.certGuild[s] = this.certGroup[s] = this.certYell[s] = -1e9;
@@ -699,7 +714,7 @@ class AbstractEngine {
       if (last !== s) { list[pos] = last; this.bucketPos[last] = pos; }
       this.bucketOf[s] = -1;
     }
-    this.q[s] = null; this.qn[s] = 0;
+    this.q[s] = null; this.qn[s] = 0; this.qk[s] = null; this.qk2[s] = null;
   }
 
   onRoster(i) {
