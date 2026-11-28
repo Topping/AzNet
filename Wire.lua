@@ -6,9 +6,14 @@
 --    * Max 255 bytes per SendAddonMessage payload (`AzNet1` prefix).
 --    * Tab-delimited printable ASCII: ZERO NUL bytes, ZERO raw `|` pipe chars
 --      (so WoW never rejects invalid chat escape sequences).
---    * Token-Bucket Outbound Limiter: 600 B/s sustained, 1,200 B burst, 3
---      priority queues (HIGH = own actions, NORMAL = beacons/certs, LOW = sync),
---      with echo-cancellation when another peer broadcasts the same item first.
+--    * Fixed outbound budget, independent of how many peers run AzNet: one byte
+--      bucket (160 B/s, 600 B burst, counting ChatThrottleLib's 40 B per
+--      message, so no second ever exceeds 800 B), message buckets for broadcast
+--      chat types and for whispers (3 burst, 0.19/s each; a whisper inside an
+--      instance also spends a broadcast token, as the prefix throttle counts it
+--      there), and at most 5 distinct whisper targets per minute. 3 priority
+--      queues (HIGH = own actions, NORMAL = beacons/certs, LOW = sync), with
+--      echo-cancellation when another peer broadcasts the same item first.
 --    * Pauses background queues during InCombatLockdown() (0.0 ms combat cost).
 --    * Inbound per-sender sliding rate cap defeats packet-flood attacks.
 -------------------------------------------------------------------------------
@@ -21,11 +26,15 @@ local floor, min, max = math.floor, math.min, math.max
 local concat, remove = table.concat, table.remove
 
 W.MAX_FRAME = 250            -- strict margin below WoW's 255-byte ceiling
-W.MAX_BNET_FRAME = 1000      -- single-packet 800-char posts over BNSendGameData (< BURST_BYTES)
+W.MAX_BNET_FRAME = 250       -- Battle.net frames obey the same byte budget, so they are framed like chat
 W.CHUNK_SLICE = 215          -- slice payload per C-frame
 W.MAX_CHUNKS = 8             -- max ~1,720 bytes reassembled
-W.RATE_BYTES_PER_SEC = 600   -- conservative ChatThrottleLib-safe sustained budget
-W.BURST_BYTES = 1200         -- max burst ~4 full frames at once
+W.RATE_BYTES_PER_SEC = 160   -- sustained budget, incl. MSG_OVERHEAD per frame
+W.BURST_BYTES = 600          -- burst + 1 s of refill stays below ChatThrottleLib's 800 B/s
+W.MSG_OVERHEAD = 40          -- ChatThrottleLib's per-message overhead, charged to the byte bucket
+W.MSG_BURST = 3              -- per message class (broadcast chat types / whispers)
+W.MSG_PER_SEC = 0.19         -- 3 + 0.19 * 60 < 15 messages in any minute, < 5 in any 10 s
+W.WHISPER_TARGETS_PER_MIN = 5
 W.INBOUND_WINDOW = 10        -- seconds
 W.INBOUND_MAX_BYTES = 8000   -- max 8 KB / 10s accepted from any single peer
 
@@ -42,6 +51,8 @@ W.stats = {
 local queues = { [1] = {}, [2] = {}, [3] = {} }
 local queuedByKey = {}       -- dedupKey -> item
 local bucket = { tokens = W.BURST_BYTES, lastAt = nil }
+local msgBucket = { bcast = { tokens = W.MSG_BURST }, whisper = { tokens = W.MSG_BURST } }
+local whisperTargets = {}    -- target -> monoTime of the last whisper to it (rolling 60 s)
 local inboundRate = {}       -- sender -> { windowAt, bytes }
 local reassembly = {}        -- sender..":"..msgId -> { tot, got, parts, at }
 local msgSeq = 0
@@ -156,6 +167,45 @@ local function refillBucket(now)
     local dt = max(0, now - bucket.lastAt)
     bucket.lastAt = now
     bucket.tokens = min(W.BURST_BYTES, bucket.tokens + dt * W.RATE_BYTES_PER_SEC)
+    for _, mb in pairs(msgBucket) do
+        mb.tokens = min(W.MSG_BURST, mb.tokens + dt * W.MSG_PER_SEC)
+    end
+    for t, at in pairs(whisperTargets) do
+        if now - at >= 60 then whisperTargets[t] = nil end
+    end
+end
+
+local function inInstance()
+    if type(IsInInstance) ~= "function" then return false end
+    local ok, inst = A.Quiet("IsInInstance", IsInInstance)
+    return ok and inst and true or false
+end
+
+-- May a frame of this chat type go out now under the message budgets? (The caller checks the byte bucket.)
+local function msgBudgetOk(chatType, target, instanced)
+    if chatType == "BNET" then return true end
+    if chatType == "WHISPER" then
+        if msgBucket.whisper.tokens < 1 then return false end
+        if instanced and msgBucket.bcast.tokens < 1 then return false end
+        if not whisperTargets[target] then
+            local n = 0
+            for _ in pairs(whisperTargets) do n = n + 1 end
+            if n >= W.WHISPER_TARGETS_PER_MIN then return false end
+        end
+        return true
+    end
+    return msgBucket.bcast.tokens >= 1
+end
+
+local function spendMsgBudget(chatType, target, instanced, now)
+    if chatType == "BNET" then return end
+    if chatType == "WHISPER" then
+        msgBucket.whisper.tokens = msgBucket.whisper.tokens - 1
+        if instanced then msgBucket.bcast.tokens = msgBucket.bcast.tokens - 1 end
+        whisperTargets[target] = now
+        return
+    end
+    msgBucket.bcast.tokens = msgBucket.bcast.tokens - 1
 end
 
 local function rawSend(frameText, chatType, target)
@@ -209,32 +259,47 @@ function W.Flush(now)
     refillBucket(now)
     local lockdown = A.InLockdown()
     local maxPrio = lockdown and W.PRI_HIGH or W.PRI_LOW
+    local instanced = inInstance()
     local sentThisTick = 0
 
-    for p = W.PRI_HIGH, maxPrio do
-        local q = queues[p]
-        while #q > 0 and sentThisTick < 6 do
-            local head = q[1]
-            local frameText = head.frames[head.idx]
-            local cost = #frameText + 16
-            if bucket.tokens < min(W.BURST_BYTES, cost) then return end
-            local ok, reason = rawSend(frameText, head.chatType, head.target)
-            if not ok then
-                if reason == "throttle" then
-                    bucket.tokens = 0
-                    return
-                end
-                -- Permanent channel failure (e.g. not in guild/party): drop entry cleanly
+    -- Highest priority first; inside a queue the first of its 32 oldest entries whose message class has budget
+    -- goes (a whisper waiting for its bucket does not hold up a GUILD frame). The byte bucket is shared and never
+    -- skipped: if the chosen frame does not fit, nothing of lower rank goes either.
+    while sentThisTick < 6 do
+        local q, i, head = nil, nil, nil
+        for p = W.PRI_HIGH, maxPrio do
+            local qq = queues[p]
+            for k = 1, min(#qq, 32) do
+                local it = qq[k]
+                if msgBudgetOk(it.chatType, it.target, instanced) then q, i, head = qq, k, it; break end
+            end
+            if head then break end
+        end
+        if not head then return end
+        local frameText = head.frames[head.idx]
+        local cost = #frameText + W.MSG_OVERHEAD
+        if bucket.tokens < cost then return end
+        local ok, reason = rawSend(frameText, head.chatType, head.target)
+        if not ok then
+            if reason == "throttle" then
+                bucket.tokens = 0
+                return
+            end
+            -- Permanent failure (offline target, not in guild/party): drop the entry. The attempt still spends the
+            -- budget - a whisper to an offline player did leave the client - so failures cannot loop for free.
+            bucket.tokens = bucket.tokens - cost
+            spendMsgBudget(head.chatType, head.target, instanced, now)
+            sentThisTick = sentThisTick + 1
+            if head.key then queuedByKey[head.key] = nil end
+            remove(q, i)
+        else
+            bucket.tokens = bucket.tokens - cost
+            spendMsgBudget(head.chatType, head.target, instanced, now)
+            sentThisTick = sentThisTick + 1
+            head.idx = head.idx + 1
+            if head.idx > #head.frames then
                 if head.key then queuedByKey[head.key] = nil end
-                remove(q, 1)
-            else
-                bucket.tokens = bucket.tokens - cost
-                sentThisTick = sentThisTick + 1
-                head.idx = head.idx + 1
-                if head.idx > #head.frames then
-                    if head.key then queuedByKey[head.key] = nil end
-                    remove(q, 1)
-                end
+                remove(q, i)
             end
         end
     end

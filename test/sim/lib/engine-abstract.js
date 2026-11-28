@@ -1,6 +1,6 @@
 'use strict';
 // Abstract engine: a compact JavaScript model of the AzNet protocol state
-// machine (Sync.lua + Store.lua + Wire.lua, ported up to 621840d) with no Lua
+// machine (Sync.lua + Store.lua + Wire.lua, ported up to 621840d, plus the phase-3 changes noted inline) with no Lua
 // VMs, no strings and no crypto. It keeps the mechanisms that decide traffic
 // and convergence:
 //
@@ -19,7 +19,7 @@
 //   * certs only where needed (per-peer memo, Bloom proof, per-channel memo),
 //     W requests, pending-cert queue, dirty-bridge relay, friend/BNet beacons
 //   * Wire: 3 priority queues, dedup keys, echo cancellation, chunking,
-//     600 B/s token bucket, combat pause
+//     fixed outbound budget (bytes, messages per class, whisper targets), combat pause
 //
 // What it abstracts away (see README "Modelling simplifications"): frame bytes
 // come from a calibrated size model, a listener's view of broadcast peers is
@@ -112,14 +112,19 @@ class AbstractEngine {
     this.BATCH_ITEMS = 10;               // Y.SYNC_BATCH_ITEMS
     this.MAX_FRAMES = 14;                // Y.SYNC_MAX_FRAMES: wire frames one S may trigger
     this.MAX_STALE_TRIES = 2;            // requests per (my digest, peer digest) pair per 300 s
-    this.RATE = P.rateBytesPerSec != null ? P.rateBytesPerSec : 600;
-    this.BURST = P.burstBytes != null ? P.burstBytes : 1200;
+    // Wire's fixed outbound budget: byte bucket (incl. 40 B per message), broadcast / whisper message buckets,
+    // at most 5 distinct whisper targets per rolling minute.
+    this.RATE = P.rateBytesPerSec != null ? P.rateBytesPerSec : 160;
+    this.BURST = P.burstBytes != null ? P.burstBytes : 600;
+    this.MSG_OVERHEAD = 40; this.MSG_BURST = 3; this.MSG_PER_SEC = 0.19; this.WH_TARGETS = 5;
 
     const n = this.n = world.nAdopters;
     const f64 = (fill) => { const a = new Float64Array(n); if (fill !== undefined) a.fill(fill); return a; };
     this.nextGuild = f64(NaN); this.nextGroup = f64(NaN); this.nextFriends = f64(NaN);
     this.lastProbe = f64(-999); this.dirtyAt = f64(NaN); this.dirtyFrom = new Int8Array(n); this.lastDirtySent = f64(-999);
     this.tokens = f64(this.BURST); this.tokLast = f64(NaN);
+    this.tokBc = f64(this.MSG_BURST); this.tokWh = f64(this.MSG_BURST);
+    this.whTargets = new Array(n).fill(null);   // slot -> Map target -> last whisper time (rolling 60 s)
     this.certGuild = f64(-1e9); this.certGroup = f64(-1e9);
     this.lastRx = f64(-1e9);
     this.h1 = new Int32Array(n); this.h2 = new Int32Array(n);
@@ -255,7 +260,7 @@ class AbstractEngine {
       const k2 = this.qk2[s];
       k2.set(ck, (k2.get(ck) || 0) + 1);
     }
-    const limit = e.c === CH.BNET ? 1000 : 250;
+    const limit = 250;                       // Wire.MAX_FRAME (Battle.net frames too)
     e.nf = e.len <= limit ? 1 : Math.ceil(e.len / 215);
     e.sent = 0;
     Q[pri].push(e);
@@ -298,26 +303,62 @@ class AbstractEngine {
     const Q = this.q[s];
     if (!Q) return;
     const p = this.world.adPlayer[s];
-    if (this.tokLast[s] === this.tokLast[s]) this.tokens[s] = Math.min(this.BURST, this.tokens[s] + Math.max(0, now - this.tokLast[s]) * this.RATE);
-    this.tokLast[s] = now;
-    const maxPri = this.world.combat[p] ? PRI_HIGH : PRI_LOW;
-    let sent = 0;
-    for (let pri = 0; pri <= maxPri; pri++) {
-      const q = Q[pri];
-      while (q.length && sent < 6) {
-        const e = q[0];
-        const flen = e.nf === 1 ? e.len : (e.sent < e.nf - 1 ? 215 : e.len - 215 * (e.nf - 1)) + this.cal.chunkHeader;
-        const cost = flen + 16;
-        if (this.tokens[s] < Math.min(this.BURST, cost)) return;
-        const res = this._rawSend(s, p, e, flen, now);
-        if (res === 2) { this.tokens[s] = 0; this.st.throttled++; return; }        // Wire: AddonMessageThrottle -> empty the bucket, retry later
-        if (res === 1) { q.shift(); this.qn[s]--; this._unkey(s, e); this.st.dropped++; continue; }
-        this.tokens[s] -= cost;
-        sent++;
-        this.st.framesSent++;
-        if (++e.sent >= e.nf) { q.shift(); this.qn[s]--; this._unkey(s, e); }
-      }
+    if (this.tokLast[s] === this.tokLast[s]) {
+      const dt = Math.max(0, now - this.tokLast[s]);
+      this.tokens[s] = Math.min(this.BURST, this.tokens[s] + dt * this.RATE);
+      this.tokBc[s] = Math.min(this.MSG_BURST, this.tokBc[s] + dt * this.MSG_PER_SEC);
+      this.tokWh[s] = Math.min(this.MSG_BURST, this.tokWh[s] + dt * this.MSG_PER_SEC);
     }
+    this.tokLast[s] = now;
+    const wt = this.whTargets[s];
+    if (wt) for (const [t, at] of wt) if (now - at >= 60) wt.delete(t);
+    const maxPri = this.world.combat[p] ? PRI_HIGH : PRI_LOW;
+    const inst = !!this.world.instance[p];
+    let sent = 0;
+    // Wire.Flush: highest priority first; in a queue the first of its 32 oldest entries whose message class has
+    // budget goes; the shared byte bucket is never skipped.
+    while (sent < 6) {
+      let q = null, i = -1;
+      for (let pri = 0; pri <= maxPri && !q; pri++) {
+        const qq = Q[pri], lim = Math.min(qq.length, 32);
+        for (let k = 0; k < lim; k++) if (this._msgOk(s, qq[k], inst)) { q = qq; i = k; break; }
+      }
+      if (!q) return;
+      const e = q[i];
+      const flen = e.nf === 1 ? e.len : (e.sent < e.nf - 1 ? 215 : e.len - 215 * (e.nf - 1)) + this.cal.chunkHeader;
+      const cost = flen + this.MSG_OVERHEAD;
+      if (this.tokens[s] < cost) return;
+      const res = this._rawSend(s, p, e, flen, now);
+      if (res === 2) { this.tokens[s] = 0; this.st.throttled++; return; }        // Wire: AddonMessageThrottle -> empty the bucket, retry later
+      // Refused for good (offline target, no audience): drop it, but the attempt spends the budget like Wire.
+      if (res === 1) { this.tokens[s] -= cost; this._msgSpend(s, e, inst, now); sent++; q.splice(i, 1); this.qn[s]--; this._unkey(s, e); this.st.dropped++; continue; }
+      this.tokens[s] -= cost;
+      this._msgSpend(s, e, inst, now);
+      sent++;
+      this.st.framesSent++;
+      if (++e.sent >= e.nf) { q.splice(i, 1); this.qn[s]--; this._unkey(s, e); }
+    }
+  }
+
+  // Wire's msgBudgetOk / spendMsgBudget.
+  _msgOk(s, e, inst) {
+    if (e.c === CH.BNET) return true;
+    if (e.c === CH.WHISPER) {
+      if (this.tokWh[s] < 1 || (inst && this.tokBc[s] < 1)) return false;
+      const wt = this.whTargets[s];
+      return !wt || wt.has(e.to) || wt.size < this.WH_TARGETS;
+    }
+    return this.tokBc[s] >= 1;
+  }
+  _msgSpend(s, e, inst, now) {
+    if (e.c === CH.BNET) return;
+    if (e.c === CH.WHISPER) {
+      this.tokWh[s] -= 1;
+      if (inst) this.tokBc[s] -= 1;
+      (this.whTargets[s] || (this.whTargets[s] = new Map())).set(e.to, now);
+      return;
+    }
+    this.tokBc[s] -= 1;
   }
 
   // Returns 0 = sent, 1 = refused for good (drop the entry), 2 = throttled (keep it, back off).
@@ -1075,7 +1116,7 @@ class AbstractEngine {
     const a = this.m.items[item].author;
     if (snap && !this._peerHasCert(rec, a) && this._bloomHasAuthor(rs, a, snap, fpItems)) this._notePeerCert(rec, a);
     const needCert = a !== sp && !this._peerHasCert(rec, a);
-    const len = this.itemLen[item], limit = this._isBnetPeer(r, sp) ? 1000 : 250;
+    const len = this.itemLen[item], limit = 250;
     const frames = (needCert ? 1 : 0) + (len <= limit ? 1 : Math.ceil(len / 215));
     if (frames > frameCap) return -1;
     if (needCert) {
@@ -1263,7 +1304,7 @@ class AbstractEngine {
     this.q[s] = null; this.qn[s] = 0; this.qk[s] = null; this.qk2[s] = null;
     this.slots[s] = null; this.pendCert[s] = null; this.rej[s] = null; this.fu[s] = null;
     this._clearCatchUp(s); this.relay[s] = null; this.relayCert[s] = null;
-    this.tokens[s] = this.BURST; this.tokLast[s] = NaN;
+    this.tokens[s] = this.BURST; this.tokLast[s] = NaN; this.tokBc[s] = this.tokWh[s] = this.MSG_BURST; this.whTargets[s] = null;
     this.certGuild[s] = this.certGroup[s] = -1e9;
     this.dirtyAt[s] = NaN; this.lastDirtySent[s] = -999; this.lastProbe[s] = -999;
     const m = this.contacts[s];
