@@ -49,6 +49,7 @@ function readAddonFile(name) {
 module.exports = {
   REPO_DIR, ADDON_DIR, TRANSIT_DIR, AZNET_FILES,
   fengari, FENGARI_DIR, WOW_MOCK_PATH,
+  TEST_SEED: Number(process.env.AZNET_TEST_SEED || 1),
   readAddonFile,
   readWowMock: () => fs.readFileSync(WOW_MOCK_PATH, 'utf8'),
 };

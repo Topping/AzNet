@@ -132,6 +132,9 @@ function createWorld() {
       lua.lua_setglobal(L, '__hostCharFriends');
 
       exec(harness.readWowMock(), '@wow-mock.lua');
+      // Deterministic Lua RNG (fengari falls back to Math.random until seeded; its RNG state is module-global,
+      // so all nodes of one process share one stream). AZNET_TEST_SEED overrides for seed sweeps.
+      exec('math.randomseed(' + (harness.TEST_SEED + nodes.size * 7919) + ')', '=seed');
       exec(`
         local enc
         enc = function(v, out)
