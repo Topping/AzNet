@@ -12,6 +12,8 @@
 // receivers deliver in ord order, which makes the result independent of how players are partitioned.
 
 const nodeCrypto = require('node:crypto');
+const fs = require('node:fs');
+const TRACE_FILE = process.env.AZNET_SIM_TRACE || null;
 const { buildWorld, mulberry32 } = require('./world');
 const lualib = require('./lua-shims');
 
@@ -534,6 +536,10 @@ class Partition {
 
     const m = this.m;
     const bytes = text.length;
+    // Debug aid: AZNET_SIM_TRACE=<file> appends one line per send attempt (sim seconds, sender, channel, target,
+    // first bytes of the frame). Use with --workers 1; it does not influence the run.
+    if (TRACE_FILE) fs.appendFileSync(TRACE_FILE, `${(this.simTime - this.startSec).toFixed(2)}	${p.name}	${chatType}	${target}	${bytes}	${Buffer.from(text.subarray(0, 70)).toString('latin1').replace(/	/g, ' ')}
+`);
     const si = Math.floor(this.simTime) - this.startSec;
 
     const L = this.L;
