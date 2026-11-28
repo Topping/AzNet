@@ -34,9 +34,10 @@ local concat, sort = table.concat, table.sort
 
 Y.BEACON_GUILD_SEC = 120
 Y.BEACON_FRIENDS_SEC = 180
-Y.SYNC_BATCH_ITEMS = 24
+Y.SYNC_BATCH_ITEMS = 10
+Y.SYNC_MAX_FRAMES = 14
 Y.SYNC_PEER_MIN_INTERVAL = 25
-Y.SYNC_PEER_FOLLOWUP_SEC = 6
+Y.SYNC_PEER_FOLLOWUP_SEC = 3.0
 Y.SYNC_PEER_COOLDOWN = 90
 Y.SYNC_STALE_COOLDOWN = 300
 Y.PEER_ONLINE_TTL = 600
@@ -54,7 +55,8 @@ local state = {
     peerSyncDigest = {},      -- peer -> peer digest when we last sent S request
     peerStalePair = {},       -- peer -> { pair = "myDig:peerDig", tries = n, untilAt = monoTime }
     peerFollowUp = {},        -- peer -> { dueAt = monoTime, peerDigest = str }
-    peerRxSinceSync = {},     -- peer -> envelopes received from peer since our last S request
+    peerRxSinceSync = {},     -- peer -> envelopes received from peer since our last S summary
+    peerRxFramesSinceSync = {}, -- peer -> estimated wire frames received from peer since our last S summary
     peerLastInboundAt = {},   -- peer -> monoTime of last item/summary frame received from peer
     certSentAt = {},          -- destKey -> monoTime (avoids redundant K cert spam)
     peerCerts = {},           -- peer -> { n, kids = { [kid] = true } }: certs the peer demonstrably holds
@@ -215,12 +217,17 @@ function Y.ScanCharFriends()
     return out
 end
 
-function Y.EnqueueToPeer(peerName, payload, priority, dedupKey)
+function Y.PeerChannel(peerName)
     local bnetId = stateBNet.byPeer[peerName]
     if bnetId and A.DB().cfg.friendBridge and hasBNetSend() then
-        return Wire.Enqueue(payload, "BNET", bnetId, priority, dedupKey)
+        return "BNET", bnetId
     end
-    return Wire.Enqueue(payload, "WHISPER", peerName, priority, dedupKey)
+    return "WHISPER", peerName
+end
+
+function Y.EnqueueToPeer(peerName, payload, priority, dedupKey)
+    local chan, target = Y.PeerChannel(peerName)
+    return Wire.Enqueue(payload, chan, target, priority, dedupKey)
 end
 
 -------------------------------------------------------------------------------
@@ -493,6 +500,7 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
 
     state.peerSyncAt[targetPeer] = mNow
     state.peerRxSinceSync[targetPeer] = 0
+    state.peerRxFramesSinceSync[targetPeer] = 0
     if knownPeerDigest then state.peerSyncDigest[targetPeer] = knownPeerDigest end
     state.slottedSync[targetPeer] = nil
     if force then
@@ -515,16 +523,28 @@ end
 
 -- Queue one stored envelope for a peer, preceded by its cert only if the peer cannot be shown to hold it.
 -- peerHasKey: optional set of author:kid keys the peer's Bloom summary proves it holds an envelope of.
-local function sendEnvelopeTo(peer, env, peerHasKey)
+-- frameCap: optional remaining wire-frame budget; returns the number of wire frames queued (0 if skipped).
+local function sendEnvelopeTo(peer, env, peerHasKey, allowOverflow, frameCap)
     if peerHasKey and peerHasKey[env.author .. ":" .. env.kid] then notePeerCert(peer, env.kid) end
+    local chan, target = Y.PeerChannel(peer)
+    local needCert = nil
+    local certFrames = 0
     if env.author ~= peer and not peerHasCert(peer, env.kid) then
-        local cert = Store.GetCert(env.author, env.kid)
-        if cert then
-            Y.EnqueueToPeer(peer, Wire.EncodeCert(cert), Wire.PRI_LOW, "K_" .. env.kid)
-            notePeerCert(peer, env.kid)
-        end
+        needCert = Store.GetCert(env.author, env.kid)
+        if needCert then certFrames = 1 end
     end
-    Y.EnqueueToPeer(peer, Wire.EncodeEnvelope(env), Wire.PRI_LOW, env.id)
+    local eLine = Wire.EncodeEnvelope(env)
+    local envFrames = Wire.FrameCount(eLine, chan)
+    local totalFrames = certFrames + envFrames
+    if frameCap and not allowOverflow and totalFrames > frameCap then
+        return 0, true
+    end
+    if needCert then
+        Wire.Enqueue(Wire.EncodeCert(needCert), chan, target, Wire.PRI_LOW, "K_" .. env.kid)
+        notePeerCert(peer, env.kid)
+    end
+    Wire.Enqueue(eLine, chan, target, Wire.PRI_LOW, env.id)
+    return totalFrames, false
 end
 
 function Y.RequestMissing(targetPeer, ids)
@@ -673,30 +693,37 @@ local function handlePayload(line, chan, sender)
         local bf = Crypto.BloomDecode(bfEnc)
         if not bf then return end
         local missing, peerHasKey, _, commonDigest = Store.MissingForBloom(bf, Y.SYNC_BATCH_ITEMS)
+        local needReplyA = (sKind == "Q" and commonDigest ~= peerDigest and A.DB().cfg.whisperSync)
+        local frameBudget = needReplyA and (Y.SYNC_MAX_FRAMES - 1) or Y.SYNC_MAX_FRAMES
+        local framesUsed, sentItems = 0, 0
         for i = 1, #missing do
-            sendEnvelopeTo(sender, missing[i], peerHasKey)
+            local used, capped = sendEnvelopeTo(sender, missing[i], peerHasKey, sentItems == 0, frameBudget - framesUsed)
+            if capped then break end
+            framesUsed = framesUsed + used
+            sentItems = sentItems + 1
         end
         -- Termination: only a request is answered with a summary, exactly once, and only if the requester may
         -- hold something we lack (commonDigest == peerDigest proves its store is a subset of ours). It is queued
         -- behind the envelopes, so its arrival marks the end of the batch. A response is never answered.
-        if sKind == "Q" and commonDigest ~= peerDigest and A.DB().cfg.whisperSync then
+        if needReplyA then
             state.peerRxSinceSync[sender] = 0
+            state.peerRxFramesSinceSync[sender] = 0
             state.peerFollowUp[sender] = {
                 dueAt = mNow + Y.SYNC_PEER_FOLLOWUP_SEC,
                 peerDigest = peerDigest,
             }
             Y.EnqueueToPeer(sender, Y.MakeSummary("A"), Wire.PRI_LOW, "SA_" .. sender)
         end
-        if #missing > 0 and type(iZeroth) == "table" and type(iZeroth.SetIsland) == "function" then
+        if sentItems > 0 and type(iZeroth) == "table" and type(iZeroth.SetIsland) == "function" then
             pcall(iZeroth.SetIsland, "aznet", {
                 app = "scrolls",
                 payload = { mode = "mesh" },
                 icon = "layers",
-                text = format("Syncing %d items → %s", #missing, A.ShortName(sender)),
+                text = format("Syncing %d items → %s", sentItems, A.ShortName(sender)),
                 duration = 3.0,
             })
         end
-        A.Emit("sync", sender, #missing)
+        A.Emit("sync", sender, sentItems)
         return
     end
 
@@ -731,6 +758,9 @@ local function handlePayload(line, chan, sender)
         local cert = Wire.DecodeCert(line)
         if not cert then return end
         state.peerLastInboundAt[sender] = mNow
+        if chan == "WHISPER" or chan == "BNET" then
+            state.peerRxFramesSinceSync[sender] = (state.peerRxFramesSinceSync[sender] or 0) + 1
+        end
         Y.TouchPeer(sender, sender == cert.author and cert.kid or nil, chan, nil, nil)
         Wire.CancelEcho("K_" .. cert.kid, chan)
         notePeerCert(sender, cert.kid)
@@ -751,6 +781,7 @@ local function handlePayload(line, chan, sender)
         state.peerLastInboundAt[sender] = mNow
         if chan == "WHISPER" or chan == "BNET" then
             state.peerRxSinceSync[sender] = (state.peerRxSinceSync[sender] or 0) + 1
+            state.peerRxFramesSinceSync[sender] = (state.peerRxFramesSinceSync[sender] or 0) + Wire.FrameCount(line, chan)
         end
         Y.TouchPeer(sender, sender == env.author and env.kid or nil, chan, nil, nil)
         local expectedId = Store.MakeEnvId(env.kind, env.author, env.kid, env.ts, env.wire)
@@ -822,9 +853,10 @@ function Y.Tick(mNow)
         if mNow >= fu.dueAt then
             local p = rdb.peers[peerName]
             local rxCount = state.peerRxSinceSync[peerName] or 0
+            local rxFrames = state.peerRxFramesSinceSync[peerName] or 0
             if not p or (p.offlineUntil and p.offlineUntil > now) or (p.digest and p.digest == myDigest) then
                 state.peerFollowUp[peerName] = nil
-            elseif rxCount >= Y.SYNC_BATCH_ITEMS then
+            elseif rxCount >= Y.SYNC_BATCH_ITEMS or rxFrames >= (Y.SYNC_MAX_FRAMES - 2) then
                 if firedFollowUps < 2 then
                     state.peerFollowUp[peerName] = nil
                     if Y.SendSyncSummary(peerName, p.digest or fu.peerDigest, { followUp = true }) then

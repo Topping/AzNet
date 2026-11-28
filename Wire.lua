@@ -99,6 +99,13 @@ local function splitFrames(payload, maxFrame)
     return frames
 end
 
+function W.FrameCount(payload, chatType)
+    if type(payload) ~= "string" or payload == "" then return 0 end
+    local limit = (chatType == "BNET") and W.MAX_BNET_FRAME or W.MAX_FRAME
+    if #payload <= limit then return 1 end
+    return floor((#payload + W.CHUNK_SLICE - 1) / W.CHUNK_SLICE)
+end
+
 function W.Enqueue(payload, chatType, target, priority, dedupKey)
     if not A.DB().cfg.enabled then return false, "disabled" end
     if type(payload) ~= "string" or payload == "" then return false, "empty" end
