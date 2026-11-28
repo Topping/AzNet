@@ -520,3 +520,28 @@ test('5. Certs: not in the digest, pinned from beacons, shipped once with the co
   assert.ok(listener.json(`AzNet.GetPost(${JSON.stringify(post2)})`), 'listener synced the second post from the relay');
   assert.equal(certsToListener().length, 1, 'no second cert for a key the listener demonstrably holds');
 });
+
+test('6. Mute is a display filter: a muted author is hidden locally but still counted, summarised and relayed', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: 'Vanguard' });
+  const bob = bus.addNode('Bob', { guild: 'Vanguard' });
+  const carol = bus.addNode('Carol', { guild: 'Vanguard' });
+  const digest = (n) => n.exec(`return (AzNet.Store.Digest())`);
+
+  carol.online = false;
+  const postId = alice.exec(`return AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "Loud", body = "post" }).id`);
+  bus.tickAll(15, 0.25);
+  bob.exec(`AzNet.Mute("Alice-Forever", true)`);
+  assert.equal(bob.json(`#AzNet.QueryPosts({ app = "scrolls" })`), 0, 'the muted author is hidden from Bob');
+  assert.equal(digest(bob), digest(alice), 'muting does not change the digest');
+
+  // Bob is the only peer left that holds the post: he must still serve it.
+  const empty = carol.exec(`return AzNet.Crypto.BloomEncode(AzNet.Store.BuildBloom("t6"))`);
+  assert.equal(bob.json(`#AzNet.Store.MissingForBloom(AzNet.Crypto.BloomDecode(${JSON.stringify(empty)}), 24)`), 1, 'the muted envelope is offered to a peer that lacks it');
+  alice.online = false;
+  carol.online = true;
+  carol.exec(`AzNet.SyncNow()`);
+  bus.tickAll(60, 0.25);
+  assert.ok(carol.json(`AzNet.GetPost(${JSON.stringify(postId)})`), 'Carol received the post through the muting relay');
+  assert.equal(digest(carol), digest(bob), 'muter and non-muter agree on the digest');
+});

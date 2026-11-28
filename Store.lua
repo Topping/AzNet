@@ -692,6 +692,9 @@ end
 
 -------------------------------------------------------------------------------
 --  Social Moderation (Mute / Follow) & Rich App Queries
+--  Mute hides an author from queries, threads, board counts and scores on THIS
+--  client. It does not change what is stored, counted in the digest, summarised
+--  or relayed (all peers must agree on those), only the retention priority.
 -------------------------------------------------------------------------------
 function S.Mute(authorOrKey, on)
     if type(authorOrKey) ~= "string" or authorOrKey == "" then return end
@@ -917,7 +920,11 @@ function S.MissingForBloom(bf, maxItems)
     for id, e in pairs(rdb.envs) do
         if Crypto.BloomHas(bf, itemKey(id, e.ts)) then
             peerHasKey[e.author .. ":" .. e.kid] = true
-        elseif not S.IsMuted(e.author, e.kid) then
+        else
+            -- Muted authors are served too: a mute is a local display filter (queries, scores), while the
+            -- store, its digest and what is relayed must be the same on every peer - a muter that withheld
+            -- these envelopes would advertise a digest its peers can never reach. They sort last (see
+            -- retentionPriority) and are the first to go when the store is full.
             cands[#cands + 1] = e
         end
     end

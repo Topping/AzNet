@@ -73,6 +73,6 @@ local thread = AzNet.GetThread(post.id) -- { post = view, comments = { viewWithD
 local boards = AzNet.ListBoards("scrolls", { "tavern", "drama", "market" })
 
 -- Local moderation & events
-AzNet.Mute("Spammer-Forever", true)
+AzNet.Mute("Spammer-Forever", true)   -- local display filter: hidden from queries and scores, still stored and relayed
 AzNet.On("post", function(env) ... end)   -- events: "post", "reply", "vote", "delete", "peer", "sync", "cert"
 ```
