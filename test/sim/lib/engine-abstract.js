@@ -556,11 +556,12 @@ class AbstractEngine {
   // pruneServingPeers: sets this.srvActive / this.srvChosen.
   _pruneServing(s, now) {
     this.srvActive = 0; this.srvChosen = 0;
+    if (this.serving[s] === null && this.chosen[s] === null && this.catchUpUntil[s] !== this.catchUpUntil[s]) return;
     if (this.catchUpUntil[s] === this.catchUpUntil[s] && now >= this.catchUpUntil[s]) { this._clearCatchUp(s); return; }
     const sv = this.serving[s];
-    if (sv) {
+    if (sv && sv.size) {
       const m1 = this.h1[s], m2 = this.h2[s];
-      for (const [peer, r] of Array.from(sv)) {
+      for (const [peer, r] of sv) {              // (deleting the current entry while iterating a Map is safe)
         const rec = this._peek(s, peer);
         if (this._knownDigest(s, peer, rec, false, 0, 0) && this.kd1 === m1 && this.kd2 === m2) { this._clearCatchUp(s); this.srvActive = 0; return; }
         const off = rec && rec.off > now;
@@ -578,10 +579,10 @@ class AbstractEngine {
     let sv = this.serving[s];
     const ex = sv && sv.get(peer);
     if (ex) { ex.untilAt = now + 90; return true; }
-    if (!sv) sv = this.serving[s] = new Map();
     let ch = this.chosen[s];
-    if (ch && ch.has(peer)) { sv.set(peer, { startedAt: now, untilAt: now + 90 }); return true; }
+    if (ch && ch.has(peer)) { (sv || (this.serving[s] = new Map())).set(peer, { startedAt: now, untilAt: now + 90 }); return true; }
     if (chosenN >= 2 || active >= 2) return false;
+    if (!sv) sv = this.serving[s] = new Map();
     if (active === 1 && !allowSecondNow) {
       // Give the primary server a 6 s head start, so most catch-ups finish from one peer.
       for (const [name, r] of sv) {
@@ -603,7 +604,9 @@ class AbstractEngine {
     if (!fu || !fu.size) return;
     let fired = 0;
     const m1 = this.h1[s], m2 = this.h2[s];
-    for (const [peer, f] of Array.from(fu)) {
+    // Iterating the Map directly is safe: entries are only deleted, or re-set for the current peer with a later
+    // due time (a re-added entry is visited again and skipped).
+    for (const [peer, f] of fu) {
       if (now < f.due) continue;
       const rec = this._peek(s, peer);
       if (!rec || rec.off > now) { fu.delete(peer); continue; }
