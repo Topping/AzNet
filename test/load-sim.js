@@ -20,6 +20,7 @@ const harness = require('./harness-env');
 const { SCENARIOS } = require('./loadsim/scenarios');
 const { buildWorld } = require('./loadsim/world');
 const { Partition, DT } = require('./loadsim/partition');
+const { buildResult } = require('./loadsim/report');
 
 const LUA_SOURCES = harness.AZNET_FILES.map(f => ({ name: '@AzNet/' + f, code: harness.readAddonFile(f) }));
 
@@ -87,17 +88,15 @@ function mergeAdditive(dst, src) {
   for (const k of Object.keys(src)) {
     const v = src[k];
     if (typeof v === 'number') dst[k] = (dst[k] || 0) + v;
-    else if (ArrayBuffer.isView(v)) { const d = dst[k]; for (let i = 0; i < v.length; i++) d[i] += v[i]; }
+    else if (ArrayBuffer.isView(v)) {
+      if (!dst[k]) dst[k] = new v.constructor(v.length);
+      const d = dst[k];
+      for (let i = 0; i < v.length; i++) d[i] += v[i];
+    }
     else if (Array.isArray(v)) { if (!dst[k]) dst[k] = []; for (let i = 0; i < v.length; i++) dst[k].push(v[i]); }
     else if (v && typeof v === 'object') { if (!dst[k]) dst[k] = {}; mergeAdditive(dst[k], v); }
   }
   return dst;
-}
-
-function maxOf(arr) {
-  let m = 0;
-  for (let i = 0; i < arr.length; i++) if (arr[i] > m) m = arr[i];
-  return m;
 }
 
 // The Lua code of one scheduled user action. Returns '' when the action cannot run (nothing to reply to).
@@ -235,37 +234,22 @@ async function runScenario(cfg, runOpts = {}) {
     }
     const fins = await Promise.all(parts.map(p => p.finish(publishedIds)));
     fin = fins[0];
-    for (let i = 1; i < fins.length; i++) {
-      mergeAdditive(fin.metrics, fins[i].metrics);
-      fin.present += fins[i].present;
-      if (fin.luaProfile) fin.luaProfile.push(...fins[i].luaProfile);
-    }
+    for (let i = 1; i < fins.length; i++) mergeAdditive(fin, fins[i]);
   } finally {
     await Promise.all(parts.map(p => p.close()));
   }
-  const m = fin.metrics;
-  const totalPossible = numPlayers * publishedIds.length;
-
+  const result = buildResult({
+    cfg, opts, world, raw: fin, publishedIds,
+    steadyWindowSec: Math.min(Number(runOpts.steadyWindow) || 30, Math.ceil(durationSec)),
+    timelineEverySec: Number(runOpts.timelineEvery) || 5,
+  });
   return {
     runtime: opts.runtime,
     workers: partCount,
     rng: opts.rng,
+    crypto: opts.crypto,
     luaProfile: fin.luaProfile ? aggregateLuaProfile(fin.luaProfile, Number(opts.luaProfile) || 1000) : undefined,
-    label,
-    numPlayers,
-    durationSec,
-    avgClientTxBps: m.txBytes / durationSec / numPlayers,
-    maxClientTxBps: maxOf(m.nodeSecTxBytes),
-    maxClientRxBps: maxOf(m.nodeSecRxBytes),
-    maxClientRxPps: maxOf(m.nodeSecRxPkts),
-    avgServerDeliveriesPerSec: m.serverDeliveries / durationSec,
-    peakServerDeliveriesPerSec: maxOf(m.secDeliveries),
-    avgServerBytesPerSec: m.serverDeliveredBytes / durationSec,
-    txPackets: m.txPackets,
-    serverDeliveries: m.serverDeliveries,
-    byTagTx: m.byTagTx,
-    byChanDeliveries: m.byChanDeliveries,
-    convergencePct: totalPossible > 0 ? (fin.present / totalPossible) * 100 : 100,
+    ...result,
   };
 }
 
@@ -278,6 +262,7 @@ async function runScenario(cfg, runOpts = {}) {
 //   node test/load-sim.js --out results.json   write the JSON result array there instead
 //   node test/load-sim.js --json               print the JSON result array on stdout (human log goes to stderr;
 //                                              no file is written unless --out is also given)
+//   node test/load-sim.js --steady-window S    length of the steady-state window at the end of the run (default 30)
 //   node test/load-sim.js --lua-profile[=N]    sample the addon's Lua every N VM instructions (default 1000)
 //   node test/load-sim.js --rng per-vm|shared  per-vm (default): every client has its own math.random stream seeded
 //                                              from (--seed, player index). shared: the pre-phase-2 behaviour -
@@ -289,7 +274,7 @@ async function runScenario(cfg, runOpts = {}) {
 // ---------------------------------------------------------------------------------------------
 function parseArgs(argv) {
   const opts = { tiers: null, seed: null, duration: null, out: null, json: false, help: false, luaProfile: 0,
-                 runtime: 'auto', rng: 'per-vm', workers: 1 };
+                 runtime: 'auto', rng: 'per-vm', workers: 1, steadyWindow: 30 };
   const need = (i, flag) => {
     if (i >= argv.length) throw new Error(`${flag} needs a value`);
     return argv[i];
@@ -316,6 +301,9 @@ function parseArgs(argv) {
     } else if (a === '--workers') {
       opts.workers = Number(val());
       if (!Number.isInteger(opts.workers) || opts.workers < 1) throw new Error('--workers expects an integer >= 1');
+    } else if (a === '--steady-window') {
+      opts.steadyWindow = Number(val());
+      if (!(opts.steadyWindow > 0)) throw new Error('--steady-window expects seconds > 0');
     } else if (a === '--rng') {
       opts.rng = val();
       if (!['per-vm', 'shared'].includes(opts.rng)) throw new Error('--rng expects per-vm or shared');
@@ -333,7 +321,7 @@ function parseArgs(argv) {
 }
 
 const USAGE = 'usage: node test/load-sim.js [--tier 20,80,200,500] [--seed N] [--duration S] [--out file] [--json]\n' +
-              '                             [--rng per-vm|shared] [--runtime auto|wasmoon|fengari] [--workers N] [--lua-profile[=N]]';
+              '                             [--rng per-vm|shared] [--runtime auto|wasmoon|fengari] [--workers N] [--steady-window S] [--lua-profile[=N]]';
 
 function selectScenarios(opts) {
   let list = SCENARIOS;
@@ -351,6 +339,36 @@ function selectScenarios(opts) {
   });
 }
 
+function printDetails(r, log) {
+  const c = r.convergence, f = r.frames, pc = r.perClient, ss = r.steadyState, cj = r.coldJoiners;
+  const n = (x, d = 1) => (x === null || x === undefined ? 'n/a' : Number(x).toFixed(d));
+  log(`  Converged   : posts ${n(c.postsPct)}% | replies ${n(c.repliesPct)}% | votes ${n(c.votesPct)}% | certs ${n(c.certsPct)}% (authors' certs ${n(c.authorCertsPct)}%) | all envelopes ${n(c.allEnvelopesPct)}%`);
+  log(`                items: ${c.items.posts} posts, ${c.items.replies} replies, ${c.items.votes} votes, ${c.items.certs} certs | players holding everything: ${n(c.playersWithEverythingPct)}%`);
+  log(`  Digest      : ${c.digest.allEqual ? 'ALL online peers share one digest' : `${c.digest.distinct} distinct digests, largest group ${n(c.digest.largestGroupPct)}% of peers`}`);
+  const types = Object.keys(f.byType).sort((a, b) => f.byType[b].txBytes - f.byType[a].txBytes);
+  log('  By type     : type            txPkts     txBytes  deliveries  delivBytes');
+  for (const t of types) {
+    const v = f.byType[t];
+    log(`                ${t.padEnd(12)} ${String(v.txPkts).padStart(9)} ${String(v.txBytes).padStart(11)} ${String(v.deliveries).padStart(11)} ${String(v.deliveredBytes).padStart(11)}`);
+  }
+  log('  By channel  : ' + Object.keys(f.byChannel).map(k => `${k} tx ${f.byChannel[k].txPkts} pkts/${f.byChannel[k].txBytes} B -> ${f.byChannel[k].deliveries} deliveries`).join(' | '));
+  log('  Whisper mix : ' + (Object.keys(r.whisper.byType).map(k => `${k}=${r.whisper.byType[k].txPkts}`).join(' ') || 'none') +
+      ` | to offline players: ${r.whisper.toOfflinePackets} pkts (${r.whisper.toOfflineBytes} B)`);
+  const und = Object.keys(r.undelivered).map(k => `${k}=${r.undelivered[k]}`).join(' ');
+  log(`  Undelivered : ${und || 'none'} | unknown frame tags: ${f.unknownTagPackets}`);
+  const d = (x, unit) => `avg p50 ${x.avg.p50} p95 ${x.avg.p95} p99 ${x.avg.p99} max ${x.avg.max} | busiest second p50 ${x.peak1s.p50} p95 ${x.peak1s.p95} p99 ${x.peak1s.p99} max ${x.peak1s.max} ${unit}`;
+  log(`  Per client  : TX ${d(pc.txBytesPerSec, 'B/s')}`);
+  log(`                TX ${d(pc.txMsgsPerSec, 'msg/s')}`);
+  log(`                RX ${d(pc.rxBytesPerSec, 'B/s')}`);
+  log(`                RX ${d(pc.rxMsgsPerSec, 'msg/s')}`);
+  log(`  Throttle    : ${r.throttle.throttlesHit} sends over the modelled server limit (${r.throttle.model}) on ${r.throttle.clientsThrottled} clients, worst client ${r.throttle.worstClientHits}${r.throttle.enforced ? ' [enforced]' : ' [observed only]'}`);
+  const reach = (x) => `50% in p50 ${n(x.to50pct.p50)}s | 90% in p50 ${n(x.to90pct.p50)}s (${x.to90pct.reached}/${x.total}) | 100% in p50 ${n(x.to100pct.p50)}s max ${n(x.to100pct.max)}s (${x.to100pct.reached}/${x.total} reached everyone)`;
+  log(`  Propagation : posts reach ${reach(r.propagation.posts)}`);
+  log(`  Cold joiners: ${cj.count} (${cj.nothingToCatchUp} joined before anything existed) | caught up with everything in p50 ${n(cj.catchUpAllSec.p50)}s p95 ${n(cj.catchUpAllSec.p95)}s max ${n(cj.catchUpAllSec.max)}s (${cj.catchUpAllSec.n} did, ${cj.neverCaughtUpAll} never) | posts only p50 ${n(cj.catchUpPostsSec.p50)}s (${cj.neverCaughtUpPosts} never)`);
+  log(`  Steady state: last ${ss.windowSec}s${ss.overlapsActivity ? ' (OVERLAPS scheduled activity)' : ''}: ${n(ss.avgClientTxBps, 2)} B/s and ${n(ss.avgClientTxMsgsPerSec, 3)} msg/s per client (p95 ${ss.perClientTxBps.p95} B/s) | ${n(ss.serverDeliveriesPerSec)} deliveries/s | ` +
+      Object.keys(ss.byType).map(k => `${k} ${ss.byType[k].txBytesPerSec} B/s`).join(', '));
+}
+
 function printHuman(r, log) {
   log(`\n=== ${r.label} [sim=${r.durationSec}s in ${r.wallSec}s wall] ===`);
   log(`  Client TX   : avg ${r.avgClientTxBps.toFixed(1)} B/s | PEAK single-client ${r.maxClientTxBps.toFixed(0)} B/s`);
@@ -359,6 +377,7 @@ function printHuman(r, log) {
   log(`  Frame Mix   : B=${r.byTagTx.B} S=${r.byTagTx.S} W=${r.byTagTx.W} K=${r.byTagTx.K} E=${r.byTagTx.E} C=${r.byTagTx.C}`);
   log(`  Fanout Chans: GUILD=${r.byChanDeliveries.GUILD} YELL=${r.byChanDeliveries.YELL} WHISPER=${r.byChanDeliveries.WHISPER} BNET=${r.byChanDeliveries.BNET}`);
   log(`  Convergence : ${r.convergencePct.toFixed(1)}% of all posts reached all ${r.numPlayers} players across both factions`);
+  printDetails(r, log);
   if (r.luaProfile) {
     log(`  Lua profile : ${r.luaProfile.samples} samples (1 per ${r.luaProfile.everyInstructions} VM instructions; C-function time is not counted)`);
     log('      incl%   self%  function');
@@ -382,7 +401,8 @@ async function main(argv) {
   for (const sc of scenarios) {
     const t0 = Date.now();
     const cpu0 = process.cpuUsage();
-    const r = await runScenario(sc, { luaProfile: opts.luaProfile, runtime: opts.runtime, rng: opts.rng, workers: opts.workers });
+    const r = await runScenario(sc, { luaProfile: opts.luaProfile, runtime: opts.runtime, rng: opts.rng, workers: opts.workers,
+                                         steadyWindow: opts.steadyWindow });
     r.wallSec = ((Date.now() - t0) / 1000).toFixed(1);
     const cpu = process.cpuUsage(cpu0);
     r.seed = sc.seed || 42;

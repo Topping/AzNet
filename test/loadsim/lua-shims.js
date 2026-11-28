@@ -158,4 +158,35 @@ function luaProfiler(everyInstructions) {
       `;
 }
 
-module.exports = { preamble, FAST_CRYPTO, luaProfiler };
+// Observation hooks on the addon's public event bus (A.On): report every envelope a client accepts.
+// Listeners run after the store was updated; they read fields only.
+const ARRIVE_HOOKS = `
+      local arrive = __hostArrive
+      AzNet.On("post", function(e) arrive("P", e.id, e.ts) end)
+      AzNet.On("reply", function(e) arrive("R", e.id, e.ts) end)
+      AzNet.On("vote", function(e) arrive("V", e.id, e.ts) end)
+      AzNet.On("delete", function(e) arrive("D", e.id, e.ts) end)
+    `;
+
+// End-of-run dump of a client's store: line 1 = digest, then "kind TAB id TAB ts TAB author:kid" per envelope
+// and "K TAB author:kid" per cert.
+const FINAL_STATE = `
+      local rdb = AzNet.RealmDB()
+      local TAB, NL = string.char(9), string.char(10)
+      local out = { (AzNet.Store.Digest()) }
+      for id, e in pairs(rdb.envs) do
+        out[#out + 1] = e.kind .. TAB .. id .. TAB .. string.format("%d", e.ts) .. TAB .. e.author .. ":" .. e.kid
+      end
+      for ck in pairs(rdb.certs) do out[#out + 1] = "K" .. TAB .. ck end
+      return table.concat(out, NL)
+    `;
+
+// The addon's own counters (Wire.stats, Store.stats) as "name=value,..." for summing across clients.
+const ADDON_STATS = `
+      local out = {}
+      for k, v in pairs(AzNet.Wire.stats) do if type(v) == "number" then out[#out + 1] = k .. "=" .. string.format("%d", v) end end
+      for k, v in pairs(AzNet.Store.stats) do if type(v) == "number" then out[#out + 1] = "store_" .. k .. "=" .. string.format("%d", v) end end
+      return table.concat(out, ",")
+    `;
+
+module.exports = { preamble, FAST_CRYPTO, luaProfiler, ARRIVE_HOOKS, FINAL_STATE, ADDON_STATS };

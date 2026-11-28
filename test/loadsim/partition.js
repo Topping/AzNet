@@ -60,6 +60,46 @@ function hasZeroBits(hash, bits) {
   return true;
 }
 
+// Model of the game server's per-prefix addon-message throttle (retail since 10.2.7 and current Classic
+// clients): every client may burst `burst` messages per prefix and regains `perSec` per second; a send beyond
+// that fails with Enum.SendAddonMessageResult.AddonMessageThrottle (3). Battle.net game data is not covered.
+// By default the simulator only COUNTS the sends that would have been refused (throttlesHit); with
+// enforceThrottle it also refuses them, as the server would. The constants are the publicly documented
+// values, not measured against a live realm by this harness.
+const THROTTLE = { burst: 10, perSec: 1, description: '10-message burst, +1 message/s per client per prefix (non-BNet addon messages)' };
+
+// Frame type of a wire frame (Uint8Array): first tab-separated field, envelopes split by kind.
+const TAB = 9;
+function frameType(text) {
+  const c = text[0];
+  if (text[1] === TAB) {
+    if (c === 69) return 'E:' + String.fromCharCode(text[2]);            // E \t kind \t ...
+    if (c === 66 || c === 83 || c === 87 || c === 75) return String.fromCharCode(c); // B S W K
+    if (c === 67) {                                                      // C \t msgId \t idx \t tot \t slice
+      const len = text.length;
+      let i = 2;
+      while (i < len && text[i] !== TAB) i++;
+      const idxStart = i + 1;
+      let j = idxStart;
+      while (j < len && text[j] !== TAB) j++;
+      if (!(j === idxStart + 1 && text[idxStart] === 49)) return 'C:cont'; // idx != "1"
+      let k = j + 1;
+      while (k < len && text[k] !== TAB) k++;
+      const s = k + 1;
+      if (s >= len) return 'C:first(?)';
+      if (text[s] === 69 && text[s + 1] === TAB) return 'C:first(E:' + String.fromCharCode(text[s + 2]) + ')';
+      return 'C:first(' + String.fromCharCode(text[s]) + ')';
+    }
+  }
+  return '?' + (c >= 33 && c < 127 ? String.fromCharCode(c) : '0x' + (c === undefined ? '' : c.toString(16)));
+}
+
+function bump(obj, key, field, by) {
+  let o = obj[key];
+  if (!o) o = obj[key] = { txPkts: 0, txBytes: 0, deliveries: 0, deliveredBytes: 0 };
+  o[field] += by;
+}
+
 class Partition {
   // opts: { rt, sources, rng: 'shared'|'per-vm', crypto: 'fast', luaProfile, partIndex, partCount }
   constructor(cfg, opts) {
@@ -90,7 +130,24 @@ class Partition {
       nodeSecTxBytes: new Float64Array(n * secs),
       nodeSecRxBytes: new Float64Array(n * secs),
       nodeSecRxPkts: new Float64Array(n * secs),
+      nodeSecTxPkts: new Float64Array(n * secs),
+      secTxPkts: new Float64Array(secs),
+      secTxBytes: new Float64Array(secs),
+      secDeliveredBytes: new Float64Array(secs),
+      secTypeTxPkts: {},   // frame type -> Float64Array(secs)
+      secTypeTxBytes: {},
+      // breakdowns: { txPkts, txBytes, deliveries, deliveredBytes }
+      byType: {}, byChan: {}, byChanType: {},
+      unknownTagPackets: 0,
+      // sends that reached no recipient, by reason (still counted as TX: the client did send them)
+      undelivered: {}, undeliveredBytes: {}, whisperOfflineByType: {},
+      // modelled server-side addon-message throttle (see THROTTLE)
+      throttlesHit: 0,
+      nodeThrottled: new Float64Array(n),
     };
+    this.arrivals = []; // flat [playerIdx, simTime, kind, id, ts, ...] from the accept hooks
+    this.throttleTokens = new Float64Array(n).fill(THROTTLE.burst);
+    this.throttleAt = new Float64Array(n).fill(this.simTime);
 
     this.guildBuckets = new Map();
     this.zoneBuckets = new Map();
@@ -131,6 +188,8 @@ class Partition {
       GetTime(p, a) { a.retNum(self.simTime); },
       GetServerTime(p, a) { a.retInt(Math.floor(self.simTime) + 1700000000); },
       __hostRand(p, a) { a.retNum(p.rng()); },
+      // accept hook (A.On post/reply/vote/delete): kind, envelope id, ts
+      __hostArrive(p, a) { self.arrivals.push(p.idx, self.simTime, a.str(1), a.str(2), a.num(3)); },
 
       __hostSendAddon(p, a) { self.sendAddon(p, a); },
       BNSendGameData(p, a) { self.sendBNet(p, a); },
@@ -221,6 +280,7 @@ class Partition {
           vm.exec(src.code, src.name);
         }
       }
+      vm.exec(lualib.ARRIVE_HOOKS, '=hooks');
       if (opts.luaProfile) vm.exec(lualib.luaProfiler(opts.luaProfile), '=luaprof');
       if (p.online) vm.exec('__fire("PLAYER_LOGIN")');
     }
@@ -231,6 +291,58 @@ class Partition {
   // underlying ArrayBuffer of a view.
   compact(u8) {
     return (this.partCount > 1 && u8.byteLength !== u8.buffer.byteLength) ? u8.slice() : u8;
+  }
+
+  // TX accounting shared by both send paths; returns the frame type.
+  countTx(p, chan, text, si) {
+    const m = this.m;
+    const bytes = text.length;
+    m.txPackets++;
+    m.txBytes += bytes;
+    m.byChanTx[chan] = (m.byChanTx[chan] || 0) + 1;
+    const tag = String.fromCharCode(text[0]);
+    if (m.byTagTx[tag] !== undefined) m.byTagTx[tag]++;
+    const row = p.idx * this.secs + si;
+    m.nodeSecTxBytes[row] += bytes;
+    m.nodeSecTxPkts[row]++;
+    m.secTxPkts[si]++;
+    m.secTxBytes[si] += bytes;
+    const type = frameType(text);
+    if (type.charCodeAt(0) === 63) m.unknownTagPackets++;
+    bump(m.byType, type, 'txPkts', 1);
+    bump(m.byType, type, 'txBytes', bytes);
+    bump(m.byChan, chan, 'txPkts', 1);
+    bump(m.byChan, chan, 'txBytes', bytes);
+    const ct = chan + '/' + type;
+    bump(m.byChanType, ct, 'txPkts', 1);
+    bump(m.byChanType, ct, 'txBytes', bytes);
+    let series = m.secTypeTxPkts[type];
+    if (!series) {
+      series = m.secTypeTxPkts[type] = new Float64Array(this.secs);
+      m.secTypeTxBytes[type] = new Float64Array(this.secs);
+    }
+    series[si]++;
+    m.secTypeTxBytes[type][si] += bytes;
+    return type;
+  }
+
+  countDelivered(chan, type, bytes, nr, si) {
+    const m = this.m;
+    m.secDeliveredBytes[si] += bytes * nr;
+    bump(m.byType, type, 'deliveries', nr);
+    bump(m.byType, type, 'deliveredBytes', bytes * nr);
+    bump(m.byChan, chan, 'deliveries', nr);
+    bump(m.byChan, chan, 'deliveredBytes', bytes * nr);
+    const ct = chan + '/' + type;
+    bump(m.byChanType, ct, 'deliveries', nr);
+    bump(m.byChanType, ct, 'deliveredBytes', bytes * nr);
+  }
+
+  undelivered(a, reason, type, bytes) {
+    const m = this.m;
+    m.undelivered[reason] = (m.undelivered[reason] || 0) + 1;
+    m.undeliveredBytes[reason] = (m.undeliveredBytes[reason] || 0) + bytes;
+    return a.retInt(9);
   }
 
   enqueue(r, pkt) {
@@ -248,26 +360,43 @@ class Partition {
     const m = this.m;
     const bytes = text.length;
     const si = Math.floor(this.simTime) - this.startSec;
-    m.txPackets++;
-    m.txBytes += bytes;
-    m.byChanTx[chatType] = (m.byChanTx[chatType] || 0) + 1;
-    const tag = String.fromCharCode(text[0]);
-    if (m.byTagTx[tag] !== undefined) m.byTagTx[tag]++;
-    m.nodeSecTxBytes[p.idx * this.secs + si] += bytes;
+
+    // Server-side throttle model: observe (and count) only - the send still goes through.
+    const now = this.simTime;
+    let tokens = Math.min(THROTTLE.burst, this.throttleTokens[p.idx] + (now - this.throttleAt[p.idx]) * THROTTLE.perSec);
+    this.throttleAt[p.idx] = now;
+    if (tokens >= 1) {
+      tokens -= 1;
+    } else {
+      m.throttlesHit++;
+      m.nodeThrottled[p.idx]++;
+    }
+    this.throttleTokens[p.idx] = tokens;
+
+    const type = this.countTx(p, chatType, text, si);
 
     let recipients = [];
     if (chatType === 'GUILD') {
-      if (!p.guild) return a.retInt(9);
+      if (!p.guild) return this.undelivered(a, 'noGuild', type, bytes);
       recipients = this.guildBuckets.get(p.guild) || [];
     } else if (chatType === 'YELL') {
       recipients = this.zoneBuckets.get(`${p.faction}:${p.zone}`) || [];
     } else if (chatType === 'PARTY' || chatType === 'RAID') {
-      if (!p.party) return a.retInt(9);
+      if (!p.party) return this.undelivered(a, 'noParty', type, bytes);
       recipients = this.world.parties.get(p.party).filter(x => x.online);
     } else if (chatType === 'WHISPER') {
       const dest = this.world.byName.get(target.replace(/-.*$/, ''));
-      if (!dest || !dest.online || dest.faction !== p.faction) return a.retInt(9);
+      if (!dest) return this.undelivered(a, 'whisperUnknownTarget', type, bytes);
+      if (!dest.online) {
+        m.whisperOfflineByType[type] = (m.whisperOfflineByType[type] || 0) + 1;
+        return this.undelivered(a, 'whisperOffline', type, bytes);
+      }
+      if (dest.faction !== p.faction) return this.undelivered(a, 'whisperCrossFaction', type, bytes);
       recipients = [dest];
+    } else {
+      // a chat type the harness does not route (reported, so a fidelity gap is visible instead of silent)
+      m.undelivered['unrouted:' + chatType] = (m.undelivered['unrouted:' + chatType] || 0) + 1;
+      m.undeliveredBytes['unrouted:' + chatType] = (m.undeliveredBytes['unrouted:' + chatType] || 0) + bytes;
     }
 
     const nr = recipients.length;
@@ -276,6 +405,7 @@ class Partition {
       m.serverDeliveredBytes += bytes * nr;
       m.byChanDeliveries[chatType] = (m.byChanDeliveries[chatType] || 0) + nr;
       m.secDeliveries[si] += nr;
+      this.countDelivered(chatType, type, bytes, nr, si);
       const pkt = { bn: false, prefix: this.compact(prefix), text: this.compact(text), chan: this.chanToBytes(chatType), from: p.idx, ord: this.curOrd };
       for (let i = 0; i < nr; i++) {
         const r = recipients[i];
@@ -300,12 +430,8 @@ class Partition {
     const m = this.m;
     const bytes = text.length;
     const si = Math.floor(this.simTime) - this.startSec;
-    m.txPackets++;
-    m.txBytes += bytes;
-    m.byChanTx.BNET++;
-    const tag = String.fromCharCode(text[0]);
-    if (m.byTagTx[tag] !== undefined) m.byTagTx[tag]++;
-    m.nodeSecTxBytes[p.idx * this.secs + si] += bytes;
+    const type = this.countTx(p, 'BNET', text, si);
+    this.countDelivered('BNET', type, bytes, 1, si);
     m.serverDeliveries++;
     m.serverDeliveredBytes += bytes;
     m.byChanDeliveries.BNET++;
@@ -400,7 +526,19 @@ class Partition {
         luaProfile.push(p.vm.exec('return __luaprofDump()'));
       }
     }
-    return { metrics: this.m, present, luaProfile };
+    // Final store of every owned client that ever logged in, read straight from the saved variables
+    // (digest, envelope ids with kind / ts / author key, cert keys) + the addon's own counters.
+    const finalStates = [];
+    const luaStats = {};
+    for (const p of this.owned) {
+      if (!p.online) continue;
+      finalStates.push({ idx: p.idx, text: p.vm.exec(lualib.FINAL_STATE) });
+      for (const kv of p.vm.exec(lualib.ADDON_STATS).split(',')) {
+        const [k, v] = kv.split('=');
+        if (k) luaStats[k] = (luaStats[k] || 0) + Number(v);
+      }
+    }
+    return { metrics: this.m, present, luaProfile, finalStates, arrivals: this.arrivals, luaStats, throttleModel: THROTTLE.description };
   }
 }
 
