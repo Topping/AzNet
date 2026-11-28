@@ -115,6 +115,10 @@ class AbstractEngine {
     this.contacts = new Array(n).fill(null);
     this.slots = new Array(n).fill(null);
     this.pendCert = new Array(n).fill(null);
+    this.gone = new Array(n).fill(null);     // slot -> Set of superseded vote versions (held, not in the store)
+    this.rej = new Array(n).fill(null);      // slot -> Map item -> expiry: the negative cache
+    this.voteOlder = []; this.voteNewer = []; // item -> previous / next version of the same vote slot, or -1
+    this.voteSlot = new Map();               // voter * 2^20 + target item -> newest version
     this.pend = [];
     this.notFound = [];
     this.nameLen = new Uint8Array(world.N);
@@ -129,7 +133,7 @@ class AbstractEngine {
     this.buckets = Array.from({ length: this.ticksEvery }, () => []);
     this.bucketOf = new Int32Array(n).fill(-1); this.bucketPos = new Int32Array(n);
     this.stepIdx = 0;
-    this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, bloomFalsePositives: 0, dropped: 0, throttled: 0,
+    this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, rejectedCached: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, bloomFalsePositives: 0, dropped: 0, throttled: 0,
       sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sReciprocalTried: 0, sReciprocalSent: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
     this.warnedCap = false;
   }
@@ -420,12 +424,11 @@ class AbstractEngine {
     if (hasHint) { rec.sd1 = d1; rec.sd2 = d2; rec.hasSd = true; }
     const sl = this.slots[s];
     if (sl) sl.delete(peer);
-    const m = this.m, W = m.W, base = s * W;
-    const snap = m.hold.slice(base, base + W);
+    const { snap, n } = this._snapshot(s, now);
     this.st.sSent++;
     return this._toPeer(s, p, peer, {
       tag: TAG.S, len: this.cal.S, kT: K_SYNC, kR: peer, snap,
-      d1: this.h1[s], d2: this.h2[s], cnt: this.envCount[s], n: this.envCount[s], at: now,
+      d1: this.h1[s], d2: this.h2[s], cnt: this.envCount[s], n, at: now,
     }, PRI_LOW);
   }
 
@@ -527,7 +530,7 @@ class AbstractEngine {
           if (pc && pc.has(e.a)) {
             const list = pc.get(e.a);
             pc.delete(e.a);
-            for (const item of list) this.m.itemRx(this.m.itemCls[item], this._store(rs, r, item, chan, now, sp) ? 1 : 2, this.itemLen[item], chan);
+            for (const item of list) this.m.itemRx(this.m.itemCls[item], this._store(rs, r, item, chan, now, sp, false), this.itemLen[item], chan);
           }
         }
         return;
@@ -541,6 +544,7 @@ class AbstractEngine {
         // broadcast peers.)
         if (!rec) rec = this._peek(rs, sp);
         if (rec) this._notePeerCert(rec, author);
+        if (this._rejHas(rs, item, now)) { this.st.rejectedCached++; this.m.itemRx(this.m.itemCls[item], 2, e.len, chan); return; }
         if (!this.m.hasCert(r, author)) {
           let pc = this.pendCert[rs];
           if (!pc) pc = this.pendCert[rs] = new Map();
@@ -552,8 +556,15 @@ class AbstractEngine {
           this._toPeer(rs, r, sp, { tag: TAG.W, len: this.cal.W, reqCert: author, reqItem: -1 }, PRI_NORMAL);
           return;
         }
-        if (this.m.has(r, item)) { this.st.duplicate++; this.m.itemRx(this.m.itemCls[item], 0, e.len, chan); return; }
-        this.m.itemRx(this.m.itemCls[item], this._store(rs, r, item, chan, now, sp) ? 1 : 2, e.len, chan);
+        if (this.m.has(r, item)) {
+          this.st.duplicate++;
+          if (this.gone[rs] && this.gone[rs].has(item)) this._rejRemember(rs, item, now);   // an older version of a vote we hold
+          this.m.itemRx(this.m.itemCls[item], 0, e.len, chan);
+          return;
+        }
+        const res = this._store(rs, r, item, chan, now, sp, true);
+        this.m.itemRx(this.m.itemCls[item], res, e.len, chan);
+        if (res !== 1) return;
         const root = this.itemRoot[item];
         if (root >= 0 && !this.m.has(r, root)) {
           this._toPeer(rs, r, sp, { tag: TAG.W, len: this.cal.W + 2, reqCert: -1, reqItem: root }, PRI_NORMAL);
@@ -562,12 +573,12 @@ class AbstractEngine {
     }
   }
 
-  // Store's per-author quota: a node keeps at most 20 envelopes' worth of posts/replies from an author
-  // it has never heard directly (80 once the key is direct-verified). Votes are always accepted.
+  // Store's per-author quota: a node keeps at most 20 posts + replies from an author it has never heard
+  // directly (80 once the key is direct-verified). Votes are neither limited nor counted (a97039b).
   _overQuota(r, rs, item, sp) {
     const it = this.m.items[item];
     if (it.kind === 'V') return false;
-    const list = this.authorItems.get(it.author);
+    const list = this.authorItems.get(it.author);     // posts + replies only
     if (!list || list.length <= this.QUOTA_UNVERIFIED) return false;
     let held = 0;
     for (let k = 0; k < list.length; k++) if (this.m.has(r, list[k])) held++;
@@ -583,21 +594,85 @@ class AbstractEngine {
     return false;
   }
 
-  // Store.IngestEnvelope success path + the dirty-bridge relay arming in Sync's E handler.
-  _store(rs, r, item, chan, now, sp) {
-    if (this._overQuota(r, rs, item, sp)) { this.st.rejectedQuota++; return false; }
-    if (!this.m.gain(r, item, now)) { this.st.duplicate++; return false; }
+  // ---------------------------------------------------------- store state
+  // In the store = held (metrics bit set) and not superseded by a newer version of the same vote.
+  _inStore(rs, r, item) { return this.m.has(r, item) === 1 && !(this.gone[rs] && this.gone[rs].has(item)); }
+
+  // A vote keeps its slot id when the voter changes it; the store holds one version per slot (4509b34).
+  // Returns true if a newer version of `item` is in the store.
+  _newerVoteHeld(rs, r, item) {
+    for (let v = this.voteNewer[item]; v >= 0; v = this.voteNewer[v]) if (this._inStore(rs, r, v)) return true;
+    return false;
+  }
+  // Drop older versions of vote `item` from the store and the digest (the metrics bit stays set).
+  _dropOlderVotes(rs, r, item) {
+    for (let v = this.voteOlder[item]; v >= 0; v = this.voteOlder[v]) {
+      if (!this._inStore(rs, r, v)) continue;
+      (this.gone[rs] || (this.gone[rs] = new Set())).add(v);
+      this._mixItem(rs, v, -1);
+      this.envCount[rs]--;
+    }
+  }
+
+  // Store's negative cache (a97039b): refused item versions, 512 per node, 1 h, per session. Advertised in
+  // our Bloom summary as if held, so peers stop offering them.
+  _rejRemember(rs, item, now) {
+    let c = this.rej[rs];
+    if (!c) c = this.rej[rs] = new Map();
+    if (!c.has(item) && c.size >= 512) {
+      let soonK = -1, soonAt = Infinity;
+      for (const [k, exp] of c) { if (exp <= now) c.delete(k); else if (exp < soonAt) { soonK = k; soonAt = exp; } }
+      if (c.size >= 512 && soonK >= 0) c.delete(soonK);
+    }
+    c.set(item, now + 3600);
+  }
+  _rejHas(rs, item, now) {
+    const c = this.rej[rs];
+    if (!c) return false;
+    const exp = c.get(item);
+    if (exp === undefined) return false;
+    if (exp <= now) { c.delete(item); return false; }
+    return true;
+  }
+
+  // Store.IngestEnvelope after the cert check, plus (relay=true: Sync's E handler, not the pending-cert flush,
+  // which calls Store.IngestEnvelope directly) the dirty-bridge relay arming.
+  // Returns 1 = stored, 0 = duplicate (an older version of a vote we hold), 2 = refused.
+  _store(rs, r, item, chan, now, sp, relay) {
+    if (this.voteNewer[item] >= 0 && this._newerVoteHeld(rs, r, item)) { this.st.duplicate++; this._rejRemember(rs, item, now); return 0; }
+    if (this._overQuota(r, rs, item, sp)) { this.st.rejectedQuota++; this._rejRemember(rs, item, now); return 2; }
+    if (!this.m.gain(r, item, now)) { this.st.duplicate++; return 0; }
     this._mixItem(rs, item);
     this.envCount[rs]++;
+    if (this.voteOlder[item] >= 0) this._dropOlderVotes(rs, r, item);
     this.st.accepted++;
-    if (this.dirtyAt[rs] === this.dirtyAt[rs]) return true;
+    if (!relay || this.dirtyAt[rs] === this.dirtyAt[rs]) return 1;
     const w = this.world;
     const hasBridge = w.guild[r] >= 0 || w.bnetFriends[r].length > 0 || this._onlineCharFriends(r).length > 0;
-    if (!hasBridge) return true;
+    if (!hasBridge) return 1;
     const wait = this.m.items[item].kind === 'V' ? 12 + this._rnd(rs) * 8 : 2.5 + this._rnd(rs) * 2.5;
     this.dirtyAt[rs] = Math.max(now + wait, this.lastDirtySent[rs] + 12);
     this.dirtyFrom[rs] = chan;
-    return true;
+    return 1;
+  }
+
+  // What our Bloom summary covers: the store (minus superseded votes) plus the live negative cache.
+  // Returns the snapshot words and how many keys went into the filter.
+  _snapshot(s, now) {
+    const m = this.m, W = m.W, base = s * W;
+    const snap = m.hold.slice(base, base + W);
+    let n = this.envCount[s];
+    const g = this.gone[s];
+    if (g) for (const it of g) snap[it >>> 5] &= ~(1 << (it & 31));
+    const c = this.rej[s];
+    if (c) {
+      for (const [it, exp] of c) {
+        if (exp <= now) { c.delete(it); continue; }
+        const wi = it >>> 5, bit = 1 << (it & 31);
+        if (!(snap[wi] & bit)) { snap[wi] |= bit; n++; }
+      }
+    }
+    return { snap, n };
   }
 
   // Store.MissingForBloom(bf, 24) + the enqueue loop in Sync's S handler.
@@ -607,6 +682,7 @@ class AbstractEngine {
     const items = m.items;
     const cands = [];
     let fpItems = null;
+    const gone = this.gone[rs];
     for (let k = 0; k < W; k++) {
       let word = m.hold[base + k] & ~(k < snap.length ? snap[k] : 0);
       while (word) {
@@ -614,6 +690,7 @@ class AbstractEngine {
         word &= word - 1;
         const item = (k << 5) + b;
         if (m.itemCls[item] === 3) continue;                 // cert-tracking pseudo items
+        if (gone && gone.has(item)) continue;              // superseded vote version
         if (this._rnd(rs) < fp) { this.st.bloomFalsePositives++; (fpItems || (fpItems = [])).push(item); continue; }
         cands.push(item);
       }
@@ -735,12 +812,21 @@ class AbstractEngine {
     const item = this.m.newItem(a.kind, author, t);
     this.itemLen[item] = this._payloadLen(a, author);
     this.itemRoot[item] = a.kind === 'R' ? target : -1;
-    let list = this.authorItems.get(author);
-    if (!list) { list = []; this.authorItems.set(author, list); }
+    if (a.kind !== 'V') {
+      let list = this.authorItems.get(author);
+      if (!list) { list = []; this.authorItems.set(author, list); }
+      list.push(item);
+    }
     let all = this.authorAll.get(author);
     if (!all) { all = []; this.authorAll.set(author, all); }
     all.push(item);
-    list.push(item);
+    this.voteOlder[item] = -1; this.voteNewer[item] = -1;
+    if (a.kind === 'V' && target >= 0) {
+      // A changed vote is a new version (new item) of the same slot (voter, target).
+      const key = author * 1048576 + target, prev = this.voteSlot.get(key);
+      if (prev !== undefined) { this.voteOlder[item] = prev; this.voteNewer[prev] = item; }
+      this.voteSlot.set(key, item);
+    }
     if (!this.warnedCap && item > 1400) {
       this.warnedCap = true;
       process.stderr.write('\n[abstract] warning: >1400 items in play; Store GC/eviction (MAX_ENVS=1500) is not modelled.\n');
@@ -777,6 +863,7 @@ class AbstractEngine {
     const s = this.world.slot[actor];
     const item = this._newItem(a, actor, target, t);
     this.m.gain(actor, item, t);
+    if (this.voteOlder[item] >= 0) this._dropOlderVotes(s, actor, item);
     this._mixItem(s, item);
     this.envCount[s]++;
     this.m.trackCert(actor, t);
@@ -790,7 +877,7 @@ class AbstractEngine {
     const s = this.world.slot[i];
     // Fresh Lua session: queues, timers and per-session memos reset; the peer table (SavedVariables) survives.
     this.q[s] = null; this.qn[s] = 0; this.qk[s] = null; this.qk2[s] = null;
-    this.slots[s] = null; this.pendCert[s] = null;
+    this.slots[s] = null; this.pendCert[s] = null; this.rej[s] = null;
     this.tokens[s] = this.BURST; this.tokLast[s] = NaN;
     this.certGuild[s] = this.certGroup[s] = -1e9;
     this.dirtyAt[s] = NaN; this.lastDirtySent[s] = -999; this.lastProbe[s] = -999;
