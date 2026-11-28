@@ -213,7 +213,7 @@ function W.Flush(now)
                     bucket.tokens = 0
                     return
                 end
-                -- Permanent channel failure (e.g. not in guild/party or indoor YELL restriction): drop entry cleanly
+                -- Permanent channel failure (e.g. not in guild/party): drop entry cleanly
                 if head.key then queuedByKey[head.key] = nil end
                 remove(q, 1)
             else

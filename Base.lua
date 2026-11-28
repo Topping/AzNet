@@ -111,7 +111,7 @@ function A.DB()
     end
     if type(db.cfg) ~= "table" then db.cfg = {} end
     if db.cfg.enabled == nil then db.cfg.enabled = true end
-    if db.cfg.yellBeacons == nil then db.cfg.yellBeacons = true end
+    db.cfg.yellBeacons = nil  -- removed option: SAY/YELL addon messages are InvalidChatType on the target client
     if db.cfg.whisperSync == nil then db.cfg.whisperSync = true end
     if db.cfg.friendBridge == nil then db.cfg.friendBridge = true end
     if type(db.identity) ~= "table" then db.identity = {} end

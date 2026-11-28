@@ -39,7 +39,7 @@ function createWorld() {
       node.exec = exec;
       node.json = (expr) => JSON.parse(exec(`return __json(${expr})`));
 
-      // Standard SendAddonMessage: strictly enforces SAME-FACTION barrier on WHISPER and YELL!
+      // Standard SendAddonMessage: strictly enforces SAME-FACTION barrier on WHISPER (YELL/SAY are refused)!
       lua.lua_pushcfunction(L, (Ls) => {
         const prefix = lua.lua_tojsstring(Ls, 1);
         const text = lua.lua_tojsstring(Ls, 2);
@@ -54,12 +54,10 @@ function createWorld() {
               p.exec(`__fire("CHAT_MSG_ADDON", ${JSON.stringify(prefix)}, ${JSON.stringify(text)}, "GUILD", ${JSON.stringify(sender)})`);
             }
           }
-        } else if (chatType === 'YELL') {
-          for (const p of nodes.values()) {
-            if (p.online && p.faction === node.faction && p.zone === node.zone) {
-              p.exec(`__fire("CHAT_MSG_ADDON", ${JSON.stringify(prefix)}, ${JSON.stringify(text)}, "YELL", ${JSON.stringify(sender)})`);
-            }
-          }
+        } else if (chatType === 'YELL' || chatType === 'SAY') {
+          // Target client: SAY/YELL addon messages are InvalidChatType (4) and reach nobody.
+          lua.lua_pushinteger(Ls, 4);
+          return 1;
         } else if (chatType === 'WHISPER') {
           const dest = nodes.get(target.replace(/-.*$/, ''));
           if (!dest || !dest.online || dest.faction !== node.faction) {
@@ -246,7 +244,7 @@ test('Battle.net cross-faction bridge (Alliance <-> Horde) + Character Friends c
   const bob   = world.addPlayer('Bob',   { faction: 'Alliance', guild: 'SilverHand', zone: 'Ironforge' });
   const brann = world.addPlayer('Brann', { faction: 'Alliance', guild: 'Explorers',  zone: 'Winterspring' });
 
-  // Horde cluster: Guild C ("Warsong") in Orgrimmar (strictly air-gapped from Alliance WHISPER & YELL!)
+  // Horde cluster: Guild C ("Warsong") in Orgrimmar (strictly air-gapped from Alliance WHISPER!)
   const thrall  = world.addPlayer('Thrall',  { faction: 'Horde', guild: 'Warsong', zone: 'Orgrimmar' });
   const garrosh = world.addPlayer('Garrosh', { faction: 'Horde', guild: 'Warsong', zone: 'ThunderBluff' });
 

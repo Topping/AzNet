@@ -3,10 +3,11 @@
 --  Slotted Anti-Implosion Gossip, Battle.net / Friend Bridges, and Public SDK.
 --
 --  Crowd-Safety Mechanisms (prevents O(N^2) server load in Mega-Guilds & Cities):
---    1. Trickle Beacon Suppression: Hearing a matching-digest beacon on GUILD,
---       PARTY/RAID, or YELL pushes our own beacon timer forward with jitter so
---       a 200-player guild or crowded Auction House collectively emits ~1 beacon
---       per 90s total instead of 200 beacons!
+--    1. Trickle Beacon Suppression: Hearing a matching-digest beacon on GUILD or
+--       PARTY/RAID pushes our own beacon timer forward with jitter so a
+--       200-player guild collectively emits ~1 beacon per interval instead of 200.
+--       (There is no proximity transport: SAY/YELL addon messages return
+--       InvalidChatType on the target client.)
 --    2. Slotted Probabilistic Sync Election: When a broadcast beacon has a
 --       digest mismatch in a crowd of M peers, each listener volunteers with
 --       probability ~min(1, 2.5 / M) after a random backoff (0.8..9s), preventing
@@ -26,7 +27,6 @@ local sub, find, gmatch, format = string.sub, string.find, string.gmatch, string
 local concat, sort = table.concat, table.sort
 
 Y.BEACON_GUILD_SEC = 120
-Y.BEACON_YELL_SEC = 90
 Y.BEACON_FRIENDS_SEC = 180
 Y.SYNC_PEER_COOLDOWN = 45
 Y.PEER_ONLINE_TTL = 600
@@ -35,7 +35,6 @@ Y.MAX_PEERS = 120
 local state = {
     nextGuildBeacon = nil,
     nextGroupBeacon = nil,
-    nextYellBeacon = nil,
     nextFriendsBeacon = nil,
     lastWhisperProbe = -999,
     dirtyBridgeAt = nil,
@@ -45,7 +44,7 @@ local state = {
     peerSyncDigest = {},      -- peer -> last digest synced
     certSentAt = {},          -- destKey -> monoTime (avoids redundant K cert spam)
     chanPeers = {             -- chan -> { [peer] = lastMonoAt } for live crowd-size estimation!
-        GUILD = {}, PARTY = {}, RAID = {}, INSTANCE_CHAT = {}, YELL = {},
+        GUILD = {}, PARTY = {}, RAID = {}, INSTANCE_CHAT = {},
     },
     slottedSync = {},         -- targetPeer -> { dueAt, digest, chan }
     pendingWhispers = {},     -- shortName -> monoTime (for suppressing ERR_CHAT_PLAYER_NOT_FOUND_S)
@@ -325,13 +324,6 @@ local function isInGuild()
     return ok and g and true or false
 end
 
-local function canYellBeacon()
-    if not A.DB().cfg.yellBeacons or A.InLockdown() then return false end
-    local okI, inInst = A.Quiet("IsInInstance", IsInInstance)
-    if okI and inInst then return false end
-    return true
-end
-
 function Y.BroadcastEnvelope(env, cert, priority)
     priority = priority or Wire.PRI_NORMAL
     local eLine = Wire.EncodeEnvelope(env)
@@ -351,7 +343,6 @@ function Y.BroadcastEnvelope(env, cert, priority)
     if isInGuild() then pushTo("GUILD", nil, 600) end
     local grp = activeGroupChannel()
     if grp then pushTo(grp, nil, 600) end
-    if canYellBeacon() then pushTo("YELL", nil, 180) end
 
     -- Bridge across factions via up to 2 online Battle.net friends
     local bnetNotified = {}
@@ -478,7 +469,6 @@ function Y.SyncNow()
     if isInGuild() then Wire.Enqueue(b, "GUILD", nil, Wire.PRI_NORMAL, "BEACON") end
     local grp = activeGroupChannel()
     if grp then Wire.Enqueue(b, grp, nil, Wire.PRI_NORMAL, "BEACON") end
-    if canYellBeacon() then Wire.Enqueue(b, "YELL", nil, Wire.PRI_NORMAL, "BEACON") end
     Y.BeaconFriends(3)
     local peers = Y.Peers()
     local myDigest = Store.Digest()
@@ -507,8 +497,6 @@ end
 local function suppressChannelTimer(chan, mNow)
     if chan == "GUILD" then
         state.nextGuildBeacon = max(state.nextGuildBeacon or 0, mNow + jitter(Y.BEACON_GUILD_SEC * 0.85, Y.BEACON_GUILD_SEC * 0.65))
-    elseif chan == "YELL" then
-        state.nextYellBeacon = max(state.nextYellBeacon or 0, mNow + jitter(Y.BEACON_YELL_SEC * 0.85, Y.BEACON_YELL_SEC * 0.65))
     elseif chan == "PARTY" or chan == "RAID" or chan == "INSTANCE_CHAT" then
         state.nextGroupBeacon = max(state.nextGroupBeacon or 0, mNow + jitter(Y.BEACON_GUILD_SEC * 0.85, Y.BEACON_GUILD_SEC * 0.65))
     end
@@ -549,7 +537,7 @@ local function handlePayload(line, chan, sender)
         else
             -- Broadcast channel with `crowd` peers: prevent all `crowd` listeners from whispering `sender` at once!
             -- Also mildly push back our own broadcast beacon so 50 peers don't beacon simultaneously.
-            suppressChannelTimer(chan, mNow * 1.0 - Y.BEACON_YELL_SEC * 0.5)
+            suppressChannelTimer(chan, mNow - 45)
             local volunteerTarget = (myCount >= peerCount) and 2.2 or 1.2
             local prob = min(1.0, volunteerTarget / max(1, crowd))
             if random() <= prob and not state.slottedSync[sender] then
@@ -677,7 +665,6 @@ function Y.Tick(mNow)
 
     if not state.nextGuildBeacon then state.nextGuildBeacon = mNow + jitter(4.0, 18.0) end
     if not state.nextGroupBeacon then state.nextGroupBeacon = mNow + jitter(5.0, 15.0) end
-    if not state.nextYellBeacon then state.nextYellBeacon = mNow + jitter(6.0, 24.0) end
     if not state.nextFriendsBeacon then state.nextFriendsBeacon = mNow + jitter(3.0, 12.0) end
 
     -- Drain slotted responder elections (max 2 sync initiations per tick!)
@@ -707,18 +694,12 @@ function Y.Tick(mNow)
         Wire.Enqueue(Y.MakeBeacon(), grp, nil, Wire.PRI_LOW, "BEACON")
     end
 
-    if canYellBeacon() and mNow >= state.nextYellBeacon then
-        local yCrowd = crowdSize("YELL", mNow)
-        state.nextYellBeacon = mNow + jitter(Y.BEACON_YELL_SEC, min(180, yCrowd * 2.5))
-        Wire.Enqueue(Y.MakeBeacon(), "YELL", nil, Wire.PRI_LOW, "BEACON")
-    end
-
     if A.DB().cfg.friendBridge and mNow >= state.nextFriendsBeacon then
         state.nextFriendsBeacon = mNow + jitter(Y.BEACON_FRIENDS_SEC, 60)
         Y.BeaconFriends(2)
     end
 
-    -- Scoped Cross-Bridge Relay: forward new state only onto OTHER pipes (with probabilistic election if arriving from GUILD/YELL!)
+    -- Scoped Cross-Bridge Relay: forward new state only onto OTHER pipes (with probabilistic election if arriving from a broadcast channel)
     if state.dirtyBridgeAt and mNow >= state.dirtyBridgeAt then
         local fromChan = state.dirtyFromChan
         state.dirtyBridgeAt = nil
@@ -910,7 +891,6 @@ if driver then
             end
             local mNow = A.MonoTime()
             state.nextGuildBeacon = mNow + jitter(4.0, 16.0)
-            state.nextYellBeacon = mNow + jitter(6.0, 20.0)
             state.nextFriendsBeacon = mNow + jitter(3.0, 10.0)
         elseif event == "CHAT_MSG_ADDON" then
             Wire.ReceiveFrame(a1, a2, a3, a4)

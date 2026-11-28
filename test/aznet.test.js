@@ -83,11 +83,9 @@ function createMeshBus() {
             }
           }
         } else if (chatType === 'YELL' || chatType === 'SAY') {
-          for (const peer of nodes.values()) {
-            if (peer.online && peer.zone === node.zone) {
-              peer.deliverAddon(prefix, text, 'YELL', fullSender);
-            }
-          }
+          // Target client: SAY/YELL addon messages are InvalidChatType (4) and reach nobody.
+          lua.lua_pushinteger(Lstate, 4);
+          return 1;
         } else if (chatType === 'PARTY' || chatType === 'RAID') {
           for (const peer of nodes.values()) {
             if (peer.online && peer.party && peer.party === node.party) {
@@ -237,7 +235,7 @@ test('1. SHA-256 matches Node.js OpenSSL FIPS vectors & Schnorr signs/verifies a
 
 test('2. Store-and-Forward Multi-Hop Mesh: Offline author posts survive & sync via relay peer + chunking', () => {
   const bus = createMeshBus();
-  const alice = bus.addNode('Alice', { zone: 'Stormwind', guild: null });
+  const alice = bus.addNode('Alice', { zone: 'Stormwind', guild: 'Explorers' });
   const bob = bus.addNode('Bob', { zone: 'Stormwind', guild: 'Explorers' });
   const carol = bus.addNode('Carol', { zone: 'Tanaris', guild: 'Explorers' });
   carol.online = false; // Carol is completely offline when Alice posts!
@@ -265,13 +263,13 @@ test('2. Store-and-Forward Multi-Hop Mesh: Offline author posts survive & sync v
     return p.id
   `);
 
-  // Flush wire queues so Bob (standing in Stormwind YELL range) receives all chunks + certs from Alice
+  // Flush wire queues so Bob (Alice's guildmate) receives all chunks + certs from Alice over GUILD
   bus.tickAll(20, 0.25);
 
   const bobThread = bob.json(`AzNet.GetThread(${JSON.stringify(postId)})`);
-  assert.ok(bobThread.post, 'Bob received chunked post over YELL');
+  assert.ok(bobThread.post, 'Bob received chunked post over GUILD');
   assert.equal(bobThread.post.title, 'BRD Full Emperor Run Tonight @ 20:00 ST');
-  assert.equal(bobThread.post.verified, true, 'Bob verified Alice directly via YELL');
+  assert.equal(bobThread.post.verified, true, 'Bob verified Alice directly via GUILD');
   assert.equal(bobThread.comments.length, 1);
 
   // Now ALICE LOGS OFF! Carol logs in out in Tanaris (different zone, shares Guild with Bob).

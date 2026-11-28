@@ -27,7 +27,7 @@ All frames are `<= 250` bytes, tab-delimited, printable ASCII (URL-safe Base64 `
 
 | Frame | Format | Purpose |
 | :--- | :--- | :--- |
-| `B` | `B \t ver \t kid \t topDigest \t count \t maxTs64 \t pub` | Live presence beacon (`GUILD`, `PARTY`/`RAID`, city `YELL`, `BNET`, `C_FriendList` `WHISPER`) + rolling store digest |
+| `B` | `B \t ver \t kid \t topDigest \t count \t maxTs64 \t pub` | Live presence beacon (`GUILD`, `PARTY`/`RAID`, `BNET`, `C_FriendList` `WHISPER`) + rolling store digest |
 | `S` | `S \t topDigest \t salt:bloom1024_b64` | 3-hash 1,024-bit Bloom filter anti-entropy summary over `BNET` / `WHISPER` |
 | `W` | `W \t id1,id2,...` | Pull request for missing root envelopes or `K_<kid>` certs |
 | `K` | `K \t author \t kid \t ts64 \t pub \t sig` | Self-signed public-key certificate |

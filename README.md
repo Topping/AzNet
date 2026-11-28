@@ -5,7 +5,7 @@
 ## Highlights
 
 * **Open-Source-Safe Cryptography:** Every player can read addon Lua source code, so shared secrets offer zero security. AzNet implements pure-Lua **FIPS 180-4 SHA-256**, **189-bit Schnorr digital signatures** (with deterministic RFC-6979 nonces and subgroup validation), server-authenticated `TRUST_DIRECT` key pinning, and **6-bit Hashcash Proof-of-Work** stamps.
-* **Cross-Faction & Cross-Guild Mesh Discovery:** Automatically discovers and bridges peers via `GUILD`, `PARTY`/`RAID`, proximity city `YELL` beacons, Character Friends (`C_FriendList`), and **Battle.net (`BNSendGameData`)** — allowing even a single cross-faction Battle.net friendship to bridge Alliance and Horde meshes.
+* **Cross-Faction & Cross-Guild Mesh Discovery:** Automatically discovers and bridges peers via `GUILD`, `PARTY`/`RAID`, Character Friends (`C_FriendList`), and **Battle.net (`BNSendGameData`)** — allowing even a single cross-faction Battle.net friendship to bridge Alliance and Horde meshes.
 * **Store-and-Forward Bloom Gossip:** Online players' `SavedVariables` act as seeds for offline authors' posts using 1,024-bit salted Bloom-filter summaries (`0` packets exchanged when digests already match).
 * **Zero Combat Overhead & Disconnect-Safe Rate Limiting:** 3-priority `600 B/s` token bucket, automatic multi-packet chunking, echo cancellation, `2.0 ms/frame` verification budgeting, `issecretvalue` guards, and full pause during `InCombatLockdown()`.
 

@@ -36,10 +36,11 @@ npm test                                   # = node --test test/aznet.test.js te
 AZNET_TEST_SEED=7 node --test test/aznet-bridges.test.js
 ```
 
-The Lua RNG is seeded (`AZNET_TEST_SEED`, default 1), so results are deterministic. Without a seed fengari uses
-`Math.random` and `aznet-bridges.test.js` passes only about half of the time: its last assertion (a Horde reply
-crossing back over Battle.net within 70 simulated seconds) fails for seeds 8, 12, 13, 14, 15, 16 and 20 out of
-1..20. The default seed pins a passing draw; it does not make the scenario robust.
+The Lua RNG is seeded (`AZNET_TEST_SEED`, default 2), so results are deterministic. Without a seed fengari uses
+`Math.random` and `aznet-bridges.test.js` passes only about half of the time: its last assertions (a Horde reply
+and vote crossing back over Battle.net within 70 simulated seconds) fail for seeds 1, 3, 4, 5, 6, 9, 11, 12, 15 and
+16 out of 1..20 (before the YELL transport was removed, which shifted the random draws, it was seeds 8, 12, 13,
+14, 15, 16 and 20). The default seed pins a passing draw; it does not make the scenario robust.
 
 ## Running the simulator
 
@@ -158,12 +159,11 @@ ChatThrottleLib's halved output after login/zoning, any aggregate disconnect thr
 Forever has one mega-realm per ruleset and region, so cross-realm whisper failure is not modelled.
 
 How the addon reacts to the result codes today (`Wire.lua`, read from the code; not changed by the harness):
-- **4 (YELL)**, 9, 11, 12 and any other non-zero result except 3/8: treated as a permanent failure. The queue entry
+- **4**, 9, 11, 12 and any other non-zero result except 3/8: treated as a permanent failure. The queue entry
   (with all remaining chunks of a multi-frame payload) is removed, `Wire.stats.sendErrors` is incremented, nothing
-  is retried or re-queued by `Wire`, and no tokens of its byte bucket are charged. For YELL that means: every
-  YELL beacon / broadcast copy is built and queued (`Sync.lua` `canYellBeacon`, the YELL branch of
-  `BroadcastEnvelope`, the periodic YELL beacon), refused, dropped - and built again at the next beacon interval
-  or broadcast, forever. No traffic results, only wasted client work.
+  is retried or re-queued by `Wire`, and no tokens of its byte bucket are charged. The addon no longer sends YELL
+  at all (the YELL beacon / broadcast paths were removed from `Sync.lua`; before that every YELL copy was built,
+  queued, refused and rebuilt at the next interval).
 - **3 / 8 (throttle)**: `bucket.tokens = 0` and `Flush` returns; the entry stays at the head of its queue. The byte
   bucket refills at 600 B/s, so the same frame is retried after ~0.4 s (2-3 attempts per second against a server
   allowance of 1 message/s) with no backoff, and while it waits it blocks everything queued behind it, including

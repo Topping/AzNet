@@ -34,7 +34,7 @@ flowchart TD
 
     subgraph WoW["Layer 0 — WoW Client Sandbox"]
         SV["SavedVariables (AzNetDB Distributed Persistence)"]
-        Chans["SendAddonMessage (GUILD, PARTY, YELL, WHISPER)"]
+        Chans["SendAddonMessage (GUILD, PARTY/RAID, WHISPER)"]
         BNet["BNSendGameData & C_FriendList (Cross-Faction & Cross-Guild Bridges)"]
     end
 
@@ -58,13 +58,15 @@ flowchart TD
 
 ## 2. Physical Transport & Peer Discovery ("Sneakernet Mesh")
 
-Blizzard disabled `SendAddonMessage` on custom global chat channels (`CHANNEL`) to prevent hidden mega-channels. AzNet combines **six legal client pipes** into a self-healing, cross-faction mesh:
+Blizzard disabled `SendAddonMessage` on custom global chat channels (`CHANNEL`) to prevent hidden mega-channels. AzNet combines **four legal client pipes** into a self-healing, cross-faction mesh:
 
-1. **Proximity "AirDrop" Beacons (`YELL`):** Whenever two AzNet players pass within yell range (~60–100 yards) at an Auction House, bank, inn, or zeppelin dock, periodic 80-byte `B` beacons discover them invisibly and record them in [Sync.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/AzNet/Sync.lua)'s peer routing table.
-2. **Social Bridges (`GUILD` & `PARTY`/`RAID`):** Guilds and dungeon groups bridge players across continents automatically.
-3. **Character Friends List (`C_FriendList` -> `WHISPER`):** `C_FriendList.GetFriendInfoByIndex` exposes exact live `connected` status, letting AzNet link separate guilds across distant zones on login with zero offline guesswork.
-4. **Battle.net Cross-Faction "Undersea Cable" (`BNSendGameData` & `BN_CHAT_MSG_ADDON`):** Battle.net WoW friends playing on the same realm communicate over `BNSendGameData` (supporting 1,000-byte unfragmented frames and authenticating `senderGameAccountID` via `C_BattleNet.GetGameAccountInfoByID`). Because Battle.net ignores WoW's faction chat barrier, **a single cross-faction Battle.net friendship bridges the Alliance and Horde meshes together**.
-5. **Long-Haul Unicast Gossip (`WHISPER` / `BNET`):** Once two peers have discovered each other, [Sync.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/AzNet/Sync.lua) automatically prefers `BNET` when available (cross-faction safe) and falls back to `WHISPER`.
+1. **Social Bridges (`GUILD` & `PARTY`/`RAID`):** Guilds and dungeon groups bridge players across continents automatically.
+2. **Character Friends List (`C_FriendList` -> `WHISPER`):** `C_FriendList.GetFriendInfoByIndex` exposes exact live `connected` status, letting AzNet link separate guilds across distant zones on login with zero offline guesswork.
+3. **Battle.net Cross-Faction "Undersea Cable" (`BNSendGameData` & `BN_CHAT_MSG_ADDON`):** Battle.net WoW friends playing on the same realm communicate over `BNSendGameData` (supporting 1,000-byte unfragmented frames and authenticating `senderGameAccountID` via `C_BattleNet.GetGameAccountInfoByID`). Because Battle.net ignores WoW's faction chat barrier, **a single cross-faction Battle.net friendship bridges the Alliance and Horde meshes together**.
+4. **Long-Haul Unicast Gossip (`WHISPER` / `BNET`):** Once two peers have discovered each other, [Sync.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/AzNet/Sync.lua) automatically prefers `BNET` when available (cross-faction safe) and falls back to `WHISPER`.
+
+> [!NOTE]
+> **No proximity transport.** `SAY`/`YELL` addon messages are not a legal pipe on the target client (World of Warcraft Forever, retail 12.x API): `C_ChatInfo.SendAddonMessage(..., "YELL")` returns `Enum.SendAddonMessageResult.InvalidChatType` and reaches nobody (verified in game). AzNet therefore has no "nearby players" discovery; strangers are bridged only through guilds, groups, friends and Battle.net.
 
 > [!TIP]
 > **Suppressing Offline Whisper Spam:** Whispering a saved peer who has logged off normally triggers WoW's `"No player named 'X' is currently playing"` chat error. [Sync.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/AzNet/Sync.lua#L43-L68) registers a short-lived `CHAT_MSG_SYSTEM` filter scoped strictly to pending AzNet probes, intercepts that line, and marks the peer offline for 30 minutes without touching the player's chat window.
@@ -77,12 +79,12 @@ Because there is no central server, **online players' `SavedVariables` act as di
 
 ```mermaid
 sequenceDiagram
-    participant A as "Alice (Stormwind)"
+    participant A as "Alice (Stormwind, Guild)"
     participant B as "Bob (Stormwind -> Guild)"
     participant C as "Carol (Offline -> Tanaris)"
 
-    Note over A,B: Alice publishes a Scroll in Stormwind
-    A->>B: K (Alice Cert) + E (Signed Post, YELL)
+    Note over A,B: Alice publishes a Scroll to her guild
+    A->>B: K (Alice Cert) + E (Signed Post, GUILD)
     Note over B: Verifies Schnorr sig + PoW, pins Alice as TRUST_DIRECT
     Note over A: Alice logs off
 
@@ -165,7 +167,7 @@ flowchart LR
 ```
 
 * **Zero-Pipe Tab Framing:** Fields are separated by `\t` (ASCII 9); binary values use URL-safe Base64 (`A-Za-z0-9-_`), and English/WoW prose compresses common words (`" Stormwind"`, `" looking "`, `" guild "`, `" dungeon"`, etc.) into 2-byte `~<code>` tokens while escaping `|`, `\n`, and `\t`. Most votes, certs, comments, and short posts fit inside **a single `<= 250`-byte packet**.
-* **Echo Suppression:** If Node B has an item queued in its `LOW` gossip outbox for `GUILD` or `YELL` and hears Node C broadcast that same item ID first, Node B cancels its duplicate transmission immediately ([Wire.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/AzNet/Wire.lua#L118-L132)).
+* **Echo Suppression:** If Node B has an item queued in its `LOW` gossip outbox for `GUILD` or `PARTY`/`RAID` and hears Node C broadcast that same item ID first, Node B cancels its duplicate transmission immediately ([Wire.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/AzNet/Wire.lua#L118-L132)).
 * **Frame-Time Budgeter:** Inbound bursts exceeding `2.0 ms` of verification work in a single render frame spill into a deferred queue and drain smoothly across subsequent frames, preventing FPS micro-stutters in crowded cities.
 
 ---
