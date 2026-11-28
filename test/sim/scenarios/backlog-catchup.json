@@ -1,0 +1,27 @@
+{
+  "name": "backlog-catchup",
+  "description": "An established mesh with 40 posts of history; 20% of adopters log in cold mid-run and must pull the backlog through Bloom sync (24 items per round).",
+  "players": 150,
+  "duration": 900,
+  "guilds": {
+    "maxSize": 60
+  },
+  "sessions": {
+    "initialOnline": 0.9,
+    "coldJoin": {
+      "share": 0.2,
+      "window": [
+        0.1,
+        0.5
+      ]
+    }
+  },
+  "activity": {
+    "posts": 6,
+    "votesPerPost": 5,
+    "preseed": {
+      "posts": 40,
+      "votesPerPost": 2
+    }
+  }
+}

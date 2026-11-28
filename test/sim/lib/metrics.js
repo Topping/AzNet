@@ -48,8 +48,8 @@ class Metrics {
     this.q99 = new Float32Array(256).fill(NaN);
     this.W = 4;                     // 32-bit words per node
     this.hold = new Uint32Array(nAd * this.W);
-    this.certs = new Array(nAd);    // slot -> Set(author player id); includes own cert
-    for (let s = 0; s < nAd; s++) this.certs[s] = new Set([world.adPlayer[s]]);
+    this.certs = new Array(nAd);    // slot -> Map(author player id -> time learned); includes own cert
+    for (let s = 0; s < nAd; s++) this.certs[s] = new Map([[world.adPlayer[s], -Infinity]]);
     this.certItem = new Map();      // author player -> item idx (tracked certs only)
     this.classCount = [0, 0, 0, 0];
     this.classHeldOnline = [0, 0, 0, 0];
@@ -177,7 +177,7 @@ class Metrics {
   gainCert(player, author, t) {
     const set = this.certs[this.world.slot[player]];
     if (set.has(author)) return false;
-    set.add(author);
+    set.set(author, t);
     const item = this.certItem.get(author);
     if (item !== undefined) this.gain(player, item, t);
     return true;

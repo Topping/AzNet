@@ -79,23 +79,38 @@ class World {
     // Guilds: heavy-tailed sizes, each confined to one (realm, faction).
     const G = sc.guilds;
     this.guilds = [];
-    const fixed = Array.isArray(G.fixed) ? G.fixed.slice() : null;
-    for (let r = 0; r < R; r++) {
-      for (let f = 0; f < 2; f++) {
-        const pool = shuffle(pools[r][f].slice(), rng);
-        let quota = fixed ? pool.length : Math.round(pool.length * G.guildedShare);
-        let p = 0;
-        while (quota > 0 && p < pool.length) {
-          let size;
-          if (fixed) { if (!fixed.length) break; size = fixed.shift(); }
-          else size = powerLawInt(rng, Math.max(1, G.minSize), Math.max(G.minSize, G.maxSize), G.sizeAlpha);
-          size = Math.min(size, quota, pool.length - p);
-          if (size <= 0) break;
-          const gid = this.guilds.length;
-          const members = new Int32Array(size);
-          for (let k = 0; k < size; k++) { members[k] = pool[p + k]; this.guild[pool[p + k]] = gid; }
-          this.guilds.push({ id: gid, realm: r, faction: f, members });
-          p += size; quota -= size;
+    const addGuild = (r, f, ids) => {
+      const gid = this.guilds.length;
+      const members = Int32Array.from(ids);
+      for (let k = 0; k < members.length; k++) this.guild[members[k]] = gid;
+      this.guilds.push({ id: gid, realm: r, faction: f, members });
+    };
+    const shuffled = [];
+    for (let r = 0; r < R; r++) shuffled.push([shuffle(pools[r][0].slice(), rng), shuffle(pools[r][1].slice(), rng)]);
+    if (Array.isArray(G.fixed)) {
+      // Explicit sizes: numbers are dealt round-robin over non-empty (realm, faction) pools,
+      // { size, realm, faction } pins a guild. Players left over stay unguilded.
+      const order = [];
+      for (let r = 0; r < R; r++) for (let f = 0; f < 2; f++) if (shuffled[r][f].length) order.push([r, f]);
+      const used = shuffled.map(() => [0, 0]);
+      G.fixed.forEach((entry, k) => {
+        const [r, f] = typeof entry === 'object' ? [entry.realm || 0, entry.faction || 0] : order[k % order.length];
+        const want = typeof entry === 'object' ? entry.size : entry;
+        const pool = shuffled[r][f], p = used[r][f];
+        const size = Math.min(want, pool.length - p);
+        if (size > 0) { addGuild(r, f, pool.slice(p, p + size)); used[r][f] = p + size; }
+      });
+    } else {
+      for (let r = 0; r < R; r++) {
+        for (let f = 0; f < 2; f++) {
+          const pool = shuffled[r][f];
+          let quota = Math.round(pool.length * G.guildedShare), p = 0;
+          while (quota > 0 && p < pool.length) {
+            const size = Math.min(powerLawInt(rng, Math.max(1, G.minSize), Math.max(G.minSize, G.maxSize), G.sizeAlpha), quota, pool.length - p);
+            if (size <= 0) break;
+            addGuild(r, f, pool.slice(p, p + size));
+            p += size; quota -= size;
+          }
         }
       }
     }

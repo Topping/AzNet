@@ -370,7 +370,7 @@ class AbstractEngine {
     this.st.sSent++;
     return this._toPeer(s, p, peer, {
       tag: TAG.S, len: this.cal.S, kT: K_SYNC, kR: peer, snap,
-      d1: this.h1[s], d2: this.h2[s], cnt: this.envCount[s], n: this.envCount[s] + m.certs[s].size,
+      d1: this.h1[s], d2: this.h2[s], cnt: this.envCount[s], n: this.envCount[s] + m.certs[s].size, at: now,
     }, PRI_LOW);
   }
 
@@ -543,7 +543,9 @@ class AbstractEngine {
     for (const item of cands) {
       const a = items[item].author;
       if (!certsSeen.includes(a)) {
-        const peerHas = peerCerts.has(a) || rng() < fp;
+        // The peer's Bloom was built when it queued the S: certs learned since are not in it.
+        const learned = peerCerts.get(a);
+        const peerHas = (learned !== undefined && learned <= e.at) || rng() < fp;
         if (!peerHas) { certsSeen.push(a); this._toPeer(rs, r, sp, this._certEntry(a), PRI_LOW); }
       }
       this._toPeer(rs, r, sp, this._envEntry(item), PRI_LOW);

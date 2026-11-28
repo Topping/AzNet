@@ -1,0 +1,42 @@
+{
+  "name": "bnet-bridge",
+  "description": "Two guilds on opposite factions with no shared channel at all; the only path between them is a handful of cross-faction Battle.net friendships.",
+  "players": 120,
+  "duration": 900,
+  "guilds": {
+    "fixed": [
+      {
+        "size": 60,
+        "realm": 0,
+        "faction": 0
+      },
+      {
+        "size": 60,
+        "realm": 0,
+        "faction": 1
+      }
+    ]
+  },
+  "friends": {
+    "meanDegree": 0
+  },
+  "bnet": {
+    "meanDegree": 0.12,
+    "degreeSigma": 0.2,
+    "inGuildShare": 0,
+    "closure": 0,
+    "crossFactionShare": 1,
+    "crossRealmShare": 0
+  },
+  "groups": {
+    "partyRatePerPlayerHour": 0.1,
+    "raidRatePerPlayerHour": 0
+  },
+  "sessions": {
+    "initialOnline": 1
+  },
+  "activity": {
+    "posts": 8,
+    "votesPerPost": 6
+  }
+}

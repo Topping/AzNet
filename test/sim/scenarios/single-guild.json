@@ -1,0 +1,29 @@
+{
+  "name": "single-guild",
+  "description": "One 60-member guild on one faction, everyone running AzNet. GUILD chat does almost all the work.",
+  "players": 60,
+  "duration": 600,
+  "realms": {
+    "allianceShare": 1
+  },
+  "guilds": {
+    "fixed": [
+      60
+    ]
+  },
+  "sessions": {
+    "initialOnline": 0.9,
+    "coldJoin": {
+      "share": 0.1,
+      "window": [
+        0.2,
+        0.6
+      ]
+    }
+  },
+  "activity": {
+    "posts": 8,
+    "repliesPerPost": 2,
+    "votesPerPost": 8
+  }
+}

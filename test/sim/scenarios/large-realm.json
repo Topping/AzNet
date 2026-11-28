@@ -1,0 +1,39 @@
+{
+  "name": "large-realm",
+  "description": "A full realm: 10,000 characters, 20% adoption, heavy-tailed guilds up to 600, session churn on a diurnal curve. Scale it with --players 100000.",
+  "players": 10000,
+  "duration": 900,
+  "engine": "abstract",
+  "adoption": {
+    "rate": 0.2,
+    "guildCorrelation": 0.6
+  },
+  "sessions": {
+    "initialOnline": 0.55,
+    "meanSessionMin": 75,
+    "diurnal": {
+      "amplitude": 0.4,
+      "startHour": 19,
+      "peakHour": 21
+    },
+    "coldJoin": {
+      "share": 0.03,
+      "window": [
+        0.1,
+        0.6
+      ]
+    }
+  },
+  "groups": {
+    "partyRatePerPlayerHour": 0.5,
+    "raidRatePerPlayerHour": 0.03
+  },
+  "activity": {
+    "posts": 40,
+    "repliesPerPost": 2,
+    "votesPerPost": 8
+  },
+  "trace": {
+    "featured": 4
+  }
+}

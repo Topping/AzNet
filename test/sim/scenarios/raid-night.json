@@ -1,0 +1,56 @@
+{
+  "name": "raid-night",
+  "description": "Three guilds form 15-25 player raids a minute in: instanced, long synchronised combat (gossip paused), RAID channel bursts between pulls.",
+  "players": 240,
+  "duration": 900,
+  "adoption": {
+    "rate": 0.8,
+    "guildCorrelation": 0.3
+  },
+  "realms": {
+    "allianceShare": 1
+  },
+  "guilds": {
+    "fixed": [
+      110,
+      70,
+      40
+    ]
+  },
+  "groups": {
+    "partyRatePerPlayerHour": 0.3,
+    "raidRatePerPlayerHour": 0,
+    "inInstanceShare": 1,
+    "scheduled": [
+      {
+        "at": [
+          40,
+          90
+        ],
+        "kind": "raid",
+        "size": [
+          15,
+          25
+        ],
+        "count": 3,
+        "guild": "top",
+        "durationMin": 60,
+        "fill": false
+      }
+    ]
+  },
+  "behaviour": {
+    "combat": {
+      "groupDuty": 0.6,
+      "raidBurstSec": 180
+    }
+  },
+  "sessions": {
+    "initialOnline": 0.9
+  },
+  "activity": {
+    "posts": 10,
+    "repliesPerPost": 2,
+    "votesPerPost": 8
+  }
+}
