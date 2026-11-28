@@ -1,0 +1,269 @@
+{
+  "name": "target budgets",
+  "kind": "target",
+  "description": "Where the protocol has to get to, derived from Blizzard's enforced limits, the community norm (ChatThrottleLib) and self-imposed shape rules. Hard gates must be zero-violation in every seed; headroom budgets are 25% of the enforced or normative limit; shape budgets bound amplification. MANY OF THESE FAIL TODAY - the pass/fail table is the work list. See test/README.md for the rationale and source of every line. Limits derived from a client limit (R1, R2, H4) are computed from the active --client-limits profile. Evaluate with: node test/run-sims.js --profile full --check test/budgets/targets.json",
+  "budgets": [
+    {
+      "id": "H1 no AddonMessageThrottle results",
+      "metric": "clientLimits.throttleResults",
+      "max": 0,
+      "hard": true,
+      "rationale": "A throttled send is refused by the client (result 3) and nothing is sent; the addon must never run into it.",
+      "source": "warcraft.wiki.gg API_C_ChatInfo.SendAddonMessage: per-prefix throttle since 10.2.7, burst 10, +1 msg/s"
+    },
+    {
+      "id": "H2 no whispers to offline targets",
+      "metric": "clientLimits.whispersToOffline",
+      "max": 0,
+      "hard": true,
+      "rationale": "Each one prints a 'player is offline' system message for the user and returns TargetOffline (12).",
+      "source": "warcraft.wiki.gg Enum.SendAddonMessageResult (TargetOffline added in 12.0.0)"
+    },
+    {
+      "id": "H2b no whispers to a peer that just went offline",
+      "metric": "micro:offline.whispersToOffline",
+      "max": 0,
+      "hard": true,
+      "rationale": "Same as H2, measured where it is most likely: a peer drops out in the middle of being caught up.",
+      "source": "micro-scenario 'offline'"
+    },
+    {
+      "id": "H3 no sends during lockdown",
+      "metric": "clientLimits.lockdownSends",
+      "max": 0,
+      "hard": true,
+      "rationale": "12.0 forbids addon comms during an encounter, an unfinished Mythic Keystone run or PvP match (result 11). Only meaningful when the run uses --lockdown.",
+      "source": "warcraft.wiki.gg C_ChatInfo.InChatMessagingLockdown, Enum.SendAddonMessageResult.AddOnMessageLockdown (12.0.0)"
+    },
+    {
+      "id": "H4 no frame over 255 bytes",
+      "metric": "clientLimits.framesOver255",
+      "max": 0,
+      "hard": true,
+      "rationale": "SendAddonMessage rejects longer messages; the limit is the active profile's maxFrameBytes (255). Battle.net game data is bound by the addon's own cap instead.",
+      "source": "warcraft.wiki.gg API_C_ChatInfo.SendAddonMessage: 255 bytes"
+    },
+    {
+      "id": "H5 posts converged",
+      "metric": "convergence.postsPct",
+      "min": 99,
+      "hard": true,
+      "rationale": "The product promise: everyone online sees every post by the end of the run.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "H5 replies converged",
+      "metric": "convergence.repliesPct",
+      "min": 99,
+      "hard": true,
+      "rationale": "As H5 posts.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "H5 votes converged",
+      "metric": "convergence.votesPct",
+      "min": 99,
+      "hard": true,
+      "rationale": "As H5 posts (newest version of every vote).",
+      "source": "self-imposed"
+    },
+    {
+      "id": "H5 certs converged",
+      "metric": "convergence.certsPct",
+      "min": 99,
+      "hard": true,
+      "rationale": "Certs are part of the digest; unless they converge the digests never match and sync never stops.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "H6 one digest in steady state",
+      "metric": "convergence.digest.largestGroupPct",
+      "min": 100,
+      "hard": true,
+      "rationale": "All online peers must end up advertising the same digest, otherwise anti-entropy keeps running forever.",
+      "source": "self-imposed (Trickle, RFC 6206: consistent state => quiet)"
+    },
+    {
+      "id": "H7 no client above 800 B in any second (incl. 40 B/msg)",
+      "metric": "clientLimits.maxClient1sBytesInclOverhead",
+      "max": 800,
+      "hard": true,
+      "rationale": "Blizzard publishes no aggregate disconnect threshold; the community norm that keeps clients safe is ChatThrottleLib: 800 B/s sustained counting 40 B overhead per message.",
+      "source": "Ace3 ChatThrottleLib (MAX_CPS = 800, MSG_OVERHEAD = 40, BURST = 4000)"
+    },
+    {
+      "id": "R1 non-whisper messages, 60 s window, p99 client",
+      "metric": "clientLimits.nonWhisperMsgsPerSecOver60s.p99",
+      "rationale": "25% of the regeneration rate of the active client-limits profile (1 msg/s -> 0.25), leaving the rest of the prefix budget as headroom.",
+      "source": "warcraft.wiki.gg: +1 message/s per prefix",
+      "maxFromProfile": {
+        "value": "throttlePerSec",
+        "factor": 0.25
+      }
+    },
+    {
+      "id": "R2 non-whisper messages in any 10 s, p99 client",
+      "metric": "clientLimits.nonWhisperMsgsIn10s.p99",
+      "rationale": "Half of the burst allowance of the active client-limits profile (10 -> 5).",
+      "source": "warcraft.wiki.gg: burst 10 per prefix",
+      "maxFromProfile": {
+        "value": "throttleBurst",
+        "factor": 0.5
+      }
+    },
+    {
+      "id": "R3 bytes per client, p99 sustained",
+      "metric": "perClient.txBytesPerSec.avg.p99",
+      "max": 200,
+      "rationale": "25% of ChatThrottleLib's 800 B/s for the heaviest client.",
+      "source": "Ace3 ChatThrottleLib MAX_CPS = 800"
+    },
+    {
+      "id": "R4 bytes per client, mean",
+      "metric": "avgClientTxBps",
+      "max": 50,
+      "rationale": "The average client should use a small fraction of the norm so that other addons keep their share.",
+      "source": "self-imposed (1/16 of ChatThrottleLib's 800 B/s)"
+    },
+    {
+      "id": "R5 whispers per client, 60 s window, p99 client",
+      "metric": "clientLimits.whisperMsgsPerSecOver60s.p99",
+      "max": 0.25,
+      "rationale": "Whispers are exempt from Blizzard's per-prefix throttle outside instances - which is exactly why they need our own cap, equal to the non-whisper one.",
+      "source": "self-imposed (mirrors R1)"
+    },
+    {
+      "id": "R6 distinct whisper targets per minute, p99 client",
+      "metric": "clientLimits.distinctWhisperTargetsPerMinute.p99",
+      "max": 6,
+      "rationale": "Invisible messages to large arbitrary groups of strangers are what Blizzard has acted against before (CHANNEL addon messages blocked in Classic 1.13.3); keep the stranger fan-out small.",
+      "source": "self-imposed; precedent: Classic 1.13.3 CHANNEL addon message block"
+    },
+    {
+      "id": "S1 per-client bytes do not grow with N",
+      "metric": "scaling:avg TX B/s per client",
+      "max": 0.15,
+      "rationale": "Per-client load must be ~flat in the number of players or the design does not scale to a realm.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "S1b per-client messages do not grow with N",
+      "metric": "scaling:avg TX msg/s per client",
+      "max": 0.15,
+      "rationale": "As S1.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "S2 post redundancy, mean",
+      "metric": "amplification.redundancy.posts.redundancyFactor.mean",
+      "max": 2,
+      "rationale": "Deliveries per recipient that needed the item; 1 is perfect, 2 allows one redundant copy for robustness.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "S2 post redundancy, p95",
+      "metric": "amplification.redundancy.posts.redundancyFactor.p95",
+      "max": 4,
+      "rationale": "Tail of S2.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "S2 reply redundancy, mean",
+      "metric": "amplification.redundancy.replies.redundancyFactor.mean",
+      "max": 2,
+      "rationale": "As S2.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "S2 reply redundancy, p95",
+      "metric": "amplification.redundancy.replies.redundancyFactor.p95",
+      "max": 4,
+      "rationale": "As S2.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "S2 vote redundancy, mean",
+      "metric": "amplification.redundancy.votes.redundancyFactor.mean",
+      "max": 2,
+      "rationale": "As S2.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "S2 vote redundancy, p95",
+      "metric": "amplification.redundancy.votes.redundancyFactor.p95",
+      "max": 4,
+      "rationale": "As S2.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "S2 cert redundancy, mean",
+      "metric": "amplification.redundancy.certs.redundancyFactor.mean",
+      "max": 2,
+      "rationale": "As S2.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "S2 cert redundancy, p95",
+      "metric": "amplification.redundancy.certs.redundancyFactor.p95",
+      "max": 4,
+      "rationale": "As S2.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "S3 duplicate-receive ratio",
+      "metric": "amplification.duplicates.duplicateRatio",
+      "max": 0.5,
+      "rationale": "At most every second item frame a client receives may be something it already has.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "S4 cold joiner served by few peers",
+      "metric": "micro:coldlogin.servedByPeers",
+      "max": 2,
+      "rationale": "One login must not make a crowd answer at once (thundering herd on the joiner and on the server).",
+      "source": "self-imposed"
+    },
+    {
+      "id": "S5 cold joiner cost per missing item",
+      "metric": "micro:coldlogin.framesPerMissingItem",
+      "max": 3,
+      "rationale": "Network-wide frames induced by one cold login, per item the joiner was missing.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "S6 one post costs <= 2 frames per online node",
+      "metric": "micro:post.framesPerOnlineNode",
+      "max": 2,
+      "rationale": "Per-event cost must be ~linear in the interested nodes with a small constant.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "S6 one reply costs <= 2 frames per online node",
+      "metric": "micro:reply.framesPerOnlineNode",
+      "max": 2,
+      "rationale": "As S6.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "S6 one vote costs <= 2 frames per online node",
+      "metric": "micro:vote.framesPerOnlineNode",
+      "max": 2,
+      "rationale": "As S6.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "S7 idle network after 10 min: frames per client per 5 min",
+      "metric": "micro:idle.after10MinFramesPerClientPer5Min",
+      "max": 1,
+      "rationale": "A converged network with no user activity should approach the Trickle floor (beacon interval backs off).",
+      "source": "RFC 6206 (Trickle); self-imposed number"
+    },
+    {
+      "id": "S7b idle traffic is non-increasing after the settle",
+      "metric": "micro:idle.after10MinTrend",
+      "max": 1,
+      "rationale": "Idle chatter must decay or stay flat, never grow.",
+      "source": "self-imposed"
+    }
+  ]
+}
