@@ -30,7 +30,7 @@ function mulberry32(seed) {
   };
 }
 
-function runScenario(cfg) {
+function runScenario(cfg, runOpts = {}) {
   const {
     label,
     numPlayers,
@@ -526,6 +526,34 @@ function runScenario(cfg) {
       }
     };
 
+    if (runOpts.luaProfile) {
+      // Sampling profiler for the addon's own Lua: a count hook every N VM instructions records the running
+      // function (self) and every distinct function on the stack (inclusive). Observes only - no RNG, no state.
+      exec(`
+        local self, incl, names = {}, {}, {}
+        __luaprof = { self = self, incl = incl, names = names, n = 0 }
+        local getinfo = debug.getinfo
+        debug.sethook(function()
+          local P = __luaprof
+          P.n = P.n + 1
+          local seen = {}
+          for lvl = 2, 16 do
+            local i = getinfo(lvl, "Sn")
+            if not i then break end
+            local k = i.short_src .. ":" .. i.linedefined
+            if not names[k] and i.name then names[k] = i.name end
+            if lvl == 2 then self[k] = (self[k] or 0) + 1 end
+            if not seen[k] then seen[k] = true; incl[k] = (incl[k] or 0) + 1 end
+          end
+        end, "", ${Number(runOpts.luaProfile) || 1000})
+        function __luaprofDump()
+          local out = { tostring(__luaprof.n) }
+          local TAB, NL = string.char(9), string.char(10)
+          for k, v in pairs(incl) do out[#out + 1] = k .. TAB .. (names[k] or "?") .. TAB .. (self[k] or 0) .. TAB .. v end
+          return table.concat(out, NL)
+        end
+      `, '=luaprof');
+    }
     if (p.online) exec(`__fire("PLAYER_LOGIN")`);
   }
 
@@ -633,7 +661,32 @@ function runScenario(cfg) {
     totalPresent += gotCount;
   }
 
+  let luaProfile;
+  if (runOpts.luaProfile) {
+    const agg = new Map();
+    let samples = 0;
+    for (const p of players) {
+      p.exec('debug.sethook()');
+      const lines = p.exec('return __luaprofDump()').split(String.fromCharCode(10));
+      samples += Number(lines[0]);
+      for (const ln of lines.slice(1)) {
+        const [k, name, self, incl] = ln.split(String.fromCharCode(9));
+        const a = agg.get(k) || { fn: k, name, self: 0, incl: 0 };
+        a.self += Number(self); a.incl += Number(incl);
+        if (a.name === '?' && name !== '?') a.name = name;
+        agg.set(k, a);
+      }
+    }
+    luaProfile = {
+      everyInstructions: Number(runOpts.luaProfile) || 1000,
+      samples,
+      functions: [...agg.values()].sort((a, b) => b.incl - a.incl).slice(0, 60)
+        .map(a => ({ fn: a.fn, name: a.name, selfPct: +(100 * a.self / samples).toFixed(2), inclPct: +(100 * a.incl / samples).toFixed(2) })),
+    };
+  }
+
   return {
+    luaProfile,
     label,
     numPlayers,
     durationSec,
@@ -721,7 +774,7 @@ const SCENARIOS = [
 //                                              no file is written unless --out is also given)
 // ---------------------------------------------------------------------------------------------
 function parseArgs(argv) {
-  const opts = { tiers: null, seed: null, duration: null, out: null, json: false, help: false };
+  const opts = { tiers: null, seed: null, duration: null, out: null, json: false, help: false, luaProfile: 0 };
   const need = (i, flag) => {
     if (i >= argv.length) throw new Error(`${flag} needs a value`);
     return argv[i];
@@ -742,6 +795,8 @@ function parseArgs(argv) {
       if (!(opts.duration > 0)) throw new Error('--duration expects seconds > 0');
     } else if (a === '--out') {
       opts.out = val();
+    } else if (a === '--lua-profile') {
+      opts.luaProfile = inline !== null ? Number(inline) : 1000;
     } else if (a === '--json') {
       opts.json = true;
     } else if (a === '--help' || a === '-h') {
@@ -779,6 +834,11 @@ function printHuman(r, log) {
   log(`  Frame Mix   : B=${r.byTagTx.B} S=${r.byTagTx.S} W=${r.byTagTx.W} K=${r.byTagTx.K} E=${r.byTagTx.E} C=${r.byTagTx.C}`);
   log(`  Fanout Chans: GUILD=${r.byChanDeliveries.GUILD} YELL=${r.byChanDeliveries.YELL} WHISPER=${r.byChanDeliveries.WHISPER} BNET=${r.byChanDeliveries.BNET}`);
   log(`  Convergence : ${r.convergencePct.toFixed(1)}% of all posts reached all ${r.numPlayers} players across both factions`);
+  if (r.luaProfile) {
+    log(`  Lua profile : ${r.luaProfile.samples} samples (1 per ${r.luaProfile.everyInstructions} VM instructions; C-function time is not counted)`);
+    log('      incl%   self%  function');
+    for (const f of r.luaProfile.functions.slice(0, 30)) log(`    ${f.inclPct.toFixed(1).padStart(7)} ${f.selfPct.toFixed(1).padStart(7)}  ${f.fn} (${f.name})`);
+  }
 }
 
 function main(argv) {
@@ -803,7 +863,7 @@ function main(argv) {
   for (const sc of scenarios) {
     const t0 = Date.now();
     const cpu0 = process.cpuUsage();
-    const r = runScenario(sc);
+    const r = runScenario(sc, { luaProfile: opts.luaProfile });
     r.wallSec = ((Date.now() - t0) / 1000).toFixed(1);
     const cpu = process.cpuUsage(cpu0);
     r.seed = sc.seed || 42;
