@@ -461,6 +461,13 @@ local function isInGuild()
     return ok and g and true or false
 end
 
+-- A guildmate heard on GUILD in the last 300 s is synced over GUILD itself: the summary is addressed to it, but
+-- the answer reaches every guildmate that lacks the same items, and echo cancellation keeps it to one copy.
+local function guildHeard(peer, mNow)
+    local at = peer and state.chanPeers.GUILD[peer]
+    return at ~= nil and (mNow - at) <= 300 and isInGuild()
+end
+
 function Y.BroadcastEnvelope(env, cert, priority)
     priority = priority or Wire.PRI_NORMAL
     local eLine = Wire.EncodeEnvelope(env)
@@ -531,10 +538,11 @@ function Y.BroadcastEnvelope(env, cert, priority)
     end
 end
 
--- S \t Q|A \t digest \t shard \t salt:bloom
+-- S \t Q|A \t digest \t shard \t salt:bloom [\t addressee]
 --   Q = request ("send me what this summary lacks, then tell me what you lack"), A = the response to a Q.
 --   shard = "<index>.<bits>": which 1/2^bits slice of SHA-256(id:ts) byte 9 this 1024-bit Bloom covers ("0.0" = all).
-function Y.MakeSummary(kind, shardIdx, shardBits)
+--   addressee: on GUILD, the one guildmate asked to answer (on GUILD); absent on WHISPER / BNET.
+function Y.MakeSummary(kind, shardIdx, shardBits, addressee)
     state.syncSaltSeq = (state.syncSaltSeq + 1) % 4096
     local salt = A.EncodeInt((A.Now() % 4096) * 64 + (state.syncSaltSeq % 64))
     local bits = floor(shardBits ~= nil and shardBits or Store.BloomShardBits(0))
@@ -542,7 +550,9 @@ function Y.MakeSummary(kind, shardIdx, shardBits)
     local idxShard = floor((shardIdx or 0) % mod)
     local bf = Store.BuildBloom(salt, idxShard, bits)
     local digest = Store.Digest()
-    return concat({ "S", kind == "A" and "A" or "Q", digest, format("%d.%d", idxShard, bits), Crypto.BloomEncode(bf) }, "\t"), idxShard, bits
+    local line = concat({ "S", kind == "A" and "A" or "Q", digest, format("%d.%d", idxShard, bits), Crypto.BloomEncode(bf) }, "\t")
+    if addressee then line = line .. "\t" .. addressee end
+    return line, idxShard, bits
 end
 
 function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
@@ -655,6 +665,9 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
         shardsRemaining = shardsRem,
     }
 
+    if guildHeard(targetPeer, mNow) then
+        return Wire.Enqueue((Y.MakeSummary("Q", sIdx, bits, targetPeer)), "GUILD", nil, Wire.PRI_LOW, "SQ_" .. targetPeer)
+    end
     local summary = Y.MakeSummary("Q", sIdx, bits)
     return Y.EnqueueToPeer(targetPeer, summary, Wire.PRI_LOW, "SQ_" .. targetPeer)
 end
@@ -662,14 +675,20 @@ end
 -- Queue one stored envelope for a peer, preceded by its cert only if the peer cannot be shown to hold it.
 -- peerHasKey: optional set of author:kid keys the peer's Bloom summary proves it holds an envelope of.
 -- frameCap: optional remaining wire-frame budget; returns the number of wire frames queued (0 if skipped).
-local function sendEnvelopeTo(peer, env, peerHasKey, allowOverflow, frameCap)
+-- viaGuild: answer on GUILD (the request came in there); the cert then also goes only if it was not on GUILD in
+-- the last 600 s.
+local function sendEnvelopeTo(peer, env, peerHasKey, allowOverflow, frameCap, viaGuild)
     if peerHasKey and peerHasKey[env.author .. ":" .. env.kid] then notePeerCert(peer, env.kid) end
-    local chan, target = Y.PeerChannel(peer)
+    local chan, target
+    if viaGuild then chan, target = "GUILD", nil else chan, target = Y.PeerChannel(peer) end
     local needCert = nil
     local certFrames = 0
     if env.author ~= peer and not peerHasCert(peer, env.kid) then
-        needCert = Store.GetCert(env.author, env.kid)
-        if needCert then certFrames = 1 end
+        local ck = viaGuild and certChanKey("GUILD", nil, env.kid)
+        if not (ck and state.certSentAt[ck] and A.MonoTime() - state.certSentAt[ck] < 600) then
+            needCert = Store.GetCert(env.author, env.kid)
+            if needCert then certFrames = 1 end
+        end
     end
     local eLine = Wire.EncodeEnvelope(env)
     local envFrames = Wire.FrameCount(eLine, chan)
@@ -680,6 +699,7 @@ local function sendEnvelopeTo(peer, env, peerHasKey, allowOverflow, frameCap)
     if needCert then
         Wire.Enqueue(Wire.EncodeCert(needCert), chan, target, Wire.PRI_LOW, "K_" .. env.kid)
         notePeerCert(peer, env.kid)
+        if viaGuild then state.certSentAt[certChanKey("GUILD", nil, env.kid)] = A.MonoTime() end
     end
     Wire.Enqueue(eLine, chan, target, Wire.PRI_LOW, env.id)
     return totalFrames, false
@@ -850,8 +870,16 @@ local function handlePayload(line, chan, sender)
     end
 
     if tag == "S\t" then
-        local sKind, peerDigest, shard, bfEnc = string.match(line, "^S\t([QA])\t(%x+)\t(%d+%.%d+)\t(.+)$")
+        local sKind, peerDigest, shard, bfEnc, addr = string.match(line, "^S\t([QA])\t(%x+)\t(%d+%.%d+)\t([^\t]+)\t?([^\t]*)$")
         if not sKind then return end
+        local viaGuild = (chan == "GUILD")
+        if chan ~= "WHISPER" and chan ~= "BNET" then
+            -- On a broadcast channel only the addressee answers (and only GUILD is used for this).
+            if not viaGuild or addr ~= A.PlayerFullName() then
+                Y.TouchPeer(sender, nil, chan, peerDigest, nil)
+                return
+            end
+        end
         local sIdxS, sBitsS = string.match(shard, "^(%d+)%.(%d+)$")
         local sIdx, sBits = tonumber(sIdxS), tonumber(sBitsS)
         if not (sIdx and sBits and sBits >= 0 and sBits <= Store.BLOOM_MAX_BITS and sIdx < (2 ^ sBits)) then return end
@@ -883,7 +911,7 @@ local function handlePayload(line, chan, sender)
         local frameBudget = needReplyA and (Y.SYNC_MAX_FRAMES - 1) or Y.SYNC_MAX_FRAMES
         local framesUsed, sentItems = 0, 0
         for i = 1, #missing do
-            local used, capped = sendEnvelopeTo(sender, missing[i], peerHasKey, sentItems == 0, frameBudget - framesUsed)
+            local used, capped = sendEnvelopeTo(sender, missing[i], peerHasKey, sentItems == 0, frameBudget - framesUsed, viaGuild)
             if capped then break end
             framesUsed = framesUsed + used
             sentItems = sentItems + 1
@@ -903,7 +931,11 @@ local function handlePayload(line, chan, sender)
                 shardBits = myBits,
                 shardsRemaining = (2 ^ myBits) - 1,
             }
-            Y.EnqueueToPeer(sender, (Y.MakeSummary("A", aIdx, myBits)), Wire.PRI_LOW, "SA_" .. sender)
+            if viaGuild then
+                Wire.Enqueue((Y.MakeSummary("A", aIdx, myBits, sender)), "GUILD", nil, Wire.PRI_LOW, "SA_" .. sender)
+            else
+                Y.EnqueueToPeer(sender, (Y.MakeSummary("A", aIdx, myBits)), Wire.PRI_LOW, "SA_" .. sender)
+            end
         elseif wantReplyA and not okSlot and not state.peerFollowUp[sender] then
             state.peerFollowUp[sender] = {
                 dueAt = mNow + (retrySlotWait or 8.0),
@@ -955,7 +987,7 @@ local function handlePayload(line, chan, sender)
         local cert = Wire.DecodeCert(line)
         if not cert then return end
         state.peerLastInboundAt[sender] = mNow
-        if chan == "WHISPER" or chan == "BNET" then
+        if chan == "WHISPER" or chan == "BNET" or (chan == "GUILD" and state.peerFollowUp[sender]) then
             state.peerRxFramesSinceSync[sender] = (state.peerRxFramesSinceSync[sender] or 0) + 1
         end
         Y.TouchPeer(sender, sender == cert.author and cert.kid or nil, chan, nil, nil)
@@ -979,7 +1011,7 @@ local function handlePayload(line, chan, sender)
         local env = Wire.DecodeEnvelope(line)
         if not env then return end
         state.peerLastInboundAt[sender] = mNow
-        if chan == "WHISPER" or chan == "BNET" then
+        if chan == "WHISPER" or chan == "BNET" or (chan == "GUILD" and state.peerFollowUp[sender]) then
             state.peerRxSinceSync[sender] = (state.peerRxSinceSync[sender] or 0) + 1
             state.peerRxFramesSinceSync[sender] = (state.peerRxFramesSinceSync[sender] or 0) + Wire.FrameCount(line, chan)
         end
@@ -1003,7 +1035,7 @@ local function handlePayload(line, chan, sender)
         end
         if ok and type(reason) == "table" then
             local stored = reason
-            if (chan == "WHISPER" or chan == "BNET") and state.servingPeers[sender] then
+            if (chan == "WHISPER" or chan == "BNET" or chan == "GUILD") and state.servingPeers[sender] then
                 state.servingPeers[sender].untilAt = mNow + Y.SERVING_PEER_LEASE
                 local pSrv = A.RealmDB().peers[sender]
                 if pSrv and pSrv.digest and pSrv.digest == (Store.Digest()) then

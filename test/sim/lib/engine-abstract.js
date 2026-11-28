@@ -235,6 +235,8 @@ class AbstractEngine {
     if (st.heard(s, since6, now, 600)) k--;
     return Math.max(1, c, Math.min(120, k));
   }
+  // Sync's E / K handlers count GUILD frames from a peer towards its batch while a follow-up with it is pending.
+  _syncingOnGuild(rs, sp, chan) { return chan === CH.GUILD && !!this.fu[rs] && this.fu[rs].has(sp); }
   _guildHeard(p, f, now) {
     const w = this.world, g = w.guild[p];
     if (g < 0 || w.guild[f] !== g || !w.adopter[f]) return false;
@@ -595,7 +597,10 @@ class AbstractEngine {
     const rem = opts && opts.rem != null ? opts.rem : mod - 1;
     fu.set(peer, { due: now + this.FOLLOWUP, known, k1, k2, deferred: false, last: sIdx, bits, rem });
     this.st.sSent++;
-    return this._toPeer(s, p, peer, this._summary(s, peer, 'Q', now, sIdx, bits), PRI_LOW);
+    const q = this._summary(s, peer, 'Q', now, sIdx, bits);
+    // Phase 3: a guildmate heard on GUILD in the last 300 s is asked on GUILD (summary addressed to it).
+    if (this._guildHeard(p, peer, now)) { q.c = CH.GUILD; q.to = -1; q.addr = peer; q.len += 1 + this.nameLen[peer]; return this._enqueue(s, PRI_LOW, q); }
+    return this._toPeer(s, p, peer, q, PRI_LOW);
   }
 
   // ------------------------------------------------- newcomer catch-up (621840d)
@@ -815,6 +820,12 @@ class AbstractEngine {
         return;
       }
       case TAG.S: {
+        // On a broadcast channel only the addressee answers, on GUILD (phase 3); the rest only note the digest.
+        const viaG = !unicast;
+        if (viaG) {
+          if (chan !== CH.GUILD || e.addr !== r) { const pr = this._peek(rs, sp); if (pr) { pr.d1 = e.d1; pr.d2 = e.d2; pr.hasD = true; } return; }
+          rec = this._rec(rs, sp); rec.t = now; rec.ch = chan; rec.off = 0;
+        }
         rec.d1 = e.d1; rec.d2 = e.d2; rec.hasD = true; rec.lastIn = now;
         this._slotDel(rs, sp);
         if (e.d1 === this.h1[rs] && e.d2 === this.h2[rs]) {
@@ -832,7 +843,7 @@ class AbstractEngine {
         let okSlot = true;
         if (wantA && this.catchUpUntil[rs] === this.catchUpUntil[rs]) okSlot = this._acquireServing(rs, sp, now, true);
         const needA = wantA && okSlot;
-        this._serve(rs, r, sp, rec, cands, e.snap, this.missFp, needA ? this.MAX_FRAMES - 1 : this.MAX_FRAMES);
+        this._serve(rs, r, sp, rec, cands, e.snap, this.missFp, needA ? this.MAX_FRAMES - 1 : this.MAX_FRAMES, viaG, now);
         if (wantA && !okSlot && !this._fuMap(rs).has(sp)) {
           this._fuMap(rs).set(sp, { due: now + (this.retryWait || 8.0), known: true, k1: e.d1, k2: e.d2, deferred: true });
         }
@@ -842,7 +853,9 @@ class AbstractEngine {
           rec.cursor = (aIdx + 1) % mod;
           this._fuMap(rs).set(sp, { due: now + this.FOLLOWUP, known: true, k1: e.d1, k2: e.d2, deferred: false, last: aIdx, bits: myBits, rem: mod - 1 });
           this.st.sResponseSent++;
-          this._toPeer(rs, r, sp, this._summary(rs, sp, 'A', now, aIdx, myBits), PRI_LOW);
+          const a = this._summary(rs, sp, 'A', now, aIdx, myBits);
+          if (viaG) { a.c = CH.GUILD; a.to = -1; a.addr = sp; a.len += 1 + this.nameLen[sp]; this._enqueue(rs, PRI_LOW, a); }
+          else this._toPeer(rs, r, sp, a, PRI_LOW);
         }
         return;
       }
@@ -857,7 +870,7 @@ class AbstractEngine {
       case TAG.K: {
         this._cancelEcho(rs, K_CERT, e.a, chan);
         if (!rec) rec = this._peek(rs, sp);
-        if (rec) { this._notePeerCert(rec, e.a); rec.lastIn = now; if (unicast) rec.rxF++; }
+        if (rec) { this._notePeerCert(rec, e.a); rec.lastIn = now; if (unicast || this._syncingOnGuild(rs, sp, chan)) rec.rxF++; }
         const newCert = this.m.gainCert(r, e.a, now);
         this.m.itemRx(3, newCert ? 1 : 0, e.len, chan);
         if (newCert) {
@@ -880,7 +893,7 @@ class AbstractEngine {
         // only if we already have a unicast record for it: the abstract engine keeps no per-listener table of
         // broadcast peers.)
         if (!rec) rec = this._peek(rs, sp);
-        if (rec) { this._notePeerCert(rec, author); rec.lastIn = now; if (unicast) { rec.rx++; rec.rxF += e.nf; } }
+        if (rec) { this._notePeerCert(rec, author); rec.lastIn = now; if (unicast || this._syncingOnGuild(rs, sp, chan)) { rec.rx++; rec.rxF += e.nf; } }
         if (this._rejHas(rs, item, now)) { this.st.rejectedCached++; this.m.itemRx(this.m.itemCls[item], 2, e.len, chan); return; }
         if (!this.m.hasCert(r, author)) {
           let pc = this.pendCert[rs];
@@ -902,12 +915,14 @@ class AbstractEngine {
         const res = this._store(rs, r, item, chan, now, sp);
         this.m.itemRx(this.m.itemCls[item], res, e.len, chan);
         if (res !== 1) return;
-        if (unicast) {
+        if (unicast || chan === CH.GUILD) {
           const sv = this.serving[rs], cur = sv && sv.get(sp);
           if (cur) {
             cur.untilAt = now + 90;
             if (this._knownDigest(rs, sp, rec, false, 0, 0) && this.kd1 === this.h1[rs] && this.kd2 === this.h2[rs]) this._clearCatchUp(rs);
           }
+        }
+        if (unicast) {
           // Echo-cancelled guild relay of a fresh unicast item (not during our own catch-up): one GUILD frame
           // instead of every guildmate pulling it by whisper (621840d).
           if (this.catchUpUntil[rs] !== this.catchUpUntil[rs] && this.world.guild[r] >= 0 && now - this.m.items[item].t <= 90) {
@@ -1098,10 +1113,10 @@ class AbstractEngine {
 
   // The enqueue loop of Sync's S handler (9d4a68a): stop before an item whose cert + envelope frames would
   // overflow the frame budget, except for the first item. Returns how many items were queued.
-  _serve(rs, r, sp, rec, cands, snap, fpItems, budget) {
+  _serve(rs, r, sp, rec, cands, snap, fpItems, budget, viaG = false, now = 0) {
     let used = 0, sent = 0;
     for (let k = 0; k < cands.length; k++) {
-      const n = this._sendEnvelopeTo(rs, r, sp, rec, cands[k], snap, fpItems, sent === 0 ? Infinity : budget - used);
+      const n = this._sendEnvelopeTo(rs, r, sp, rec, cands[k], snap, fpItems, sent === 0 ? Infinity : budget - used, viaG, now);
       if (n < 0) break;
       used += n; sent++;
     }
@@ -1112,21 +1127,37 @@ class AbstractEngine {
   // it is the author, our memo says so, or its Bloom summary (`snap`, plus the items that hit as false
   // positives) contains an envelope signed by that key. Returns the wire frames queued, or -1 if they would
   // not fit in `frameCap`.
-  _sendEnvelopeTo(rs, r, sp, rec, item, snap, fpItems, frameCap = Infinity) {
+  _sendEnvelopeTo(rs, r, sp, rec, item, snap, fpItems, frameCap = Infinity, viaG = false, now = 0) {
     const a = this.m.items[item].author;
     if (snap && !this._peerHasCert(rec, a) && this._bloomHasAuthor(rs, a, snap, fpItems)) this._notePeerCert(rec, a);
-    const needCert = a !== sp && !this._peerHasCert(rec, a);
+    // Answering on GUILD (phase 3): the cert also stays home if it was on GUILD in the last 600 s.
+    const needCert = a !== sp && !this._peerHasCert(rec, a) && !(viaG && this._guildCertRecent(rs, r, a, now));
     const len = this.itemLen[item], limit = 250;
     const frames = (needCert ? 1 : 0) + (len <= limit ? 1 : Math.ceil(len / 215));
     if (frames > frameCap) return -1;
     if (needCert) {
       this.st.sAnswerCerts++;
-      this._toPeer(rs, r, sp, this._certEntry(a), PRI_LOW);
+      const k = this._certEntry(a);
+      if (viaG) { k.c = CH.GUILD; k.to = -1; this._enqueue(rs, PRI_LOW, k); this._guildCertMark(rs, r, a, now); }
+      else this._toPeer(rs, r, sp, k, PRI_LOW);
       this._notePeerCert(rec, a);
     }
     this.st.sAnswerEnvs++;
-    this._toPeer(rs, r, sp, this._envEntry(item), PRI_LOW);
+    const en = this._envEntry(item);
+    if (viaG) { en.c = CH.GUILD; en.to = -1; this._enqueue(rs, PRI_LOW, en); }
+    else this._toPeer(rs, r, sp, en, PRI_LOW);
     return frames;
+  }
+
+  // Sync's certSentAt[certChanKey("GUILD", nil, kid)]: our own sends, and K / the author's beacon heard on GUILD.
+  _guildCertRecent(rs, r, a, now) {
+    if (a === r) return now - Math.max(this.certGuild[rs], this._chanCertHeard(r, CH.GUILD, r, false)) < 600;
+    const m = this.relayCert[rs], own = m && m.has(a) ? m.get(a) : -1e9;
+    return now - Math.max(own, this._chanCertHeard(r, CH.GUILD, a, true)) < 600;
+  }
+  _guildCertMark(rs, r, a, now) {
+    if (a === r) { this.certGuild[rs] = now; return; }
+    (this.relayCert[rs] || (this.relayCert[rs] = new Map())).set(a, now);
   }
 
   _bloomHasAuthor(rs, author, snap, fpItems) {
