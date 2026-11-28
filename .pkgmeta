@@ -1,0 +1,10 @@
+package-as: AzNet
+enable-nolib-creation: no
+
+optional-dependencies:
+  - izeroth
+
+ignore:
+  - .github
+  - .gitignore
+  - .pkgmeta

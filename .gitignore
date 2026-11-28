@@ -1,0 +1,6 @@
+.release/
+*.bak
+*.orig
+*.swp
+.DS_Store
+Thumbs.db

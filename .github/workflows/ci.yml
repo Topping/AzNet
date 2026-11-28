@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-lua:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lua 5.1
+        run: sudo apt-get update && sudo apt-get install -y lua5.1
+      - name: Verify TOC files and Lua 5.1 syntax
+        run: |
+          set -euo pipefail
+          toc_file=$(ls *.toc | head -n 1)
+          echo "Checking $toc_file..."
+          while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            [[ -z "$line" || "$line" =~ ^# ]] && continue
+            path="${line//\\//}"
+            if [ ! -f "$path" ]; then
+              echo "Missing file referenced in $toc_file: $path"
+              exit 1
+            fi
+          done < "$toc_file"
+          find . -name '*.lua' -print0 | xargs -0 -n1 luac5.1 -p
+          echo "All TOC entries and Lua 5.1 chunks verified."

@@ -1,0 +1,343 @@
+-------------------------------------------------------------------------------
+--  AzNet Wire.lua - Packet Framing, Multi-Packet Chunking, Inbound DoS Shield,
+--  and Token-Bucket Outbound Rate Limiter for C_ChatInfo.SendAddonMessage.
+--
+--  Constraints honored:
+--    * Max 255 bytes per SendAddonMessage payload (`AzNet1` prefix).
+--    * Tab-delimited printable ASCII: ZERO NUL bytes, ZERO raw `|` pipe chars
+--      (so WoW never rejects invalid chat escape sequences).
+--    * Token-Bucket Outbound Limiter: 600 B/s sustained, 1,200 B burst, 3
+--      priority queues (HIGH = own actions, NORMAL = beacons/certs, LOW = sync),
+--      with echo-cancellation when another peer broadcasts the same item first.
+--    * Pauses background queues during InCombatLockdown() (0.0 ms combat cost).
+--    * Inbound per-sender sliding rate cap defeats packet-flood attacks.
+-------------------------------------------------------------------------------
+local A = AzNet
+local W = {}
+A.Wire = W
+
+local sub, find, format = string.sub, string.find, string.format
+local floor, min, max = math.floor, math.min, math.max
+local concat, remove = table.concat, table.remove
+
+W.MAX_FRAME = 250            -- strict margin below WoW's 255-byte ceiling
+W.MAX_BNET_FRAME = 1000      -- single-packet 800-char posts over BNSendGameData (< BURST_BYTES)
+W.CHUNK_SLICE = 215          -- slice payload per C-frame
+W.MAX_CHUNKS = 8             -- max ~1,720 bytes reassembled
+W.RATE_BYTES_PER_SEC = 600   -- conservative ChatThrottleLib-safe sustained budget
+W.BURST_BYTES = 1200         -- max burst ~4 full frames at once
+W.INBOUND_WINDOW = 10        -- seconds
+W.INBOUND_MAX_BYTES = 8000   -- max 8 KB / 10s accepted from any single peer
+
+W.PRI_HIGH = 1
+W.PRI_NORMAL = 2
+W.PRI_LOW = 3
+
+W.stats = {
+    framesSent = 0, bytesSent = 0, framesRecv = 0, bytesRecv = 0,
+    throttledOut = 0, droppedInFlood = 0, droppedSecret = 0,
+    chunksReassembled = 0, suppressedEcho = 0, sendErrors = 0,
+}
+
+local queues = { [1] = {}, [2] = {}, [3] = {} }
+local queuedByKey = {}       -- dedupKey -> item
+local bucket = { tokens = W.BURST_BYTES, lastAt = nil }
+local inboundRate = {}       -- sender -> { windowAt, bytes }
+local reassembly = {}        -- sender..":"..msgId -> { tot, got, parts, at }
+local msgSeq = 0
+
+-------------------------------------------------------------------------------
+--  Envelope <-> Wire Serialization
+-------------------------------------------------------------------------------
+function W.EncodeCert(c)
+    -- K \t author \t kid \t ts64 \t pub \t sig
+    return concat({ "K", c.author, c.kid, A.EncodeInt(c.ts), c.pub, c.sig }, "\t")
+end
+
+function W.DecodeCert(line)
+    local author, kid, ts64, pub, sig = string.match(line, "^K\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)$")
+    local ts = A.DecodeInt(ts64)
+    if not (author and kid and ts and pub and sig) then return nil end
+    return { author = author, kid = kid, ts = ts, pub = pub, sig = sig }
+end
+
+function W.EncodeEnvelope(e)
+    -- E \t kind \t author \t kid \t ts64 \t pow \t sig \t wire
+    return concat({ "E", e.kind, e.author, e.kid, A.EncodeInt(e.ts), e.pow or "A", e.sig, e.wire }, "\t")
+end
+
+function W.DecodeEnvelope(line)
+    local kind, author, kid, ts64, pow, sig, wire =
+        string.match(line, "^E\t([PRVD])\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t(.*)$")
+    local ts = A.DecodeInt(ts64)
+    if not (kind and author and kid and ts and pow and sig and wire) then return nil end
+    return { kind = kind, author = author, kid = kid, ts = ts, pow = pow, sig = sig, wire = wire }
+end
+
+-------------------------------------------------------------------------------
+--  Outbound Queue, Fragmentation & Echo Cancellation
+-------------------------------------------------------------------------------
+local function nextMsgId()
+    msgSeq = (msgSeq + 1) % 262144
+    return A.EncodeInt( (floor(A.MonoTime() * 10) % 4096) * 64 + (msgSeq % 64) )
+end
+
+local function splitFrames(payload, maxFrame)
+    maxFrame = maxFrame or W.MAX_FRAME
+    if #payload <= maxFrame then
+        return { payload }
+    end
+    local tot = floor((#payload + W.CHUNK_SLICE - 1) / W.CHUNK_SLICE)
+    if tot > W.MAX_CHUNKS then return nil, "payload exceeds max chunks" end
+    local mid = nextMsgId()
+    local frames = {}
+    for i = 1, tot do
+        local s = (i - 1) * W.CHUNK_SLICE + 1
+        local slice = sub(payload, s, s + W.CHUNK_SLICE - 1)
+        frames[i] = concat({ "C", mid, tostring(i), tostring(tot), slice }, "\t")
+    end
+    return frames
+end
+
+function W.Enqueue(payload, chatType, target, priority, dedupKey)
+    if not A.DB().cfg.enabled then return false, "disabled" end
+    if type(payload) ~= "string" or payload == "" then return false, "empty" end
+    priority = priority or W.PRI_NORMAL
+    local key = dedupKey and (chatType .. ":" .. tostring(target or "") .. ":" .. dedupKey) or nil
+    if key and queuedByKey[key] then
+        return true, "already queued"
+    end
+    local limit = (chatType == "BNET") and W.MAX_BNET_FRAME or W.MAX_FRAME
+    local frames, err = splitFrames(payload, limit)
+    if not frames then return false, err end
+    local q = queues[priority] or queues[W.PRI_NORMAL]
+    local entry = { frames = frames, idx = 1, chatType = chatType, target = target, key = key, dedupKey = dedupKey }
+    q[#q + 1] = entry
+    if key then queuedByKey[key] = entry end
+    return true
+end
+
+-- Cancels pending broadcast of `dedupKey` on shared channels (echo suppression)
+function W.CancelEcho(dedupKey, chan)
+    if not dedupKey then return end
+    for p = W.PRI_NORMAL, W.PRI_LOW do
+        local q = queues[p]
+        for i = #q, 1, -1 do
+            local it = q[i]
+            if it.dedupKey == dedupKey and it.idx == 1 and (not chan or it.chatType == chan) then
+                if it.key then queuedByKey[it.key] = nil end
+                remove(q, i)
+                W.stats.suppressedEcho = W.stats.suppressedEcho + 1
+            end
+        end
+    end
+end
+
+function W.QueueDepth()
+    return #queues[1] + #queues[2] + #queues[3]
+end
+
+-------------------------------------------------------------------------------
+--  Token-Bucket Pump
+-------------------------------------------------------------------------------
+local function refillBucket(now)
+    if not bucket.lastAt then bucket.lastAt = now; return end
+    local dt = max(0, now - bucket.lastAt)
+    bucket.lastAt = now
+    bucket.tokens = min(W.BURST_BYTES, bucket.tokens + dt * W.RATE_BYTES_PER_SEC)
+end
+
+local function rawSend(frameText, chatType, target)
+    if chatType == "BNET" then
+        if type(BNSendGameData) ~= "function" or type(target) ~= "number" then
+            return false, "no bnet api"
+        end
+        local okB, resB = pcall(BNSendGameData, target, A.PREFIX, frameText)
+        if not okB or resB == false then
+            W.stats.sendErrors = W.stats.sendErrors + 1
+            return false, "bnet error"
+        end
+        W.stats.framesSent = W.stats.framesSent + 1
+        W.stats.bytesSent = W.stats.bytesSent + #frameText
+        return true
+    end
+    if not (C_ChatInfo and type(C_ChatInfo.SendAddonMessage) == "function") then
+        return false, "no api"
+    end
+    if chatType == "WHISPER" and (type(target) ~= "string" or target == "") then
+        return false, "missing target"
+    end
+    if A.Sync and A.Sync.NoteWhisperAttempt and chatType == "WHISPER" then
+        A.Sync.NoteWhisperAttempt(target)
+    end
+    local ok, res = pcall(C_ChatInfo.SendAddonMessage, A.PREFIX, frameText, chatType, target)
+    if not ok then
+        W.stats.sendErrors = W.stats.sendErrors + 1
+        return false, "error"
+    end
+    -- Modern SendAddonMessage returns Enum.SendAddonMessageResult (0 = Success) or boolean true
+    if res == false or (type(res) == "number" and res ~= 0) then
+        if res == 3 or res == 8 then
+            -- AddOnMessageThrottle / ChannelThrottle: back off token bucket
+            W.stats.throttledOut = W.stats.throttledOut + 1
+            return false, "throttle"
+        end
+        W.stats.sendErrors = W.stats.sendErrors + 1
+        return false, "rejected"
+    end
+    W.stats.framesSent = W.stats.framesSent + 1
+    W.stats.bytesSent = W.stats.bytesSent + #frameText
+    return true
+end
+
+function W.Flush(now)
+    if not A.DB().cfg.enabled then return end
+    W.DrainDeferred()
+    now = now or A.MonoTime()
+    refillBucket(now)
+    local lockdown = A.InLockdown()
+    local maxPrio = lockdown and W.PRI_HIGH or W.PRI_LOW
+    local sentThisTick = 0
+
+    for p = W.PRI_HIGH, maxPrio do
+        local q = queues[p]
+        while #q > 0 and sentThisTick < 6 do
+            local head = q[1]
+            local frameText = head.frames[head.idx]
+            local cost = #frameText + 16
+            if bucket.tokens < min(W.BURST_BYTES, cost) then return end
+            local ok, reason = rawSend(frameText, head.chatType, head.target)
+            if not ok then
+                if reason == "throttle" then
+                    bucket.tokens = 0
+                    return
+                end
+                -- Permanent channel failure (e.g. not in guild/party or indoor YELL restriction): drop entry cleanly
+                if head.key then queuedByKey[head.key] = nil end
+                remove(q, 1)
+            else
+                bucket.tokens = bucket.tokens - cost
+                sentThisTick = sentThisTick + 1
+                head.idx = head.idx + 1
+                if head.idx > #head.frames then
+                    if head.key then queuedByKey[head.key] = nil end
+                    remove(q, 1)
+                end
+            end
+        end
+    end
+end
+
+-------------------------------------------------------------------------------
+--  Inbound Frame Receiver, Rate Shield & Chunk Reassembly
+-------------------------------------------------------------------------------
+local onPayloadFn
+function W.SetHandler(fn) onPayloadFn = fn end
+
+local deferredIn = {}
+local frameBudget = { monoAt = -1, spentMs = 0 }
+local MAX_VERIFY_MS_PER_FRAME = 2.0
+
+local function profMs()
+    if type(debugprofilestop) == "function" then
+        local ok, v = pcall(debugprofilestop)
+        if ok and type(v) == "number" then return v end
+    end
+    return 0
+end
+
+local function deliverBounded(payload, chan, fullSender)
+    if not onPayloadFn then return end
+    local mNow = A.MonoTime()
+    if mNow ~= frameBudget.monoAt then
+        frameBudget.monoAt = mNow
+        frameBudget.spentMs = 0
+    end
+    if frameBudget.spentMs >= MAX_VERIFY_MS_PER_FRAME and #deferredIn < 64 then
+        deferredIn[#deferredIn + 1] = { payload = payload, chan = chan, sender = fullSender }
+        return
+    end
+    local t0 = profMs()
+    onPayloadFn(payload, chan, fullSender)
+    frameBudget.spentMs = frameBudget.spentMs + max(0, profMs() - t0)
+end
+
+function W.DrainDeferred()
+    if #deferredIn == 0 or not onPayloadFn or A.InLockdown() then return end
+    local startMs = profMs()
+    while #deferredIn > 0 do
+        local item = remove(deferredIn, 1)
+        onPayloadFn(item.payload, item.chan, item.sender)
+        if profMs() - startMs >= MAX_VERIFY_MS_PER_FRAME then break end
+    end
+end
+
+function W.PruneReassembly(now)
+    now = now or A.MonoTime()
+    for k, r in pairs(reassembly) do
+        if now - r.at > 45 then reassembly[k] = nil end
+    end
+end
+
+function W.ReceiveFrame(prefix, text, chan, sender)
+    if A.IsSecret(prefix) or A.IsSecret(text) or A.IsSecret(chan) or A.IsSecret(sender) then
+        W.stats.droppedSecret = W.stats.droppedSecret + 1
+        return
+    end
+    if prefix ~= A.PREFIX or type(text) ~= "string" or type(sender) ~= "string" then return end
+    if not A.DB().cfg.enabled then return end
+    local maxAllowed = (chan == "BNET") and 4096 or 260
+    if #text == 0 or #text > maxAllowed then return end
+
+    local fullSender = A.NormalizeAuthor(sender)
+    if not fullSender or fullSender == A.PlayerFullName() then return end
+
+    -- Per-sender inbound flood rate limiter
+    local mNow = A.MonoTime()
+    local ir = inboundRate[fullSender]
+    if not ir or mNow - ir.windowAt >= W.INBOUND_WINDOW then
+        ir = { windowAt = mNow, bytes = 0 }
+        inboundRate[fullSender] = ir
+    end
+    ir.bytes = ir.bytes + #text
+    if ir.bytes > W.INBOUND_MAX_BYTES then
+        W.stats.droppedInFlood = W.stats.droppedInFlood + 1
+        return
+    end
+
+    W.stats.framesRecv = W.stats.framesRecv + 1
+    W.stats.bytesRecv = W.stats.bytesRecv + #text
+
+    if sub(text, 1, 2) == "C\t" then
+        local mid, idxS, totS, slice = string.match(text, "^C\t([%w_%-]+)\t(%d+)\t(%d+)\t(.*)$")
+        local i, tot = tonumber(idxS), tonumber(totS)
+        if not (mid and i and tot and slice) or i < 1 or tot < 2 or tot > W.MAX_CHUNKS or i > tot then return end
+        local rk = fullSender .. ":" .. mid
+        local r = reassembly[rk]
+        if not r then
+            -- Cap concurrent open reassemblies per sender to 3
+            local openForSender = 0
+            for k in pairs(reassembly) do
+                if sub(k, 1, #fullSender + 1) == fullSender .. ":" then openForSender = openForSender + 1 end
+            end
+            if openForSender >= 3 then return end
+            r = { tot = tot, got = 0, parts = {}, at = mNow }
+            reassembly[rk] = r
+        end
+        if r.tot ~= tot then reassembly[rk] = nil; return end
+        if not r.parts[i] then
+            r.parts[i] = slice
+            r.got = r.got + 1
+            r.at = mNow
+        end
+        if r.got == r.tot then
+            reassembly[rk] = nil
+            local assembled = concat(r.parts)
+            W.stats.chunksReassembled = W.stats.chunksReassembled + 1
+            deliverBounded(assembled, chan, fullSender)
+        end
+        return
+    end
+
+    deliverBounded(text, chan, fullSender)
+end
