@@ -1,0 +1,52 @@
+{
+  "name": "capital-rush",
+  "description": "Study variant (client.limits = classic-yell): what if yell-range addon messages delivered, as on Classic. Everyone idles in two capital cells with constant passers-by. Not the Forever client, where YELL sends fail.",
+  "players": 300,
+  "duration": 600,
+  "adoption": {
+    "rate": 0.6,
+    "guildCorrelation": 0.2
+  },
+  "guilds": {
+    "guildedShare": 0.5,
+    "maxSize": 40
+  },
+  "world": {
+    "hubsPerFaction": 1,
+    "hubCells": 2,
+    "hubShare": 0.9,
+    "dwellHubSec": 240,
+    "transitShare": 0.4,
+    "transitDwellSec": [
+      3,
+      12
+    ]
+  },
+  "friends": {
+    "meanDegree": 2
+  },
+  "bnet": {
+    "meanDegree": 2
+  },
+  "groups": {
+    "partyRatePerPlayerHour": 0.2,
+    "raidRatePerPlayerHour": 0
+  },
+  "sessions": {
+    "initialOnline": 0.9,
+    "coldJoin": {
+      "share": 0.1,
+      "window": [
+        0.1,
+        0.6
+      ]
+    }
+  },
+  "activity": {
+    "posts": 12,
+    "votesPerPost": 8
+  },
+  "client": {
+    "limits": "classic-yell"
+  }
+}

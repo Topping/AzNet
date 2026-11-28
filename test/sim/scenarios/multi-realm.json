@@ -1,0 +1,45 @@
+{
+  "name": "multi-realm",
+  "description": "A five-realm region: guilds and YELL are realm-local, cross-realm reach comes from group finder parties and friends. BNet links cross realms but the addon only uses same-realm ones.",
+  "players": 20000,
+  "duration": 900,
+  "engine": "abstract",
+  "realms": {
+    "count": 5,
+    "sizeSkew": 0.7
+  },
+  "adoption": {
+    "rate": 0.15,
+    "guildCorrelation": 0.6
+  },
+  "friends": {
+    "crossRealmShare": 0.08
+  },
+  "bnet": {
+    "crossRealmShare": 0.3
+  },
+  "sessions": {
+    "initialOnline": 0.55,
+    "meanSessionMin": 75,
+    "coldJoin": {
+      "share": 0.03,
+      "window": [
+        0.1,
+        0.6
+      ]
+    }
+  },
+  "groups": {
+    "partyRatePerPlayerHour": 0.6,
+    "raidRatePerPlayerHour": 0.03,
+    "crossRealm": true
+  },
+  "activity": {
+    "posts": 40,
+    "repliesPerPost": 2,
+    "votesPerPost": 8
+  },
+  "trace": {
+    "featured": 4
+  }
+}

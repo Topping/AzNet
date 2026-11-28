@@ -9,6 +9,7 @@ ignore:
   - .gitignore
   - .pkgmeta
   - test
+  - tools
   - package.json
   - package-lock.json
   - node_modules

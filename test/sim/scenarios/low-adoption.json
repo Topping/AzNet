@@ -1,0 +1,24 @@
+{
+  "name": "low-adoption",
+  "description": "A 2,000-player realm where only 5% run AzNet: adopters are islands in guilds full of non-users, friend lists are mostly dead ends.",
+  "players": 2000,
+  "duration": 900,
+  "adoption": {
+    "rate": 0.05,
+    "guildCorrelation": 0.8
+  },
+  "sessions": {
+    "initialOnline": 0.7,
+    "coldJoin": {
+      "share": 0.1,
+      "window": [
+        0.1,
+        0.5
+      ]
+    }
+  },
+  "activity": {
+    "posts": 10,
+    "votesPerPost": 6
+  }
+}

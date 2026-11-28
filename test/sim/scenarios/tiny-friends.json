@@ -1,0 +1,52 @@
+{
+  "name": "tiny-friends",
+  "description": "Eight friends, no guild: a Battle.net / character-friend clique with one 5-man party. The smallest mesh that can exist.",
+  "players": 8,
+  "duration": 600,
+  "realms": {
+    "allianceShare": 1
+  },
+  "guilds": {
+    "guildedShare": 0
+  },
+  "friends": {
+    "meanDegree": 4,
+    "degreeSigma": 0.3,
+    "closure": 0.6
+  },
+  "bnet": {
+    "meanDegree": 4,
+    "degreeSigma": 0.3,
+    "closure": 0.6,
+    "crossFactionShare": 0
+  },
+  "groups": {
+    "partyRatePerPlayerHour": 0,
+    "raidRatePerPlayerHour": 0,
+    "scheduled": [
+      {
+        "at": 40,
+        "kind": "party",
+        "size": 5,
+        "fromGuild": 0,
+        "durationMin": 8
+      }
+    ],
+    "fromFriends": 0.9
+  },
+  "sessions": {
+    "initialOnline": 1,
+    "afkShare": 0
+  },
+  "world": {
+    "hubShare": 0.5,
+    "zones": 3,
+    "cellsPerZone": 2
+  },
+  "activity": {
+    "posts": 4,
+    "repliesPerPost": 2,
+    "votesPerPost": 4,
+    "lurkerShare": 0.3
+  }
+}

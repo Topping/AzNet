@@ -1,0 +1,24 @@
+{
+ "fittedFrom": {
+  "scenario": "unnamed",
+  "players": 150,
+  "seed": 1
+ },
+ "sizes": {
+  "B": 71,
+  "S": 194,
+  "W": 13,
+  "K_base": 95,
+  "V_base": 81,
+  "P_base": 93,
+  "P_ratio": 0.729,
+  "R_base": 101,
+  "R_ratio": 0.799,
+  "chunkHeader": 10
+ },
+ "samples": {
+  "P": 9,
+  "R": 24,
+  "meanNameLen": 10.3
+ }
+}

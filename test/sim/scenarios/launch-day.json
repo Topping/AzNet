@@ -1,0 +1,28 @@
+{
+  "name": "launch-day",
+  "description": "Launch day cold start: adopters install and log in over the first 70% of the run with empty stores while the first posts appear.",
+  "players": 600,
+  "duration": 900,
+  "adoption": {
+    "rate": 0.3,
+    "guildCorrelation": 0.7
+  },
+  "sessions": {
+    "initialOnline": 0.75,
+    "coldJoin": {
+      "share": 0.9,
+      "window": [
+        0,
+        0.7
+      ]
+    }
+  },
+  "activity": {
+    "posts": 14,
+    "votesPerPost": 6,
+    "activeWindow": [
+      0.1,
+      0.8
+    ]
+  }
+}
