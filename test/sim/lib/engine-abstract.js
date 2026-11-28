@@ -163,7 +163,7 @@ class AbstractEngine {
     this.bucketOf = new Int32Array(n).fill(-1); this.bucketPos = new Int32Array(n);
     this.stepIdx = 0;
     this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, rejectedCached: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, sSkippedStale: 0, sFollowUpTried: 0, sFollowUpSent: 0, sDeferredTried: 0, sDeferredSent: 0, sShardWalkTried: 0, sShardWalkSent: 0, sServingRefused: 0, catchUps: 0, servingChosen: 0, beaconReplies: 0, guildRelayed: 0, guildRelayCancelled: 0, bloomFalsePositives: 0, dropped: 0, throttled: 0,
-      sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sResponseSent: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
+      unreachableDropped: 0, sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sResponseSent: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
     this.warnedCap = false;
   }
 
@@ -234,6 +234,11 @@ class AbstractEngine {
     let k = st.count(since6, now, 600);
     if (st.heard(s, since6, now, 600)) k--;
     return Math.max(1, c, Math.min(120, k));
+  }
+  // Y.RequestMissing: a W for an item that came in on GUILD goes back on GUILD, addressed (phase 3).
+  _want(rs, r, sp, e, chan) {
+    if (chan === CH.GUILD && this.world.guild[r] >= 0) { e.c = CH.GUILD; e.to = -1; e.addr = sp; e.len += 1 + this.nameLen[sp]; return this._enqueue(rs, PRI_NORMAL, e); }
+    return this._toPeer(rs, r, sp, e, PRI_NORMAL);
   }
   // Sync's E / K handlers count GUILD frames from a peer towards its batch while a follow-up with it is pending.
   _syncingOnGuild(rs, sp, chan) { return chan === CH.GUILD && !!this.fu[rs] && this.fu[rs].has(sp); }
@@ -327,6 +332,9 @@ class AbstractEngine {
       }
       if (!q) return;
       const e = q[i];
+      // Sync's whisperReachable, asked by Wire at send time (phase 3): an online character friend or a connected
+      // member of our group; anything else is dropped unsent.
+      if (e.c === CH.WHISPER && !this._reachable(s, p, e.to, now)) { q.splice(i, 1); this.qn[s]--; this._unkey(s, e); this.st.unreachableDropped++; continue; }
       const flen = e.nf === 1 ? e.len : (e.sent < e.nf - 1 ? 215 : e.len - 215 * (e.nf - 1)) + this.cal.chunkHeader;
       const cost = flen + this.MSG_OVERHEAD;
       if (this.tokens[s] < cost) return;
@@ -340,6 +348,16 @@ class AbstractEngine {
       this.st.framesSent++;
       if (++e.sent >= e.nf) { q.splice(i, 1); this.qn[s]--; this._unkey(s, e); }
     }
+  }
+
+  _reachable(s, p, dest, now) {
+    const w = this.world;
+    if (!w.online[dest]) return false;
+    const rec = this._peek(s, dest);
+    if (rec && rec.off > now) return false;
+    if (w.charFriends[p].includes(dest)) return true;
+    const g = w.groupOf[p];
+    return g >= 0 && w.groupOf[dest] === g;
   }
 
   // Wire's msgBudgetOk / spendMsgBudget.
@@ -860,10 +878,21 @@ class AbstractEngine {
         return;
       }
       case TAG.W: {
+        // On GUILD only the addressee answers, on GUILD (phase 3).
+        const viaG = !unicast;
+        if (viaG) {
+          if (chan !== CH.GUILD || e.addr !== r) return;
+          rec = this._rec(rs, sp); rec.t = now; rec.ch = chan; rec.off = 0;
+        }
         if (e.reqCert >= 0) {
-          if (this.m.hasCert(r, e.reqCert)) { this._toPeer(rs, r, sp, this._certEntry(e.reqCert), PRI_LOW); this._notePeerCert(rec, e.reqCert); }
+          if (this.m.hasCert(r, e.reqCert)) {
+            const k = this._certEntry(e.reqCert);
+            if (viaG) { k.c = CH.GUILD; k.to = -1; this._enqueue(rs, PRI_LOW, k); this._guildCertMark(rs, r, e.reqCert, now); }
+            else this._toPeer(rs, r, sp, k, PRI_LOW);
+            this._notePeerCert(rec, e.reqCert);
+          }
         } else if (this.m.has(r, e.reqItem)) {
-          this._sendEnvelopeTo(rs, r, sp, rec, e.reqItem, null, null);
+          this._sendEnvelopeTo(rs, r, sp, rec, e.reqItem, null, null, Infinity, viaG, now);
         }
         return;
       }
@@ -903,7 +932,7 @@ class AbstractEngine {
           if (list.length < 6) list.push(item);
           this.st.pendingCert++;
           this.m.itemRx(this.m.itemCls[item], 2, e.len, chan);
-          this._toPeer(rs, r, sp, { tag: TAG.W, len: this.cal.W, reqCert: author, reqItem: -1 }, PRI_NORMAL);
+          this._want(rs, r, sp, { tag: TAG.W, len: this.cal.W, reqCert: author, reqItem: -1 }, chan);
           return;
         }
         if (this.m.has(r, item)) {
@@ -934,7 +963,7 @@ class AbstractEngine {
         this._armDirty(rs, r, item, chan, now);
         const root = this.itemRoot[item];
         if (root >= 0 && !this.m.has(r, root)) {
-          this._toPeer(rs, r, sp, { tag: TAG.W, len: this.cal.W + 2, reqCert: -1, reqItem: root }, PRI_NORMAL);
+          this._want(rs, r, sp, { tag: TAG.W, len: this.cal.W + 2, reqCert: -1, reqItem: root }, chan);
         }
       }
     }

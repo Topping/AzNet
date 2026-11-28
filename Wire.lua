@@ -45,7 +45,7 @@ W.PRI_LOW = 3
 W.stats = {
     framesSent = 0, bytesSent = 0, framesRecv = 0, bytesRecv = 0,
     throttledOut = 0, droppedInFlood = 0, droppedSecret = 0,
-    chunksReassembled = 0, suppressedEcho = 0, sendErrors = 0,
+    chunksReassembled = 0, suppressedEcho = 0, sendErrors = 0, unreachableDropped = 0,
 }
 
 local queues = { [1] = {}, [2] = {}, [3] = {} }
@@ -53,6 +53,11 @@ local queuedByKey = {}       -- dedupKey -> item
 local bucket = { tokens = W.BURST_BYTES, lastAt = nil }
 local msgBucket = { bcast = { tokens = W.MSG_BURST }, whisper = { tokens = W.MSG_BURST } }
 local whisperTargets = {}    -- target -> monoTime of the last whisper to it (rolling 60 s)
+local reachableFn = nil      -- set by Sync: may a whisper to this target go out right now?
+
+-- fn(target) -> false if the client can see that a whisper would not arrive (target offline). Asked for every
+-- whisper frame at the moment it would be sent, however long it waited in the queue.
+function W.SetReachable(fn) reachableFn = fn end
 local inboundRate = {}       -- sender -> { windowAt, bytes }
 local reassembly = {}        -- sender..":"..msgId -> { tot, got, parts, at }
 local msgSeq = 0
@@ -276,6 +281,14 @@ function W.Flush(now)
             if head then break end
         end
         if not head then return end
+        if head.chatType == "WHISPER" and reachableFn and not reachableFn(head.target) then
+            -- The target went offline while this waited: drop it unsent (nothing leaves the client).
+            W.stats.unreachableDropped = W.stats.unreachableDropped + 1
+            if head.key then queuedByKey[head.key] = nil end
+            remove(q, i)
+            head = nil
+        end
+        if head then
         local frameText = head.frames[head.idx]
         local cost = #frameText + W.MSG_OVERHEAD
         if bucket.tokens < cost then return end
@@ -301,6 +314,7 @@ function W.Flush(now)
                 if head.key then queuedByKey[head.key] = nil end
                 remove(q, i)
             end
+        end
         end
     end
 end

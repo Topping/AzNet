@@ -164,6 +164,9 @@ function createMeshBus() {
       for (const f of AZNET_FILES) {
         exec(harness.readAddonFile(f), '@AzNet/' + f);
       }
+      // Protocol-logic tests run with the old generous Wire budget so their tick counts stay short; the real
+      // budget (Wire.lua defaults) is exercised by its own test (opts.realBudget).
+      if (!opts.realBudget) exec('local W = AzNet.Wire; W.RATE_BYTES_PER_SEC = 600; W.BURST_BYTES = 1200; W.MSG_BURST = 10; W.MSG_PER_SEC = 10; W.WHISPER_TARGETS_PER_MIN = 50');
       exec(`__fire("PLAYER_LOGIN")`);
 
       node.deliverAddon = (prefix, text, chan, sender) => {
@@ -952,3 +955,37 @@ test('12. Newcomer serving-peer cap: a cold joiner in a 12-node guild is served 
 
 
 
+test('13. Wire budget: per-client limits hold however much is queued (real Wire.lua defaults)', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: 'Vanguard', realBudget: true });
+  bus.addNode('Bob', { guild: 'Vanguard', realBudget: true });
+  // Far more than the budget: 40 GUILD frames, 40 whispers to Bob, 10 whispers to 10 more targets.
+  alice.exec(`
+    local W = AzNet.Wire
+    for i = 1, 40 do W.Enqueue("X\t" .. string.rep("g", 200) .. i, "GUILD", nil, W.PRI_NORMAL) end
+    for i = 1, 40 do W.Enqueue("X\t" .. string.rep("w", 200) .. i, "WHISPER", "Bob-Forever", W.PRI_NORMAL) end
+    for i = 1, 10 do W.Enqueue("X\t" .. i, "WHISPER", "Ghost" .. i .. "-Forever", W.PRI_LOW) end
+  `);
+  const sends = [];
+  for (let k = 0; k < 1800; k++) {        // 180 s in 0.1 s steps
+    const before = bus.wireLog.length;
+    alice.exec(`__tick(0.1)`);
+    for (const f of bus.wireLog.slice(before)) if (f.from === 'Alice-Forever') sends.push({ t: k * 0.1, f });
+  }
+  const isWh = (s) => s.f.chatType === 'WHISPER';
+  // ChatThrottleLib accounting: bytes + 40 per message, in every calendar second.
+  const perSec = new Map();
+  for (const s of sends) { const k = Math.floor(s.t + 1e-9); perSec.set(k, (perSec.get(k) || 0) + Buffer.byteLength(s.f.text) + 40); }
+  assert.ok(Math.max(...perSec.values()) <= 800, `busiest second ${Math.max(...perSec.values())} B <= 800 B incl. 40 B/msg`);
+  for (const s0 of sends) {
+    const win = (len) => sends.filter(s => s.t >= s0.t && s.t < s0.t + len);
+    const w60 = win(60), w10 = win(10);
+    assert.ok(w60.filter(s => !isWh(s)).length <= 15, 'non-whisper messages <= 15 in any 60 s');
+    assert.ok(w60.filter(isWh).length <= 15, 'whispers <= 15 in any 60 s');
+    assert.ok(new Set(w60.filter(isWh).map(s => s.f.target)).size <= 6, 'distinct whisper targets <= 6 in any 60 s');
+    assert.ok(w10.filter(s => !isWh(s)).length <= 5, 'non-whisper messages <= 5 in any 10 s');
+  }
+  // ... and the queue still drains at the budgeted rate, with neither class starving the other.
+  assert.ok(sends.filter(s => !isWh(s)).length >= 30, 'GUILD frames keep flowing');
+  assert.ok(sends.filter(isWh).length >= 30, 'whispers keep flowing');
+});

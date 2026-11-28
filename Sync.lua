@@ -314,6 +314,35 @@ function Y.PeerChannel(peerName)
     return "WHISPER", peerName
 end
 
+-- Whisper only to a player the client can see online right now: a character friend marked connected, or a
+-- connected member of our group. Wire asks this for every whisper frame at send time (H2: no whisper may reach
+-- an offline player). Without either API (old clients) whispers are not filtered.
+local function whisperReachable(target)
+    if type(target) ~= "string" or target == "" then return false end
+    local p = A.RealmDB().peers[target]
+    if p and p.offlineUntil and p.offlineUntil > A.Now() then return false end
+    local short = A.ShortName(target)
+    local checked = false
+    if C_FriendList and type(C_FriendList.GetFriendInfo) == "function" then
+        checked = true
+        local ok, info = A.Quiet("GetFriendInfo", C_FriendList.GetFriendInfo, short)
+        if not (ok and type(info) == "table") then ok, info = A.Quiet("GetFriendInfo", C_FriendList.GetFriendInfo, target) end
+        if ok and type(info) == "table" and info.connected == true then return true end
+    end
+    if type(UnitIsConnected) == "function" and (type(UnitInParty) == "function" or type(UnitInRaid) == "function") then
+        checked = true
+        local okP, inP = A.Quiet("UnitInParty", UnitInParty, short)
+        local okR, inR = A.Quiet("UnitInRaid", UnitInRaid, short)
+        if (okP and inP) or (okR and inR) then
+            local okC, c = A.Quiet("UnitIsConnected", UnitIsConnected, short)
+            if okC and c then return true end
+        end
+    end
+    return not checked
+end
+Wire.SetReachable(whisperReachable)
+Y.WhisperReachable = whisperReachable
+
 function Y.EnqueueToPeer(peerName, payload, priority, dedupKey)
     local chan, target = Y.PeerChannel(peerName)
     return Wire.Enqueue(payload, chan, target, priority, dedupKey)
@@ -705,10 +734,15 @@ local function sendEnvelopeTo(peer, env, peerHasKey, allowOverflow, frameCap, vi
     return totalFrames, false
 end
 
-function Y.RequestMissing(targetPeer, ids)
+-- W \t id,id,... [\t addressee]: on GUILD (the item came in there) only the addressee answers, on GUILD.
+function Y.RequestMissing(targetPeer, ids, viaGuild)
     if not targetPeer or type(ids) ~= "table" or #ids == 0 then return end
     local slice = {}
     for i = 1, min(10, #ids) do slice[i] = ids[i] end
+    if viaGuild and isInGuild() then
+        Wire.Enqueue("W\t" .. concat(slice, ",") .. "\t" .. targetPeer, "GUILD", nil, Wire.PRI_NORMAL)
+        return
+    end
     Y.EnqueueToPeer(targetPeer, "W\t" .. concat(slice, ","), Wire.PRI_NORMAL)
 end
 
@@ -957,8 +991,11 @@ local function handlePayload(line, chan, sender)
     end
 
     if tag == "W\t" then
+        local list, addr = string.match(line, "^W\t([^\t]*)\t?([^\t]*)$")
+        if not list then return end
+        local viaGuild = (chan == "GUILD")
+        if chan ~= "WHISPER" and chan ~= "BNET" and (not viaGuild or addr ~= A.PlayerFullName()) then return end
         Y.TouchPeer(sender, nil, chan, nil, nil)
-        local list = sub(line, 3)
         local sent = 0
         for id in gmatch(list, "[%w_%-]+") do
             if sent >= 10 then break end
@@ -966,7 +1003,12 @@ local function handlePayload(line, chan, sender)
                 local wantKid = sub(id, 3)
                 for _, c in pairs(A.RealmDB().certs) do
                     if c.kid == wantKid then
-                        Y.EnqueueToPeer(sender, Wire.EncodeCert(c), Wire.PRI_LOW, id)
+                        if viaGuild then
+                            Wire.Enqueue(Wire.EncodeCert(c), "GUILD", nil, Wire.PRI_LOW, id)
+                            state.certSentAt[certChanKey("GUILD", nil, wantKid)] = mNow
+                        else
+                            Y.EnqueueToPeer(sender, Wire.EncodeCert(c), Wire.PRI_LOW, id)
+                        end
                         notePeerCert(sender, wantKid)
                         sent = sent + 1
                         break
@@ -975,7 +1017,7 @@ local function handlePayload(line, chan, sender)
             else
                 local env = Store.RawEnvelope(id)
                 if env then
-                    sendEnvelopeTo(sender, env, nil)
+                    sendEnvelopeTo(sender, env, nil, nil, nil, viaGuild)
                     sent = sent + 1
                 end
             end
@@ -1030,7 +1072,7 @@ local function handlePayload(line, chan, sender)
             local q = state.pendingCertQueue[ck]
             if not q then q = {}; state.pendingCertQueue[ck] = q end
             if #q < 6 then q[#q + 1] = env end
-            Y.RequestMissing(sender, { "K_" .. missKid })
+            Y.RequestMissing(sender, { "K_" .. missKid }, chan == "GUILD")
             return
         end
         if ok and type(reason) == "table" then
@@ -1062,7 +1104,7 @@ local function handlePayload(line, chan, sender)
                 state.dirtyFromChan = chan
             end
             if stored.kind == "R" and stored.data and stored.data.root and not Store.RawEnvelope(stored.data.root) then
-                Y.RequestMissing(sender, { stored.data.root })
+                Y.RequestMissing(sender, { stored.data.root }, chan == "GUILD")
             end
         end
         return

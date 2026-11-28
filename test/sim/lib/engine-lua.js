@@ -87,7 +87,16 @@ C_FriendList = {
     if not full then return nil end
     return { name = full, connected = connected, mobile = false }
   end,
+  GetFriendInfo = function(n)
+    local full, connected = __hostFriendByName(n)
+    if not full then return nil end
+    return { name = full, connected = connected, mobile = false }
+  end,
 }
+-- Group roster by name (live): UnitInParty / UnitInRaid / UnitIsConnected.
+function UnitInParty(n) local g = __hostGroupMember(n); return g end
+function UnitInRaid(n) local g = __hostGroupMember(n); if g and __hostState(2) then return 1 end return nil end
+function UnitIsConnected(n) local g, c = __hostGroupMember(n); return (g and c) and true or false end
 function __fire(ev, a1, a2, a3, a4)
   for i = 1, #__frames do
     local f = __frames[i]
@@ -242,6 +251,8 @@ class LuaEngine {
   }
 
   fullName(i) { return `P${i}-Realm${this.world.realm[i]}`; }
+  // "P12" or "P12-Realm0" -> 12 (-1 if not a simulated player name)
+  _playerOf(name) { const m = /^P(\d+)(?:-Realm\d+)?$/.exec(name || ''); const f = m ? Number(m[1]) : -1; return f >= 0 && f < this.world.N ? f : -1; }
 
   _bytesOf(map, key) { let b = map.get(key); if (!b) { b = this.rt.bytes(key); map.set(key, b); } return b; }
 
@@ -287,6 +298,16 @@ class LuaEngine {
         const f = w.charFriends[i][a.int(1) - 1];
         if (f === undefined) return a.retNil();
         a.retStr(self.fullName(f)); a.retBool(w.online[f] === 1);
+      },
+      __hostFriendByName(p, a) {
+        const f = self._playerOf(a.str(1));
+        if (f < 0 || !w.charFriends[i].includes(f)) return a.retNil();
+        a.retStr(self.fullName(f)); a.retBool(w.online[f] === 1);
+      },
+      __hostGroupMember(p, a) {
+        const f = self._playerOf(a.str(1)), g = w.groupOf[i];
+        const inG = f >= 0 && f !== i && g >= 0 && w.groupOf[f] === g;
+        a.retBool(inG); a.retBool(inG && w.online[f] === 1);
       },
       __hostGot(p, a) { self._got(i, a.str(1), a.str(2)); },
       __hostRx(p, a) {
