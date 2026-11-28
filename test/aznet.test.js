@@ -761,4 +761,111 @@ test('10. Cap on one S summary: at most SYNC_MAX_FRAMES wire frames queued per h
   assert.equal(alice.json(`select(2, AzNet.Store.Digest())`), 9, 'Alice also received Bob post');
 });
 
+test('11. Sharded Bloom summaries: large stores (>180 items) partition into <idx>.<bits> shards without saturating', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: null });
+  const bob = bus.addNode('Bob', { guild: null });
+  const deliver = (to, from, line) => to.deliverAddon('AzNet1', line, 'WHISPER', from + '-Forever');
+
+  // Install host SHA-256 + deterministic fast-sig helper so seeding 520 signed envelopes takes <1s in JS Lua.
+  for (const n of [alice, bob]) {
+    lua.lua_pushcfunction(n.L, (Ls) => {
+      const msg = lua.lua_tojsstring(Ls, 1);
+      const raw = crypto.createHash('sha256').update(msg, 'latin1').digest();
+      lua.lua_pushlstring(Ls, raw, raw.length);
+      return 1;
+    });
+    lua.lua_setglobal(n.L, '__fastSha');
+    n.exec(`
+      local A, C = AzNet, AzNet.Crypto
+      C.SHA256Raw = __fastSha
+      function C.GenerateKeyPair(extra)
+        local priv = C.HashId("priv:" .. A.PlayerFullName() .. ":" .. tostring(extra), 22)
+        local pub = C.HashId("pub:" .. priv, 32)
+        return priv, pub, C.KeyId(pub)
+      end
+      function C.ValidatePubKey(pub) return type(pub) == "string" and #pub == 32 end
+      function C.Sign(priv, pub, msg) return C.HashId("sig:" .. pub .. ":" .. tostring(msg), 32) .. "AAAAAAAAAAA" end
+      function C.Verify(pub, msg, sig) return sig == C.HashId("sig:" .. pub .. ":" .. tostring(msg), 32) .. "AAAAAAAAAAA" end
+      A.DB().identity = {}
+      A.RealmDB().certs = {}
+      A.Store.EnsureIdentity()
+    `);
+  }
+
+  // Alice authors 20 posts and 25 distinct voters cast votes across them (20 + 500 = 520 envelopes, only 26 certs).
+  // Bob holds all 20 posts + the first 480 votes (500 items), missing the last 20 votes spread across shards.
+  const seeded = alice.json(`(function()
+    local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
+    C.MintPoW = function() return "A" end
+    C.VerifyPoW = function() return true end
+    local certs, envs, posts = { W.EncodeCert(S.MyCert()) }, {}, {}
+    for pIdx = 1, 20 do
+      local p = assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "Thread " .. pIdx, body = "body " .. pIdx }))
+      posts[pIdx] = p.id
+      envs[#envs + 1] = W.EncodeEnvelope(S.RawEnvelope(p.id))
+    end
+    local ts = AzNet.Now()
+    local vKeys = {}
+    for v = 1, 25 do
+      local vAuthor = "Voter" .. v .. "-Forever"
+      local vPriv, vPub, vKid = C.GenerateKeyPair("v" .. v)
+      local c = { author = vAuthor, kid = vKid, pub = vPub, ts = ts, sig = C.Sign(vPriv, vPub, S.CertSignString(vAuthor, vKid, vPub, ts)) }
+      assert(S.IngestCert(c, vAuthor))
+      certs[#certs + 1] = W.EncodeCert(c)
+      vKeys[v] = { author = vAuthor, priv = vPriv, pub = vPub, kid = vKid }
+    end
+    for pIdx = 1, 20 do
+      for v = 1, 25 do
+        local vk = vKeys[v]
+        local wire = posts[pIdx] .. "\\t1"
+        local env = { kind = "V", author = vk.author, kid = vk.kid, ts = ts, pow = "A", sig = C.Sign(vk.priv, vk.pub, S.EnvSignString("V", vk.author, vk.kid, ts, "A", wire)), wire = wire }
+        local ok, stored = S.IngestEnvelope(env, vk.author)
+        assert(ok)
+        envs[#envs + 1] = W.EncodeEnvelope(stored)
+      end
+    end
+    return { certs = certs, envs = envs, bits = S.BloomShardBits(0) }
+  end)()`);
+  assert.equal(seeded.bits, 2, '520 items select 2 shard bits (4 shards of ~130 items, < 180/shard)');
+
+  // Seed Bob with all 26 certs + the first 500 envelopes (20 posts + 480 votes).
+  const luaCerts = seeded.certs.map(s => JSON.stringify(s)).join(',');
+  const luaEnvs = seeded.envs.slice(0, 500).map(s => JSON.stringify(s)).join(',');
+  bob.exec(`
+    local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
+    C.VerifyPoW = function() return true end
+    local certs = { ${luaCerts} }
+    local envs = { ${luaEnvs} }
+    for i = 1, #certs do assert(S.IngestCert(W.DecodeCert(certs[i]), nil)) end
+    for i = 1, #envs do assert(S.IngestEnvelope(W.DecodeEnvelope(envs[i]), nil)) end
+  `);
+  assert.equal(bob.json(`select(2, AzNet.Store.Digest())`), 500);
+
+  // Verify Bob's summary uses shard "<idx>.2" and stays unsaturated (< 35% of the 1024 bits set, vs ~77% unsharded!).
+  const summaryLine = bob.exec(`return (AzNet.Sync.MakeSummary("Q"))`);
+  const parts = summaryLine.split('\t');
+  assert.match(parts[3], /^[0-3]\.2$/, 'summary advertises a 2-bit shard');
+  const setBits = bob.json(`(function()
+    local bf = AzNet.Crypto.BloomDecode(${JSON.stringify(parts[4])})
+    local ones = 0
+    for i = 1, 128 do
+      local b = bf.bytes[i]
+      while b > 0 do ones = ones + (b % 2); b = math.floor(b / 2) end
+    end
+    return ones
+  end)()`);
+  assert.ok(setBits < 360, `sharded Bloom set only ${setBits}/1024 bits (< 35% occupancy)`);
+
+  // One beacon from Alice triggers Bob's 4-shard sweep, reconciling all 20 missing votes cleanly.
+  const mark = bus.wireLog.length;
+  deliver(bob, 'Alice', alice.exec(`return AzNet.Sync.MakeBeacon()`));
+  bus.tickAll(160, 0.25);
+  assert.equal(bob.json(`select(2, AzNet.Store.Digest())`), 520, 'Bob reconciled all 520 envelopes across 4 shards');
+  assert.equal(bob.exec(`return (AzNet.Store.Digest())`), alice.exec(`return (AzNet.Store.Digest())`), 'digests agree at 520 items');
+  const shardsAsked = bus.wireLog.slice(mark).filter(f => f.from === 'Bob-Forever' && f.text.startsWith('S\tQ\t')).map(f => f.text.split('\t')[3]);
+  assert.ok(shardsAsked.every(s => /^[0-3]\.2$/.test(s)), `all Q requests used 2-bit shards: ${shardsAsked.join(', ')}`);
+});
+
+
 

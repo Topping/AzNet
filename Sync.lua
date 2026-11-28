@@ -57,6 +57,7 @@ local state = {
     peerFollowUp = {},        -- peer -> { dueAt = monoTime, peerDigest = str }
     peerRxSinceSync = {},     -- peer -> envelopes received from peer since our last S summary
     peerRxFramesSinceSync = {}, -- peer -> estimated wire frames received from peer since our last S summary
+    peerShardCursor = {},     -- peer -> next shard index when our Bloom filter is sharded
     peerLastInboundAt = {},   -- peer -> monoTime of last item/summary frame received from peer
     certSentAt = {},          -- destKey -> monoTime (avoids redundant K cert spam)
     peerCerts = {},           -- peer -> { n, kids = { [kid] = true } }: certs the peer demonstrably holds
@@ -438,13 +439,16 @@ end
 
 -- S \t Q|A \t digest \t shard \t salt:bloom
 --   Q = request ("send me what this summary lacks, then tell me what you lack"), A = the response to a Q.
---   shard = "<index>.<bits>": which slice of the id space the summary covers ("0.0" = all of it).
-function Y.MakeSummary(kind)
+--   shard = "<index>.<bits>": which 1/2^bits slice of SHA-256(id:ts) byte 9 this 1024-bit Bloom covers ("0.0" = all).
+function Y.MakeSummary(kind, shardIdx, shardBits)
     state.syncSaltSeq = (state.syncSaltSeq + 1) % 4096
     local salt = A.EncodeInt((A.Now() % 4096) * 64 + (state.syncSaltSeq % 64))
-    local bf = Store.BuildBloom(salt)
+    local bits = floor(shardBits ~= nil and shardBits or Store.BloomShardBits(0))
+    local mod = 2 ^ bits
+    local idxShard = floor((shardIdx or 0) % mod)
+    local bf = Store.BuildBloom(salt, idxShard, bits)
     local digest = Store.Digest()
-    return concat({ "S", kind == "A" and "A" or "Q", digest, "0.0", Crypto.BloomEncode(bf) }, "\t")
+    return concat({ "S", kind == "A" and "A" or "Q", digest, format("%d.%d", idxShard, bits), Crypto.BloomEncode(bf) }, "\t"), idxShard, bits
 end
 
 function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
@@ -467,9 +471,12 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
     local mNow = A.MonoTime()
     local force = opts and opts.force or false
     local isFollowUp = opts and opts.followUp or false
+    local bits = Store.BloomShardBits(opts and opts.minShardBits or 0)
+    local mod = 2 ^ bits
+    local maxStaleTries = 2 * mod
     local pairKey = knownPeerDigest and (myDigest .. ":" .. knownPeerDigest) or nil
     local stale = state.peerStalePair[targetPeer]
-    if not force and pairKey and stale and stale.pair == pairKey and stale.tries >= 2 and mNow < stale.untilAt then
+    if not force and pairKey and stale and stale.pair == pairKey and stale.tries >= maxStaleTries and mNow < stale.untilAt then
         state.peerFollowUp[targetPeer] = nil
         state.slottedSync[targetPeer] = nil
         return false
@@ -498,6 +505,17 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
         return false
     end
 
+    local sIdx = opts and opts.shardIdx
+    if sIdx == nil then
+        sIdx = (state.peerShardCursor[targetPeer] or 0) % mod
+        -- Only advance the shard cursor when we did not truncate the previous visit to that shard.
+        if not (opts and opts.sameShard) then
+            state.peerShardCursor[targetPeer] = (sIdx + 1) % mod
+        end
+    else
+        sIdx = sIdx % mod
+    end
+
     state.peerSyncAt[targetPeer] = mNow
     state.peerRxSinceSync[targetPeer] = 0
     state.peerRxFramesSinceSync[targetPeer] = 0
@@ -513,12 +531,18 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
             state.peerStalePair[targetPeer] = { pair = pairKey, tries = 1, untilAt = mNow + Y.SYNC_STALE_COOLDOWN }
         end
     end
+    local prevRem = opts and opts.shardsRemaining
+    local shardsRem = (prevRem ~= nil) and prevRem or (mod - 1)
     state.peerFollowUp[targetPeer] = {
         dueAt = mNow + Y.SYNC_PEER_FOLLOWUP_SEC,
         peerDigest = knownPeerDigest,
+        lastShardIdx = sIdx,
+        shardBits = bits,
+        shardsRemaining = shardsRem,
     }
 
-    return Y.EnqueueToPeer(targetPeer, Y.MakeSummary("Q"), Wire.PRI_LOW, "SQ_" .. targetPeer)
+    local summary = Y.MakeSummary("Q", sIdx, bits)
+    return Y.EnqueueToPeer(targetPeer, summary, Wire.PRI_LOW, "SQ_" .. targetPeer)
 end
 
 -- Queue one stored envelope for a peer, preceded by its cert only if the peer cannot be shown to hold it.
@@ -680,7 +704,10 @@ local function handlePayload(line, chan, sender)
 
     if tag == "S\t" then
         local sKind, peerDigest, shard, bfEnc = string.match(line, "^S\t([QA])\t(%x+)\t(%d+%.%d+)\t(.+)$")
-        if not sKind or shard ~= "0.0" then return end
+        if not sKind then return end
+        local sIdxS, sBitsS = string.match(shard, "^(%d+)%.(%d+)$")
+        local sIdx, sBits = tonumber(sIdxS), tonumber(sBitsS)
+        if not (sIdx and sBits and sBits >= 0 and sBits <= Store.BLOOM_MAX_BITS and sIdx < (2 ^ sBits)) then return end
         state.peerLastInboundAt[sender] = mNow
         Y.TouchPeer(sender, nil, chan, peerDigest, nil)
         state.slottedSync[sender] = nil
@@ -692,7 +719,7 @@ local function handlePayload(line, chan, sender)
         end
         local bf = Crypto.BloomDecode(bfEnc)
         if not bf then return end
-        local missing, peerHasKey, _, commonDigest = Store.MissingForBloom(bf, Y.SYNC_BATCH_ITEMS)
+        local missing, peerHasKey, _, commonDigest = Store.MissingForBloom(bf, Y.SYNC_BATCH_ITEMS, sIdx, sBits)
         local needReplyA = (sKind == "Q" and commonDigest ~= peerDigest and A.DB().cfg.whisperSync)
         local frameBudget = needReplyA and (Y.SYNC_MAX_FRAMES - 1) or Y.SYNC_MAX_FRAMES
         local framesUsed, sentItems = 0, 0
@@ -706,13 +733,19 @@ local function handlePayload(line, chan, sender)
         -- hold something we lack (commonDigest == peerDigest proves its store is a subset of ours). It is queued
         -- behind the envelopes, so its arrival marks the end of the batch. A response is never answered.
         if needReplyA then
+            local myBits = Store.BloomShardBits(0)
+            local aIdx = sIdx % (2 ^ myBits)
+            state.peerShardCursor[sender] = (aIdx + 1) % (2 ^ myBits)
             state.peerRxSinceSync[sender] = 0
             state.peerRxFramesSinceSync[sender] = 0
             state.peerFollowUp[sender] = {
                 dueAt = mNow + Y.SYNC_PEER_FOLLOWUP_SEC,
                 peerDigest = peerDigest,
+                lastShardIdx = aIdx,
+                shardBits = myBits,
+                shardsRemaining = (2 ^ myBits) - 1,
             }
-            Y.EnqueueToPeer(sender, Y.MakeSummary("A"), Wire.PRI_LOW, "SA_" .. sender)
+            Y.EnqueueToPeer(sender, (Y.MakeSummary("A", aIdx, myBits)), Wire.PRI_LOW, "SA_" .. sender)
         end
         if sentItems > 0 and type(iZeroth) == "table" and type(iZeroth.SetIsland) == "function" then
             pcall(iZeroth.SetIsland, "aznet", {
@@ -854,12 +887,31 @@ function Y.Tick(mNow)
             local p = rdb.peers[peerName]
             local rxCount = state.peerRxSinceSync[peerName] or 0
             local rxFrames = state.peerRxFramesSinceSync[peerName] or 0
+            local hitBatchCap = (rxCount >= Y.SYNC_BATCH_ITEMS or rxFrames >= (Y.SYNC_MAX_FRAMES - 2))
             if not p or (p.offlineUntil and p.offlineUntil > now) or (p.digest and p.digest == myDigest) then
                 state.peerFollowUp[peerName] = nil
-            elseif rxCount >= Y.SYNC_BATCH_ITEMS or rxFrames >= (Y.SYNC_MAX_FRAMES - 2) then
+            elseif hitBatchCap then
                 if firedFollowUps < 2 then
                     state.peerFollowUp[peerName] = nil
-                    if Y.SendSyncSummary(peerName, p.digest or fu.peerDigest, { followUp = true }) then
+                    -- Stay on the same shard if it truncated, so we drain it before moving on.
+                    if Y.SendSyncSummary(peerName, p.digest or fu.peerDigest, {
+                        followUp = true,
+                        shardIdx = fu.lastShardIdx,
+                        minShardBits = fu.shardBits,
+                        shardsRemaining = fu.shardsRemaining,
+                        sameShard = true,
+                    }) then
+                        firedFollowUps = firedFollowUps + 1
+                    end
+                end
+            elseif not fu.deferred and (fu.shardsRemaining or 0) > 0 and mNow - (state.peerLastInboundAt[peerName] or -999) >= 1.5 then
+                if firedFollowUps < 2 then
+                    state.peerFollowUp[peerName] = nil
+                    if Y.SendSyncSummary(peerName, p.digest or fu.peerDigest, {
+                        followUp = true,
+                        minShardBits = fu.shardBits,
+                        shardsRemaining = fu.shardsRemaining - 1,
+                    }) then
                         firedFollowUps = firedFollowUps + 1
                     end
                 end

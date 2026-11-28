@@ -71,6 +71,7 @@ local idx = {
     tombstones = {},   -- targetId -> deleteEnv
     authorCount = {},  -- authorKey -> number of stored posts + replies (what the per-author quota limits)
     rej = {},          -- negative cache: item key (id:ts) -> monotonic expiry; survives RebuildIndex
+    rejByte = {},      -- item key -> 9th byte of SHA-256(id:ts), for Bloom shard selection
     rejCount = 0,
     rejKeys = {},      -- author:kid of certs we refused -> monotonic expiry
     rejKeyCount = 0,
@@ -122,8 +123,10 @@ S.ItemKey = itemKey
 S.REJECT_CACHE_MAX = 512
 S.REJECT_KEYS_MAX = 128
 S.REJECT_TTL = 3600
+S.BLOOM_MAX_PER_SHARD = 180
+S.BLOOM_MAX_BITS = 4
 
-local function cachePut(tbl, countField, maxN, key, ttl)
+local function cachePut(tbl, countField, maxN, key, ttl, auxTbl)
     local mNow = A.MonoTime()
     if not tbl[key] then
         if idx[countField] >= maxN then
@@ -131,6 +134,7 @@ local function cachePut(tbl, countField, maxN, key, ttl)
             for k, exp in pairs(tbl) do
                 if exp <= mNow then
                     tbl[k] = nil
+                    if auxTbl then auxTbl[k] = nil end
                     idx[countField] = idx[countField] - 1
                 elseif not soonestAt or exp < soonestAt then
                     soonestK, soonestAt = k, exp
@@ -138,6 +142,7 @@ local function cachePut(tbl, countField, maxN, key, ttl)
             end
             if idx[countField] >= maxN and soonestK then
                 tbl[soonestK] = nil
+                if auxTbl then auxTbl[soonestK] = nil end
                 idx[countField] = idx[countField] - 1
             end
         end
@@ -146,19 +151,25 @@ local function cachePut(tbl, countField, maxN, key, ttl)
     tbl[key] = mNow + (ttl or S.REJECT_TTL)
 end
 
-local function cacheHas(tbl, countField, key)
+local function cacheHas(tbl, countField, key, auxTbl)
     local exp = tbl[key]
     if not exp then return false end
     if exp <= A.MonoTime() then
         tbl[key] = nil
+        if auxTbl then auxTbl[key] = nil end
         idx[countField] = idx[countField] - 1
         return false
     end
     return true
 end
 
-local function rejectRemember(key, ttl) cachePut(idx.rej, "rejCount", S.REJECT_CACHE_MAX, key, ttl) end
-local function rejectHas(key) return cacheHas(idx.rej, "rejCount", key) end
+local function rejectRemember(key, ttl)
+    cachePut(idx.rej, "rejCount", S.REJECT_CACHE_MAX, key, ttl, idx.rejByte)
+    if not idx.rejByte[key] then
+        idx.rejByte[key] = string.byte(Crypto.SHA256Raw(key), 9)
+    end
+end
+local function rejectHas(key) return cacheHas(idx.rej, "rejCount", key, idx.rejByte) end
 
 -- Is this envelope version in the negative cache (refused earlier, do not ask for it or offer it again)?
 function S.IsRejected(id, ts)
@@ -1001,29 +1012,47 @@ function S.ListBoards(app, defaults)
     return out
 end
 
--- Returns (1) the prioritized envelopes missing from a peer's Bloom summary, at most maxItems, (2) the set of
--- author:kid keys the peer demonstrably holds a cert for (it holds an envelope signed by that key), and (3) how
--- many envelopes were missing in total, and (4) the digest of our store WITHOUT the missing envelopes. The digest
--- is additive, so if (4) equals the digest the peer advertised, the peer's store is a subset of ours: it holds
--- nothing we lack and need not be asked for its own missing-list. (A Bloom false positive or an item only the
--- peer holds makes the two differ, which errs on the side of asking.) Summaries cover envelopes only; certs are
--- shipped by the caller with the envelopes that need them.
-function S.MissingForBloom(bf, maxItems)
+function S.BloomShardBits(minBits)
+    ensureIndex()
+    local bits = max(0, min(S.BLOOM_MAX_BITS, floor(tonumber(minBits) or 0)))
+    local total = idx.envCount + idx.rejCount
+    while bits < S.BLOOM_MAX_BITS and total > S.BLOOM_MAX_PER_SHARD * (2 ^ bits) do
+        bits = bits + 1
+    end
+    return bits
+end
+
+local function envShardByte(id, e)
+    local h = idx.hk[id]
+    if h and #h >= 9 then return string.byte(h, 9) end
+    local full = sub(Crypto.SHA256Raw(itemKey(id, e.ts)), 1, 9)
+    idx.hk[id] = full
+    return string.byte(full, 9)
+end
+
+-- Returns (1) the prioritized envelopes missing from a peer's Bloom summary in shard (shardIdx, shardBits), at most
+-- maxItems, (2) the set of author:kid keys the peer demonstrably holds a cert for, (3) how many envelopes were missing
+-- in this shard, and (4) our store digest minus those missing envelopes. Because the digest is additive over the whole
+-- store, (4) == peerDigest proves the peer already holds every item in all other shards and holds nothing we lack.
+function S.MissingForBloom(bf, maxItems, shardIdx, shardBits)
     ensureIndex()
     maxItems = maxItems or 24
+    shardBits = max(0, min(S.BLOOM_MAX_BITS, floor(tonumber(shardBits) or 0)))
+    local mod = 2 ^ shardBits
+    shardIdx = (floor(tonumber(shardIdx) or 0)) % mod
     local rdb = A.RealmDB()
     local now = A.Now()
     local cands = {}
     local peerHasKey = {}     -- author:kid of every envelope the summary contains => the peer holds that cert
     for id, e in pairs(rdb.envs) do
-        if Crypto.BloomHas(bf, itemKey(id, e.ts)) then
-            peerHasKey[e.author .. ":" .. e.kid] = true
-        else
-            -- Muted authors are served too: a mute is a local display filter (queries, scores), while the
-            -- store, its digest and what is relayed must be the same on every peer - a muter that withheld
-            -- these envelopes would advertise a digest its peers can never reach. They sort last (see
-            -- retentionPriority) and are the first to go when the store is full.
-            cands[#cands + 1] = e
+        if mod == 1 or (envShardByte(id, e) % mod == shardIdx) then
+            if Crypto.BloomHas(bf, itemKey(id, e.ts)) then
+                peerHasKey[e.author .. ":" .. e.kid] = true
+            else
+                -- Muted authors are served too: a mute is a local display filter (queries, scores), while the
+                -- store, its digest and what is relayed must be the same on every peer.
+                cands[#cands + 1] = e
+            end
         end
     end
     sort(cands, function(a, b) return retentionPriority(a, now) > retentionPriority(b, now) end)
@@ -1040,15 +1069,37 @@ function S.MissingForBloom(bf, maxItems)
     return out, peerHasKey, #cands, string.format("%04x%04x%04x%04x", c1, c2, c3, c4)
 end
 
-function S.BuildBloom(salt)
+function S.BuildBloom(salt, shardIdx, shardBits)
     ensureIndex()
+    shardBits = max(0, min(S.BLOOM_MAX_BITS, floor(tonumber(shardBits) or 0)))
+    local mod = 2 ^ shardBits
+    shardIdx = (floor(tonumber(shardIdx) or 0)) % mod
     local bf = Crypto.BloomNew(salt)
     local rdb = A.RealmDB()
-    for id, e in pairs(rdb.envs) do Crypto.BloomAdd(bf, itemKey(id, e.ts)) end
+    if mod == 1 then
+        for id, e in pairs(rdb.envs) do Crypto.BloomAdd(bf, itemKey(id, e.ts)) end
+    else
+        for id, e in pairs(rdb.envs) do
+            if envShardByte(id, e) % mod == shardIdx then
+                Crypto.BloomAdd(bf, itemKey(id, e.ts))
+            end
+        end
+    end
     -- Advertise what we refused as if we held it: nobody should keep offering those.
     local mNow = A.MonoTime()
     for key, exp in pairs(idx.rej) do
-        if exp > mNow then Crypto.BloomAdd(bf, key) end
+        if exp > mNow then
+            if mod == 1 then
+                Crypto.BloomAdd(bf, key)
+            else
+                local b9 = idx.rejByte[key]
+                if not b9 then
+                    b9 = string.byte(Crypto.SHA256Raw(key), 9)
+                    idx.rejByte[key] = b9
+                end
+                if b9 % mod == shardIdx then Crypto.BloomAdd(bf, key) end
+            end
+        end
     end
     return bf
 end
