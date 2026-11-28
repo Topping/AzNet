@@ -81,6 +81,7 @@ function runSim(sc, opts = {}) {
     peakRssMB: Math.round(process.memoryUsage().rss / 1048576),
     cpuSec: Math.round((process.cpuUsage(cpu0).user + process.cpuUsage(cpu0).system) / 1e4) / 100,
   };
+  if (engineName === 'lua') summary.timing.luaWorkers = 1;
   const budgets = require('./budgets');
   summary.shared = budgets.sharedMetrics(summary);
   summary.budgets = budgets.score(summary, limits.p);
@@ -89,10 +90,15 @@ function runSim(sc, opts = {}) {
 
 // Same as runSim, but prepares the Lua runtime first (wasmoon instances are created asynchronously).
 // scenario.luaRuntime / AZNET_LUA_RUNTIME choose it: 'wasmoon' (default when installed) or 'fengari'.
+// Lua runs with more than one worker (scenario.luaWorkers, opts.workers; see lib/lua-par.js) go to
+// the multi-threaded engine, which gives the same summary as this in-process one.
 async function runSimAsync(sc, opts = {}) {
   const nAd = Math.max(2, Math.min(sc.players, Math.round(sc.adoption.rate * sc.players)));
   const engine = sc.engine !== 'auto' ? sc.engine : (nAd <= sc.luaMaxAdopters ? 'lua' : 'abstract');
   if (engine === 'lua' && !opts.runtime) {
+    const { luaWorkerCount, runSimParallel } = require('./lua-par');
+    const workers = opts.workers || luaWorkerCount(sc, nAd);
+    if (workers > 1 || process.env.AZNET_LUA_THREADED) return runSimParallel(sc, { ...opts, workers });
     const { createRuntime, defaultRuntimeName } = require('./lua-host');
     opts = { ...opts, runtime: await createRuntime(sc.luaRuntime || defaultRuntimeName(), nAd) };
   }

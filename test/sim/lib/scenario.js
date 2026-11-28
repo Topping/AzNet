@@ -17,6 +17,8 @@ const DEFAULTS = {
   engine: 'auto',        // 'lua' | 'abstract' | 'auto' (lua up to luaMaxAdopters adopters)
   luaMaxAdopters: 400,
   luaRuntime: null,      // 'wasmoon' | 'fengari'; null = wasmoon when installed (see lib/lua-host.js)
+  luaWorkers: 'auto',    // worker threads for the lua engine: number, or 'auto' (see lib/lua-par.js luaWorkerCount)
+  luaMinPerWorker: 48,   // 'auto' only: fewest Lua clients per worker thread
 
   realms: { count: 1, allianceShare: 0.5, sizeSkew: 0 },
 
