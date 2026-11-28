@@ -31,6 +31,8 @@ Scenario
   --engine E               lua | abstract | auto (default auto: lua up to luaMaxAdopters)
   --limits P               client rule profile: forever (default) | retail | classic-yell | none
   --runtime R              Lua runtime for the lua engine: wasmoon (default when installed) | fengari
+  --workers N              worker threads for the lua engine (default auto: one per luaMinPerWorker
+                           clients, up to the cores; the summary is the same for any N)
   --set path=value         override any scenario field, repeatable (e.g. --set guilds.maxSize=200)
   --addon-dir DIR          load the addon .lua sources from another checkout (lua engine)
 
@@ -80,6 +82,7 @@ function parseArgs(argv) {
       case '--engine': a.set.engine = next(); break;
       case '--limits': a.set['client.limits'] = next(); break;
       case '--runtime': a.set.luaRuntime = next(); break;
+      case '--workers': a.set.luaWorkers = Number(next()); break;
       case '--set': { const kv = next(); const p = kv.indexOf('='); a.set[kv.slice(0, p)] = parseValue(kv.slice(p + 1)); break; }
       case '--addon-dir': a.addonDir = next(); break;
       case '--out': a.out = next(); break;
@@ -159,7 +162,8 @@ function avgSummaries(list) {
 function memEstimateMB(sc) {
   const adopters = sc.players * sc.adoption.rate;
   const lua = sc.engine === 'lua' || (sc.engine === 'auto' && adopters <= sc.luaMaxAdopters);
-  return Math.round(lua ? 300 + adopters * 2.5 : 100 + adopters * 0.17);
+  // Lua: measured 0.5 GB at 400 clients, 2.3 GB at 2,000 and 2.8 GB at 3,000 (wasm heaps, threaded engine).
+  return Math.round(lua ? 400 + adopters * 1.2 : 100 + adopters * 0.17);
 }
 
 function progress(args) {

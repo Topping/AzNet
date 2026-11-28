@@ -359,6 +359,43 @@ class Metrics {
   // BNSendGameData to a friend who just went offline fails at the API: nothing leaves the client.
   bnetRefused() { this.whispers.bnetToOffline++; }
 
+  // ------------------------------------------------------------------ replay
+  // Applies an event log recorded by one partition of a multi-threaded Lua run (lib/lua-par.js)
+  // through the same methods the in-process engine calls, so both paths share one Metrics. `ev` is a
+  // Float64Array of [op, args...] records (REPLAY_OPS) and [from, to) the range to apply. Broadcast
+  // audiences are recomputed from this.world, which the caller holds at the point of recording.
+  // Unknown ops go to onOther(op, ev, k), which returns the offset of the next record.
+  replay(ev, from, to, onOther) {
+    const O = REPLAY_OPS;
+    let k = from;
+    while (k < to) {
+      const op = ev[k];
+      switch (op) {
+        case O.GAIN: this.gain(ev[k + 1], ev[k + 2], ev[k + 3]); k += 4; break;
+        case O.GAIN_CERT: this.gainCert(ev[k + 1], ev[k + 2], ev[k + 3]); k += 4; break;
+        case O.NEW_ITEM: {
+          const idx = this.newItem(CLASSES[ev[k + 1]], ev[k + 2], ev[k + 3]);
+          if (idx !== ev[k + 4]) throw new Error(`replay: item ${idx} recorded as ${ev[k + 4]}`);
+          k += 5; break;
+        }
+        case O.TRACK_CERT: this.trackCert(ev[k + 1], ev[k + 2]); k += 3; break;
+        case O.ITEM_TX: this.itemTx(ev[k + 1], ev[k + 2]); k += 3; break;
+        case O.ITEM_RX: this.itemRx(ev[k + 1], ev[k + 2], ev[k + 3], ev[k + 4]); k += 5; break;
+        case O.CONTENT: this.content(ev[k + 1]); k += 2; break;
+        case O.BROADCAST: {
+          const s = ev[k + 2], ch = ev[k + 3];
+          this.broadcast(ev[k + 1], s, ch, ev[k + 4], ev[k + 5], this.world.audience(s, ch));
+          k += 6; break;
+        }
+        case O.UNICAST: this.unicast(ev[k + 1], ev[k + 2], ev[k + 3], ev[k + 4], ev[k + 5], ev[k + 6], ev[k + 7]); k += 8; break;
+        case O.BNET_REFUSED: this.bnetRefused(); k += 1; break;
+        default:
+          if (!onOther) throw new Error(`replay: unknown op ${op}`);
+          k = onOther(op, ev, k);
+      }
+    }
+  }
+
   // Call once per engine step.
   clock(t, engine) {
     const sec = Math.floor(t);
@@ -724,4 +761,11 @@ class Metrics {
   }
 }
 
-module.exports = { Metrics, TAGS, TAG, CLASSES, CLS, quantiles, round };
+// Record layouts for Metrics.replay (op, then the method's arguments; NEW_ITEM adds the index the
+// recorder assigned, BROADCAST omits the audience).
+const REPLAY_OPS = {
+  GAIN: 1, GAIN_CERT: 2, NEW_ITEM: 3, TRACK_CERT: 4, ITEM_TX: 5, ITEM_RX: 6, CONTENT: 7,
+  BROADCAST: 8, UNICAST: 9, BNET_REFUSED: 10,
+};
+
+module.exports = { Metrics, TAGS, TAG, CLASSES, CLS, quantiles, round, REPLAY_OPS };

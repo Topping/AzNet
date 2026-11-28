@@ -233,8 +233,11 @@ class LuaEngine {
     this.textRng = substream(sc.seed, 'lua-text');
     this.sizeSamples = { P: [], R: [] };   // [textLen, wireBytes] pairs for calibration
     this.bootMs = 0;
+    // opts.owns(player): which adopters this instance runs (one partition of a multi-threaded run,
+    // see lib/lua-par.js); by default all of them.
+    this.owns = opts.owns || (() => true);
     const t0 = Date.now();
-    for (let s = 0; s < world.nAdopters; s++) this._vm(world.adPlayer[s]);
+    for (let s = 0; s < world.nAdopters; s++) if (this.owns(world.adPlayer[s])) this._vm(world.adPlayer[s]);
     this.bootMs = Date.now() - t0;
   }
 
@@ -377,9 +380,9 @@ class LuaEngine {
       else if (w.faction[dest] !== w.faction[i]) status = 3;
       else if (!w.adopter[dest]) status = 2;
       m.unicast(this.t, i, CH.WHISPER, tag, bytes, dest, status);
-      if (status === 0) { this.pending.push({ dest, bnet: false, tb, cb: this._bytesOf(this.chanB, 'WHISPER'), fb: this._bytesOf(this.fromB, this.fullName(i)) }); this._noteTx(text, 1); return 0; }
+      if (status === 0) { this._pushAddon(dest, tb, 'WHISPER', i); this._noteTx(text, 1); return 0; }
       if (status === 2) { this._noteTx(text, 0); return 0; }
-      this.pending.push({ dest: i, notFound: target });
+      this._pushNotFound(i, target);
       return this.limits.p.offlineWhisperFails ? this.limits.p.offlineWhisperResult : 0;
     }
     const chan = CHAN_BY_NAME[chatType];
@@ -390,12 +393,23 @@ class LuaEngine {
     if (code) return code;
     m.broadcast(this.t, i, chan, tag, bytes, aud);
     this._noteTx(text, aud.length - 1);
+    this._pushBroadcast(aud, i, tb, chatType);
+    return 0;
+  }
+
+  // Frame queueing: everything sent in a step is delivered next step, in send order. lib/lua-par.js
+  // overrides these four to route frames to the partition that owns the recipient.
+  _pushAddon(dest, tb, chatType, from) {
+    this.pending.push({ dest, bnet: false, tb, cb: this._bytesOf(this.chanB, chatType), fb: this._bytesOf(this.fromB, this.fullName(from)) });
+  }
+  _pushBroadcast(aud, i, tb, chatType) {
     const cb = this._bytesOf(this.chanB, chatType), fb = this._bytesOf(this.fromB, this.fullName(i));
     for (let k = 0; k < aud.length; k++) {
       if (aud[k] !== i) this.pending.push({ dest: aud[k], bnet: false, tb, cb, fb });
     }
-    return 0;
   }
+  _pushNotFound(i, target) { this.pending.push({ dest: i, notFound: target }); }
+  _pushBNet(dest, tb, from) { this.pending.push({ dest, bnet: true, tb, gid: 1000 + from }); }
 
   _sendBNet(i, dest, text, tb) {
     const w = this.world;
@@ -407,7 +421,7 @@ class LuaEngine {
     const status = w.adopter[dest] ? 0 : 2;
     this.m.unicast(this.t, i, CH.BNET, tag, bytes, dest, status);
     this._noteTx(text, status === 0 ? 1 : 0);
-    if (status === 0) this.pending.push({ dest, bnet: true, tb, gid: 1000 + i });
+    if (status === 0) this._pushBNet(dest, tb, i);
     return true;
   }
 
@@ -440,16 +454,20 @@ class LuaEngine {
     this.seeding = false;
   }
 
-  _luaPublish(vm, a, targetItem) {
+  _luaPublish(vm, a, targetItem) { vm.exec(this._publishCode(a, targetItem)); }
+
+  // The Lua call that publishes action `a`. Draws the filler text from textRng, so every partition
+  // of a multi-threaded run calls it for every publish to keep the stream in step.
+  _publishCode(a, targetItem) {
     if (a.kind === 'P') {
       const title = filler(this.textRng, a.titleLen), body = filler(this.textRng, a.bodyLen);
-      vm.exec(`AzNet.PublishPost({ app = "scrolls", board = "tavern", title = ${JSON.stringify(title)}, body = ${JSON.stringify(body)} })`);
-    } else if (a.kind === 'R') {
-      const root = JSON.stringify(this.itemId[targetItem]);
-      vm.exec(`AzNet.PublishReply({ app = "scrolls", root = ${root}, parent = ${root}, body = ${JSON.stringify(filler(this.textRng, a.bodyLen))} })`);
-    } else {
-      vm.exec(`AzNet.Vote(${JSON.stringify(this.itemId[targetItem])}, ${a.val})`);
+      return `AzNet.PublishPost({ app = "scrolls", board = "tavern", title = ${JSON.stringify(title)}, body = ${JSON.stringify(body)} })`;
     }
+    if (a.kind === 'R') {
+      const root = JSON.stringify(this.itemId[targetItem]);
+      return `AzNet.PublishReply({ app = "scrolls", root = ${root}, parent = ${root}, body = ${JSON.stringify(filler(this.textRng, a.bodyLen))} })`;
+    }
+    return `AzNet.Vote(${JSON.stringify(this.itemId[targetItem])}, ${a.val})`;
   }
 
   publish(a, actor, targetItem, t) {
@@ -522,4 +540,4 @@ class LuaEngine {
   }
 }
 
-module.exports = { LuaEngine, REPO_ROOT };
+module.exports = { LuaEngine, REPO_ROOT, CHAN_BY_NAME };

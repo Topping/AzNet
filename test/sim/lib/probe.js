@@ -141,7 +141,8 @@ function probeTasks(scenario, set, { seeds = 8, horizon = 300, addonDir, pi = 0,
         scenario, set: s, addonDir, pi, probe: true,
         extraArgs: ['--probe', '--probe-child', variant, '--probe-gap', String(horizon)],
         label: `${labelPrefix}seed=${s.seed} ${variant}`,
-        memMB: Math.round(lua ? 300 + adopters * 2.5 : 150 + adopters * 0.25),
+        // multi-threaded Lua engine: ~1.2 MB per client plus the coordinator's world
+        memMB: Math.round(lua ? 400 + adopters * 1.2 : 150 + adopters * 0.25),
       });
     }
   }

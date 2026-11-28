@@ -51,7 +51,8 @@ scenario JSON ──► World (lib/world.js)            engine-independent, seed
    ClientLimits (lib/limits.js)  ◄── asked before every send by both engines
                         ▼
               ┌─ LuaEngine (lib/engine-lua.js)       one real Lua VM per AzNet client,
-              │                                       unmodified Base/Store/Wire/Sync
+              │                                       unmodified Base/Store/Wire/Sync;
+              │   lib/lua-par.js                       the same VMs split over worker threads
               └─ AbstractEngine (lib/engine-abstract.js)  struct-of-arrays model of the
                         │                                 same state machine, no VMs
                         ▼
@@ -127,7 +128,40 @@ token bucket and retries, and every retry that is refused again counts as one
     Wire's queues, dedup keys, echo cancellation, chunking and token bucket.
 
   Frame sizes come from `lib/calibration.json` (`--calibrate --fit`).
-* **`--engine auto`** (default): `lua` up to `luaMaxAdopters` (400) clients, else `abstract`.
+* **`--engine auto`** (default): `lua` up to `luaMaxAdopters` (3,000) clients, else `abstract`.
+
+### The real-Lua engine on many cores (`--workers N`, `luaWorkers`)
+
+Above a few dozen clients the Lua engine splits its VMs over worker threads (`lib/lua-par.js`,
+adopter slot mod N), and **the summary is byte-identical for any N**, including N = 1, which is the
+plain in-process `LuaEngine` (`sim.test.js` compares 1 and 4 workers; tiny-friends, single-guild and
+backlog-catchup were checked at 1, 2, 4 and 8). How:
+
+* Every worker and the coordinator (main thread) build the same seeded World and advance it in
+  lockstep. The World asks the engine two things: `has(player, item)`, answered from a
+  SharedArrayBuffer of holdings that each worker writes for its own clients, and the outcome of a
+  publish (or a preseeded item), which the owning worker posts on a small Atomics channel the other
+  workers wait on. Engine-wide random streams (login tick offsets, post text) are drawn by every
+  worker for every event, so they stay in step.
+* Each 0.25 s step is phase A (`world.advance`: logins, roster changes and publishes run on the
+  owning worker) and phase B (deliver everything sent since the last delivery, then tick every
+  online client), as in the single-process engine. Each frame carries an order key: phase, cause (a
+  global activation number in phase A, the delivery rank of the frame being handled, or the client's
+  position in the online list for a tick) and the send number within that cause. The coordinator
+  ranks each delivery batch by that key, so every client gets its frames in single-process order.
+* Workers do not keep metrics. They record the calls the engine makes into `Metrics` and the
+  coordinator replays them (`Metrics.replay`) into one `Metrics` at the same point of its own World:
+  phase-A records at their activation, phase-B records after the world step.
+* Workers adopt the main script's `process.argv[1]`: wasmoon writes it into each instance's C
+  environment before `lua_newstate`, which moves the `lua_State`, and Lua 5.4 mixes that address into
+  its string-hash seed, i.e. into `pairs()` order. (The same effect makes results depend on the
+  length of the path of the script that started the run; see the simplifications below.)
+
+`luaWorkers: "auto"` (the default) uses one worker per `luaMinPerWorker` (48) clients, at most the
+core budget minus one for the coordinator. The core budget is `AZNET_SIM_CORES` if set, else the
+logical cores; `lib/pool.js` sets it to cores / concurrent jobs for every child, so sweeps and profiles
+that run several simulations at once do not oversubscribe the machine. `summary.timing` reports the
+worker count and where the wall time went (`coordinatorSec`, `workerSec`).
 
 ## CLI
 
@@ -145,6 +179,7 @@ node test/sim/run.js --profile quick|standard|full
   --calibrate-all         the whole standing calibration set in one command
   --no-gate               with --calibrate(-all): report the calibration gate, exit 0 anyway
   --runtime R             Lua runtime for the lua engine: wasmoon (default) | fengari
+  --workers N             Lua engine worker threads (default auto; any N gives the same summary)
   --probe                 idle traffic and cost of single events (--probe-gap S = horizon)
   --seeds N               repeat over seeds (calibrate, sweep, probe)
   --jobs N                worker processes (default: logical cores - 2, limited by free memory)
@@ -177,14 +212,14 @@ Measured on this machine (Ryzen 9 7900, 24 logical cores, 31 GB):
   100%-adoption ladder rung (20,000 abstract clients, 192 s while the rest of the profile runs)
 * `full`: not run end to end; its largest member (100,000 clients) is timed below.
 
-The wall time of a profile is set by its slowest single run (each run is one thread), so "cores busy"
-stays low; seeds, sweeps and probes are where the extra cores get used (the 108-run real-Lua probe
-kept 18 of 24 busy).
+The wall time of a profile is set by its slowest single run, so "cores busy" stays low; seeds, sweeps
+and probes are where the extra cores get used (the 108-run real-Lua probe kept 18 of 24 busy). (These
+profile timings predate the multi-threaded Lua engine; the pool now splits the cores between concurrent
+runs, see "The real-Lua engine on many cores".)
 
-A single simulation is still single-threaded. `test/loadsim/partition.js` (load-sim's deterministic
-`--workers N` lockstep partitioning) is **not used here yet**: it is built around load-sim's static world,
-while this simulator's world, channel membership and metrics change during the run and would have to be
-partitioned first. Clients already draw from per-client random streams, which that step needs.
+A single real-Lua simulation with more than 48 clients runs on several threads (`lib/lua-par.js`, same
+lockstep idea as load-sim's `--workers N`, rebuilt for this simulator's dynamic world and metrics). The
+abstract engine is single-threaded.
 
 ## Scenario format
 
@@ -662,7 +697,7 @@ contains catch-up traffic, and the 300 s horizon truncates slow cascades.
 
 ## Measured scale and runtime
 
-Measured on this machine (Ryzen 9 7900, 24 logical cores, 31 GB RAM, Node 26). Each simulation is one
+Measured on this machine (Ryzen 9 7900, 24 logical cores, 31 GB RAM, Node 26). In this first table each simulation is one
 single-threaded process; the figures below are per run, taken while the other runs of the `standard`
 profile were executing alongside.
 
@@ -684,6 +719,25 @@ profile were executing alongside.
 | large-realm [abstract] | 2000 | 1.96 | 2.44 | 220 |
 | multi-realm [abstract] | 3000 | 1.28 | 1.73 | 176 |
 | large-realm 100000 [abstract] | 20000 | 28.51 | 31.77 | 1014 |
+
+The table above is from single-threaded runs. **Real Lua on worker threads** (`lib/lua-par.js`, default
+`--workers auto`), `large-realm` at 20% adoption scaled with `--players`, 900 s simulated, run one at a
+time on an otherwise quiet machine (wall includes VM boot):
+
+| AzNet clients | players | workers | wall s | CPU s | RSS MB | frames sent |
+|---|---|---|---|---|---|---|
+| 400 | 2,000 | 1 (in-process) | 32.4 | 33.5 | 612 | 64,512 |
+| 400 | 2,000 | 8 | **14.6** | 51.0 | 508 | 64,512 |
+| 1,000 | 5,000 | 20 | **22.1** | 169.2 | 1,227 | 177,338 |
+| 2,000 | 10,000 | 23 | **36.1** | 347.1 | 1,427 | 319,392 |
+| 3,000 | 15,000 | 23 | **38.6** | 420.3 | 2,783 | 379,644 |
+
+The two 400-client runs give byte-identical summaries. Scaling is limited by the per-step barrier:
+every 0.25 s step waits for the slowest worker, and with ~100 clients per worker the slowest is
+typically 1.5-2x the average (`timing.coordinatorSec.slowestB` against `workerSec.B`); messaging,
+routing and metric replay together are a few percent. 12, 16 and 23 workers on 2,000 clients were
+within noise of each other while other simulations shared the machine (54-64 s), so the CPU is
+12 cores / 24 threads and SMT gives little extra. Contended machines roughly double these times.
 
 Real-Lua cost grows with traffic as well as VM count (every delivered frame is a Lua call). The same
 390-client run (launch-day with 1,300 players, 600 s simulated) takes **64 s and 0.6 GB on wasmoon** against
@@ -727,6 +781,11 @@ Full-fidelity engine
   tables are not reset as a real relog would).
 * The default runtime is Lua 5.4 (wasmoon); the game client runs Lua 5.1. Table iteration order and
   number formatting can differ between Lua versions; `--runtime fengari` (5.3) gives a cross-check.
+* On wasmoon, `pairs()` order (and so which peers a client beacons or syncs with first) depends on
+  the length of the path of the script that started the run: emscripten stores `process.argv[1]` on
+  each instance's heap before the `lua_State` is allocated, and Lua 5.4 seeds its string hash with
+  that address. Same checkout, same command => same result; two checkouts at paths of different length
+  can differ for the same seed. Compare baselines made from the same path.
 
 Abstract engine
 * A listener's view of who spoke on a broadcast channel is kept per channel and

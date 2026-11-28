@@ -15,8 +15,10 @@ const DEFAULTS = {
   duration: 600,         // simulated seconds
   step: 0.25,            // engine step (s); frames sent in step k are delivered in step k+1
   engine: 'auto',        // 'lua' | 'abstract' | 'auto' (lua up to luaMaxAdopters adopters)
-  luaMaxAdopters: 400,
+  luaMaxAdopters: 3000,  // 3,000 real-Lua clients x 900 s take about a minute on 24 threads (lib/lua-par.js)
   luaRuntime: null,      // 'wasmoon' | 'fengari'; null = wasmoon when installed (see lib/lua-host.js)
+  luaWorkers: 'auto',    // worker threads for the lua engine: number, or 'auto' (see lib/lua-par.js luaWorkerCount)
+  luaMinPerWorker: 48,   // 'auto' only: fewest Lua clients per worker thread
 
   realms: { count: 1, allianceShare: 0.5, sizeSkew: 0 },
 
