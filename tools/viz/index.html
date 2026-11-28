@@ -1,0 +1,780 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AzNet Mesh Replay</title>
+<!--
+  AzNet Mesh Replay - static viewer for traces produced by test/sim/run.js --trace.
+  No build step, no server, no external libraries: open this file in a browser.
+  Everything that should end up in a screen recording is drawn on one 1920x1080
+  canvas; the controls below it are plain HTML and are not captured.
+-->
+<style>
+  :root { color-scheme: dark; --bg:#07090d; --panel:#10131a; --line:#232836; --text:#f0efec; --text2:#a9adb8; --muted:#6c7280; --accent:#6ef0a8; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:14px/1.4 "Segoe UI", system-ui, -apple-system, Roboto, sans-serif; }
+  body { display:flex; flex-direction:column; }
+  #stageWrap { flex:1; min-height:0; display:flex; align-items:center; justify-content:center; padding:10px 10px 0; position:relative; }
+  canvas#stage { max-width:100%; max-height:100%; aspect-ratio:16/9; background:#0a0c11; border-radius:8px; box-shadow:0 0 0 1px var(--line), 0 12px 40px rgba(0,0,0,.5); }
+  #drop { position:absolute; inset:10px 10px 0; display:none; align-items:center; justify-content:center; border:2px dashed var(--accent); border-radius:8px; background:rgba(8,12,16,.85); font-size:22px; pointer-events:none; }
+  #bar { display:flex; flex-wrap:wrap; gap:8px 14px; align-items:center; padding:10px 14px; background:var(--panel); border-top:1px solid var(--line); }
+  #bar label { color:var(--text2); display:flex; gap:6px; align-items:center; white-space:nowrap; }
+  button, select { font:inherit; color:var(--text); background:#1a1f2b; border:1px solid var(--line); border-radius:6px; padding:5px 10px; cursor:pointer; }
+  button:hover, select:hover { border-color:#3b4458; }
+  button.primary { background:#1d3b2c; border-color:#2f6a4a; min-width:74px; }
+  button.rec.on { background:#5a1f1f; border-color:#a33; }
+  input[type=range] { accent-color:var(--accent); }
+  #seek { flex:1; min-width:200px; }
+  #clock { font-variant-numeric:tabular-nums; color:var(--text2); min-width:104px; }
+  #msg { color:var(--muted); margin-left:auto; max-width:40ch; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  input[type=file] { display:none; }
+</style>
+</head>
+<body>
+<div id="stageWrap">
+  <canvas id="stage" width="1920" height="1080"></canvas>
+  <div id="drop">Drop a .trace.json or .trace.js file</div>
+</div>
+<div id="bar">
+  <button id="play" class="primary">Play</button>
+  <label>Speed <select id="speed"></select></label>
+  <input id="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Timeline">
+  <span id="clock">0:00 / 0:00</span>
+  <label>Trace <select id="demo"></select></label>
+  <button id="open">Open file…</button><input id="file" type="file" accept=".json,.js">
+  <label>Layout <select id="layout"><option value="social">Social (guilds)</option><option value="world">World (zones)</option></select></label>
+  <label>Colour by <select id="colorBy"><option value="chan">Channel</option><option value="tag">Frame type</option></select></label>
+  <label>Follow <select id="post"></select></label>
+  <label><input id="links" type="checkbox" checked> Friend links</label>
+  <button id="png">Save PNG</button>
+  <button id="rec" class="rec">Record WebM</button>
+  <span id="msg"></span>
+</div>
+<script src="demo/manifest.js"></script>
+<script>
+'use strict';
+(() => {
+// ----------------------------------------------------------------- constants
+const W = 1920, H = 1080;
+const G = { x: 28, y: 104, w: 1312, h: 872 };          // graph viewport
+const P = { x: 1372, y: 104, w: 520 };                 // side panel
+const COL = {
+  bg: '#0a0c11', panel: '#10131a', line: '#232836', grid: '#1b202b',
+  text: '#f0efec', text2: '#a9adb8', muted: '#6c7280',
+  nonAdopter: '#1d212b', offline: '#2a2f3c', online: '#4d5870', has: '#6ef0a8', flash: '#ffffff',
+  alliance: '57,135,229', horde: '230,103,103',
+};
+// Validated dark categorical order (dataviz palette slots 1-5 + 7).
+const SERIES = ['#3987e5', '#d95926', '#199e70', '#c98500', '#d55181', '#9085e9'];
+const CHAN_LABEL = ['Guild', 'Party', 'Raid', 'Yell (proximity)', 'Whisper', 'Battle.net'];
+// Frame tags B S W K P R V D C -> six display groups.
+const TAG_GROUP = [0, 1, 5, 2, 3, 3, 4, 3, 3];
+const TAG_LABEL = ['Beacon', 'Bloom summary', 'Cert', 'Post / reply', 'Vote', 'Request'];
+const CONV = [['covP', 'Posts'], ['covR', 'Replies'], ['covV', 'Votes'], ['covK', 'Certs']];
+const SPEEDS = [1, 2, 5, 10, 20, 40, 80, 160];
+
+const $ = (id) => document.getElementById(id);
+const cv = $('stage'), ctx = cv.getContext('2d');
+const say = (s) => { $('msg').textContent = s; };
+const rgba = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; };
+const fmtTime = (s) => { s = Math.max(0, s); const m = Math.floor(s / 60); return m + ':' + String(Math.floor(s % 60)).padStart(2, '0'); };
+const fmtNum = (v) => v >= 1e6 ? (v / 1e6).toFixed(2) + 'M' : v >= 1e4 ? (v / 1e3).toFixed(1) + 'k' : v >= 100 ? Math.round(v).toLocaleString('en-US') : v >= 10 ? v.toFixed(1) : v.toFixed(2);
+const hash = (n) => { n = Math.imul(n ^ (n >>> 16), 0x85ebca6b); n = Math.imul(n ^ (n >>> 13), 0xc2b2ae35); return ((n ^ (n >>> 16)) >>> 0) / 4294967296; };
+
+let T = null;            // prepared trace
+const view = { t: 0, playing: false, speed: 10, layout: 'social', mix: 0, colorBy: 'chan', follow: -1, links: true, hover: null };
+
+// ------------------------------------------------------------------ packing
+// Sunflower placement by cumulative area, then a few relaxation passes.
+function pack(radii) {
+  const n = radii.length, order = Array.from({ length: n }, (_, i) => i).sort((a, b) => radii[b] - radii[a]);
+  const x = new Float32Array(n), y = new Float32Array(n);
+  let area = 0;
+  order.forEach((i, k) => {
+    const r = radii[i];
+    area += Math.PI * r * r * 1.35;
+    const rho = k === 0 ? 0 : Math.sqrt(area / Math.PI) - r * 0.6, th = k * 2.399963;
+    x[i] = rho * Math.cos(th); y[i] = rho * Math.sin(th);
+  });
+  const iters = n > 900 ? 14 : 40;
+  for (let it = 0; it < iters; it++) {
+    for (let a = 0; a < n; a++) {
+      for (let b = a + 1; b < n; b++) {
+        const dx = x[b] - x[a], dy = y[b] - y[a], min = radii[a] + radii[b] + 3;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < min * min) {
+          const d = Math.sqrt(d2) || 0.01, push = (min - d) / 2, ux = dx / d, uy = dy / d;
+          x[a] -= ux * push; y[a] -= uy * push; x[b] += ux * push; y[b] += uy * push;
+        }
+      }
+      x[a] *= 0.995; y[a] *= 0.995;
+    }
+  }
+  // recentre on the bounding box and report its half extents
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (let i = 0; i < n; i++) { x0 = Math.min(x0, x[i] - radii[i]); x1 = Math.max(x1, x[i] + radii[i]); y0 = Math.min(y0, y[i] - radii[i]); y1 = Math.max(y1, y[i] + radii[i]); }
+  const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+  for (let i = 0; i < n; i++) { x[i] -= mx; y[i] -= my; }
+  return { x, y, hw: (x1 - x0) / 2, hh: (y1 - y0) / 2 };
+}
+
+// Lays out groups of circles: one pack per (realm, faction), packs side by side, realms on a grid.
+// items: [{ r, realm, faction }] -> returns centres scaled into the graph viewport + captions.
+function layoutRegions(items, nRealms) {
+  const packs = [];
+  for (let r = 0; r < nRealms; r++) for (let f = 0; f < 2; f++) {
+    const idx = []; items.forEach((it, i) => { if (it.realm === r && it.faction === f) idx.push(i); });
+    if (idx.length) { const p = pack(idx.map(i => items[i].r)); packs.push({ realm: r, faction: f, idx, ...p }); }
+  }
+  const cols = Math.ceil(Math.sqrt(nRealms * 1.4 - 0.4)), rows = Math.ceil(nRealms / cols);
+  const cellW = Math.max(1, ...Array.from({ length: nRealms }, (_, r) => packs.filter(p => p.realm === r).reduce((s, p) => s + 2.24 * p.hw, 0)));
+  const cellH = Math.max(1, ...packs.map(p => 2.3 * p.hh));
+  const scale = Math.min(G.w / (cols * cellW), G.h / (rows * cellH));
+  const cx = new Float32Array(items.length), cy = new Float32Array(items.length), captions = [];
+  for (let r = 0; r < nRealms; r++) {
+    const mine = packs.filter(p => p.realm === r);
+    const total = mine.reduce((s, p) => s + 2.24 * p.hw, 0);
+    const ox = G.x + ((r % cols) + 0.5) * (G.w / cols), oy = G.y + (Math.floor(r / cols) + 0.5) * (G.h / rows);
+    let cur = -total / 2;
+    for (const p of mine) {
+      const px = ox + (cur + 1.12 * p.hw) * scale;
+      p.idx.forEach((i, k) => { cx[i] = px + p.x[k] * scale; cy[i] = oy + p.y[k] * scale - 8; });
+      captions.push({ x: px, y: Math.min(G.y + G.h - 6, oy + p.hh * scale + 16), text: (nRealms > 1 ? `Realm ${r + 1} · ` : '') + (p.faction ? 'Horde' : 'Alliance'), faction: p.faction });
+      cur += 2.24 * p.hw;
+    }
+  }
+  return { cx, cy, scale, captions };
+}
+
+// ----------------------------------------------------------------- prepare
+function b64bytes(s) { const bin = atob(s), out = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; }
+
+function prepare(raw) {
+  if (!raw || raw.format !== 'aznet-trace') throw new Error('Not an AzNet trace file');
+  const t = { raw, mode: raw.mode, meta: raw.meta, series: raw.series, summary: raw.summary, D: raw.meta.duration };
+  const n = t.n = raw.nodes.count;
+  const nR = (raw.summary && raw.summary.population && raw.summary.population.realms) || 1;
+  t.x = new Float32Array(n); t.y = new Float32Array(n);
+  t.sx = new Float32Array(n); t.sy = new Float32Array(n); t.wx = new Float32Array(n); t.wy = new Float32Array(n);
+  t.pubs = raw.ev.pub; t.msg = raw.ev.msg; t.msgPtr = 0;
+  // message records sorted by time
+  { const m = t.msg, k = m.length / 9, idx = Array.from({ length: k }, (_, i) => i).sort((a, b) => m[a * 9] - m[b * 9]);
+    const out = new Float32Array(m.length); idx.forEach((src, dst) => { for (let j = 0; j < 9; j++) out[dst * 9 + j] = m[src * 9 + j]; }); t.msg = out; }
+  t.featured = raw.featured.map(f => ({ item: f.item, t: raw.items[f.item][2], author: raw.items[f.item][1] }));
+
+  if (t.mode === 'node') {
+    const N = raw.nodes;
+    t.adopter = Uint8Array.from(N.adopter); t.guild = Int32Array.from(N.guild); t.faction = Uint8Array.from(N.faction); t.realm = Uint16Array.from(N.realm);
+    // social layout: one disc per guild; unguilded players form a loose cloud per (realm, faction)
+    const groups = raw.guilds.map((g, i) => ({ r: 0, realm: g[1], faction: g[2], members: [], loose: false, size: g[0], id: i }));
+    const loose = new Map();
+    for (let i = 0; i < n; i++) {
+      if (t.guild[i] >= 0) groups[t.guild[i]].members.push(i);
+      else { const k = t.realm[i] * 2 + t.faction[i]; if (!loose.has(k)) { loose.set(k, groups.length); groups.push({ r: 0, realm: t.realm[i], faction: t.faction[i], members: [], loose: true }); } groups[loose.get(k)].members.push(i); }
+    }
+    for (const g of groups) g.r = Math.sqrt(g.members.length) * (g.loose ? 1.5 : 1.0) + 0.6;
+    const L = layoutRegions(groups, nR);
+    t.groupsGeo = groups.map((g, i) => ({ x: L.cx[i], y: L.cy[i], r: g.r * L.scale, loose: g.loose, faction: g.faction, size: g.members.length }));
+    t.captions = L.captions;
+    groups.forEach((g, gi) => {
+      const R = g.r * L.scale * 0.92, m = g.members.length;
+      g.members.forEach((p, k) => { const rr = R * Math.sqrt((k + 0.5) / m), th = k * 2.399963 + gi; t.sx[p] = L.cx[gi] + rr * Math.cos(th); t.sy[p] = L.cy[gi] + rr * Math.sin(th); });
+    });
+    t.nodeR = Math.max(1.3, Math.min(13, L.scale * 0.42));
+    // world layout: one disc per yell-range cell, capitals in the middle
+    const C = raw.cells, nc = C.zone.length;
+    const cellItems = []; for (let c = 0; c < nc; c++) cellItems.push({ r: C.hub[c] ? 7 : 3, realm: C.realm[c], faction: 0 });
+    const CL = layoutRegions(cellItems, nR);
+    t.cellX = CL.cx; t.cellY = CL.cy; t.cellR = cellItems.map(c => c.r * CL.scale * 0.95); t.cellHub = C.hub; t.cellFaction = C.faction;
+    t.session = Float32Array.from(raw.ev.session); t.move = Float32Array.from(raw.ev.move); t.groupEv = raw.ev.group;
+    t.online = new Uint8Array(n); t.cell = new Int32Array(n).fill(-1); t.groups = new Map(); t.nodeGroup = new Int32Array(n).fill(-1);
+    t.sPtr = 0; t.mPtr = 0; t.gPtr = 0; t.stateT = -1;
+    t.arr = raw.featured.map(f => { const a = new Float32Array(n).fill(Infinity); for (let k = 0; k < f.arrivals.length; k += 2) a[f.arrivals[k]] = f.arrivals[k + 1]; return a; });
+    t.links = raw.links;
+    for (let i = 0; i < n; i++) { t.x[i] = t.sx[i]; t.y[i] = t.sy[i]; t.wx[i] = t.sx[i]; t.wy[i] = t.sy[i]; }
+  } else {
+    const N = raw.nodes;
+    t.size = N.size; t.faction = Uint8Array.from(N.faction); t.realm = Uint16Array.from(N.realm); t.kind = N.kind;
+    const items = N.size.map((s, i) => ({ r: Math.sqrt(s) + 0.8, realm: N.realm[i], faction: N.faction[i] }));
+    const L = layoutRegions(items, nR);
+    t.r = items.map(it => Math.max(1.5, it.r * L.scale * 0.9));
+    t.captions = L.captions;
+    for (let i = 0; i < n; i++) { t.x[i] = t.sx[i] = L.cx[i]; t.y[i] = t.sy[i] = L.cy[i]; }
+    t.covT = raw.covT; t.cov = raw.featured.map(f => b64bytes(f.cov)); t.onlineB = raw.online ? b64bytes(raw.online) : null;
+    t.links = raw.links;
+  }
+  t.static = {};
+  return t;
+}
+
+// -------------------------------------------------------- static sub-layers
+function buildStatic(kind) {
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const g = c.getContext('2d');
+  g.textAlign = 'center';
+  if (kind === 'social') {
+    if (T.mode === 'node') {
+      for (const d of T.groupsGeo) {
+        const tint = d.faction ? COL.horde : COL.alliance;
+        g.beginPath(); g.arc(d.x, d.y, d.r, 0, 6.2832);
+        if (d.loose) { g.setLineDash([3, 6]); g.strokeStyle = `rgba(${tint},0.16)`; g.lineWidth = 1; g.stroke(); g.setLineDash([]); }
+        else { g.fillStyle = `rgba(${tint},0.07)`; g.fill(); g.strokeStyle = `rgba(${tint},0.30)`; g.lineWidth = 1.2; g.stroke(); }
+      }
+      const big = T.groupsGeo.filter(d => !d.loose && d.r > 34).sort((a, b) => b.size - a.size).slice(0, 14);
+      g.font = '500 15px "Segoe UI", system-ui, sans-serif'; g.fillStyle = COL.muted;
+      for (const d of big) g.fillText(`guild · ${d.size}`, d.x, d.y - d.r - 7);
+    }
+    g.font = '600 17px "Segoe UI", system-ui, sans-serif';
+    for (const cp of T.captions) { g.fillStyle = `rgba(${cp.faction ? COL.horde : COL.alliance},0.85)`; g.fillText(cp.text, cp.x, cp.y); }
+  } else if (kind === 'links') {
+    const L = T.links, draw = (arr, color, stepSize) => {
+      g.strokeStyle = color; g.lineWidth = 1; g.beginPath();
+      for (let k = 0; k < arr.length; k += stepSize) {
+        const a = arr[k], b = arr[k + 1];
+        const x0 = T.sx[a], y0 = T.sy[a], x1 = T.sx[b], y1 = T.sy[b];
+        const mx = (x0 + x1) / 2 + (y1 - y0) * 0.12, my = (y0 + y1) / 2 - (x1 - x0) * 0.12;
+        g.moveTo(x0, y0); g.quadraticCurveTo(mx, my, x1, y1);
+      }
+      g.stroke();
+    };
+    const step = L.weighted ? 3 : 2, dense = (L.friend.length + L.bnet.length) / step;
+    const alpha = Math.max(0.035, Math.min(0.22, 90 / Math.max(1, dense)));
+    draw(L.friend, rgba(SERIES[4], alpha), step);
+    draw(L.bnet, rgba(SERIES[5], alpha * 1.5), step);
+  } else {
+    for (let cI = 0; cI < T.cellX.length; cI++) {
+      const hub = T.cellHub[cI], f = T.cellFaction[cI];
+      g.beginPath(); g.arc(T.cellX[cI], T.cellY[cI], T.cellR[cI], 0, 6.2832);
+      const tint = f === 1 ? COL.horde : f === 0 ? COL.alliance : '150,160,180';
+      g.fillStyle = `rgba(${tint},${hub ? 0.09 : 0.04})`; g.fill();
+      g.strokeStyle = `rgba(${tint},${hub ? 0.4 : 0.16})`; g.lineWidth = hub ? 1.5 : 1; g.stroke();
+    }
+    g.font = '500 15px "Segoe UI", system-ui, sans-serif'; g.fillStyle = COL.muted;
+    const seen = new Set();
+    for (let cI = 0; cI < T.cellX.length; cI++) if (T.cellHub[cI]) {
+      const key = T.raw.cells.zone[cI]; if (seen.has(key)) continue; seen.add(key);
+      g.fillText(T.cellFaction[cI] ? 'Horde capital' : 'Alliance capital', T.cellX[cI], T.cellY[cI] - T.cellR[cI] - 8);
+    }
+    g.fillStyle = COL.muted; g.textAlign = 'left';
+    g.fillText('Each circle is one yell-range neighbourhood. Players in dungeons and raids are off the map.', G.x + 8, G.y + G.h - 8);
+  }
+  return c;
+}
+const layer = (kind) => T.static[kind] || (T.static[kind] = buildStatic(kind));
+
+// ------------------------------------------------------------- replay state
+function resetState() {
+  T.online.fill(0); T.cell.fill(-1); T.groups.clear(); T.nodeGroup.fill(-1);
+  T.sPtr = T.mPtr = T.gPtr = 0; T.stateT = -1;
+}
+function syncState(t) {
+  if (T.mode !== 'node') return;
+  if (t < T.stateT) resetState();
+  const s = T.session, m = T.move, ge = T.groupEv;
+  while (T.sPtr < s.length && s[T.sPtr] <= t) { T.online[s[T.sPtr + 1]] = s[T.sPtr + 2]; T.sPtr += 3; }
+  while (T.mPtr < m.length && m[T.mPtr] <= t) { T.cell[m[T.mPtr + 1]] = m[T.mPtr + 2]; T.mPtr += 3; }
+  while (T.gPtr < ge.length && ge[T.gPtr][0] <= t) {
+    const e = ge[T.gPtr++], id = e[1], kind = e[2];
+    const old = T.groups.get(id);
+    if (old) for (const p of old.members) if (T.nodeGroup[p] === id) T.nodeGroup[p] = -1;
+    if (kind === 0) T.groups.delete(id);
+    else { const g = { raid: kind === 3 ? (old ? old.raid : false) : kind === 2, members: e.slice(3) }; T.groups.set(id, g); for (const p of g.members) T.nodeGroup[p] = id; }
+  }
+  T.stateT = t;
+}
+function followIndex(t) {
+  if (view.follow >= 0) return view.follow;
+  let best = 0;
+  T.featured.forEach((f, i) => { if (f.t <= t) best = i; });
+  return best;
+}
+
+// --------------------------------------------------------------- particles
+const MAXP = 4200;
+const pt = { n: 0, x0: new Float32Array(MAXP), y0: new Float32Array(MAXP), x1: new Float32Array(MAXP), y1: new Float32Array(MAXP), born: new Float64Array(MAXP), life: new Float32Array(MAXP), col: new Uint8Array(MAXP), size: new Float32Array(MAXP) };
+const rings = [];
+function addParticle(x0, y0, x1, y1, col, now, size) {
+  let i = pt.n < MAXP ? pt.n++ : Math.floor(Math.random() * MAXP);
+  pt.x0[i] = x0; pt.y0[i] = y0; pt.x1[i] = x1; pt.y1[i] = y1; pt.col[i] = col; pt.born[i] = now;
+  pt.life[i] = 420 + Math.min(900, Math.hypot(x1 - x0, y1 - y0) * 1.6) + Math.random() * 120; pt.size[i] = size;
+}
+function colorIndex(chan, tag) { return view.colorBy === 'chan' ? chan : TAG_GROUP[tag] || 0; }
+function spawn(from, to, now) {
+  const m = T.msg, n = m.length / 9;
+  let lo = T.msgPtr;
+  if (lo >= n || m[lo * 9] > to || (lo > 0 && m[(lo - 1) * 9] > from)) { lo = 0; let hi = n; while (lo < hi) { const mid = (lo + hi) >> 1; if (m[mid * 9] <= from) lo = mid + 1; else hi = mid; } }
+  let end = lo; while (end < n && m[end * 9] <= to) end++;
+  T.msgPtr = end;
+  const count = end - lo, budget = 520, stride = Math.max(1, Math.ceil(count / budget));
+  for (let k = lo; k < end; k += stride) {
+    const o = k * 9, src = m[o + 1], chan = m[o + 2], tag = m[o + 3], nrec = m[o + 4], col = colorIndex(chan, tag);
+    if (T.mode === 'node') {
+      if (!T.adopter[src]) continue;
+      const x0 = T.x[src], y0 = T.y[src];
+      for (let j = 5; j < 9; j++) { const r = m[o + j]; if (r >= 0) addParticle(x0, y0, T.x[r], T.y[r], col, now, 2.2); }
+      if (chan < 4 && nrec > 1) rings.push({ x: x0, y: y0, r1: Math.min(90, 10 + Math.sqrt(nrec) * 5), col, born: now, life: 650 });
+    } else {
+      const dst = m[o + 5], rs = T.r[src], rd = T.r[dst];
+      if (src === dst) { rings.push({ x: T.x[src], y: T.y[src], r1: rs + 8, r0: rs * 0.4, col, born: now, life: 800 }); continue; }
+      const cnt = Math.min(5, 1 + Math.floor(Math.log2(nrec + 1)));
+      for (let j = 0; j < cnt; j++) {
+        const a = Math.random() * 6.2832, b = Math.random() * 6.2832, q = Math.sqrt(Math.random()), q2 = Math.sqrt(Math.random());
+        addParticle(T.x[src] + Math.cos(a) * rs * q, T.y[src] + Math.sin(a) * rs * q, T.x[dst] + Math.cos(b) * rd * q2, T.y[dst] + Math.sin(b) * rd * q2, col, now, 2.4);
+      }
+    }
+  }
+}
+
+// -------------------------------------------------------------------- draw
+function drawGraph(now, t) {
+  const mix = view.mix, node = T.mode === 'node';
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, G.y - 30, G.x + G.w + 14, G.h + 60); ctx.clip();
+  if (mix < 0.99) {
+    ctx.globalAlpha = 1 - mix; ctx.drawImage(layer('social'), 0, 0);
+    if (view.links) { ctx.globalAlpha = (1 - mix); ctx.drawImage(layer('links'), 0, 0); }
+  }
+  if (node && mix > 0.01) { ctx.globalAlpha = mix; ctx.drawImage(layer('world'), 0, 0); }
+  ctx.globalAlpha = 1;
+  const fi = followIndex(t);
+
+  if (node) {
+    const n = T.n, arr = T.arr[fi], R = T.nodeR, x = T.x, y = T.y;
+    // positions: ease towards social or world targets
+    const ease = view.playing ? 0.14 : 0.3;
+    for (let i = 0; i < n; i++) {
+      let tx = T.sx[i], ty = T.sy[i];
+      if (mix > 0.5) {
+        const c = T.cell[i];
+        if (c >= 0) { const rr = T.cellR[c] * 0.9 * Math.sqrt(hash(i * 7 + 1)), th = hash(i * 13 + 5) * 6.2832; tx = T.cellX[c] + rr * Math.cos(th); ty = T.cellY[c] + rr * Math.sin(th); T.wx[i] = tx; T.wy[i] = ty; }
+        else { tx = T.wx[i]; ty = T.wy[i]; }
+      }
+      x[i] += (tx - x[i]) * ease; y[i] += (ty - y[i]) * ease;
+    }
+    // party / raid hulls
+    for (const g of T.groups.values()) {
+      let cx = 0, cy = 0, k = 0;
+      for (const p of g.members) { cx += x[p]; cy += y[p]; k++; }
+      if (k < 2) continue;
+      cx /= k; cy /= k;
+      ctx.strokeStyle = rgba(SERIES[g.raid ? 2 : 1], T.n > 600 ? 0.13 : 0.32); ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (const p of g.members) { ctx.moveTo(cx, cy); ctx.lineTo(x[p], y[p]); }
+      ctx.stroke();
+    }
+    const world = mix > 0.5;
+    const pass = (color, test, rad, glow) => {
+      ctx.fillStyle = color; ctx.beginPath();
+      for (let i = 0; i < n; i++) if (test(i)) {
+        if (rad < 2.2) ctx.rect(x[i] - rad, y[i] - rad, rad * 2, rad * 2);
+        else { ctx.moveTo(x[i] + rad, y[i]); ctx.arc(x[i], y[i], rad, 0, 6.2832); }
+      }
+      if (glow) { ctx.shadowColor = color; ctx.shadowBlur = glow; }
+      ctx.fill(); ctx.shadowBlur = 0;
+    };
+    if (!world) pass(COL.nonAdopter, i => !T.adopter[i], R * 0.62);
+    pass(COL.offline, i => T.adopter[i] && !T.online[i] && !(arr[i] <= t), R * 0.8);
+    pass(rgba(COL.has, 0.32), i => T.adopter[i] && !T.online[i] && arr[i] <= t, R * 0.8);
+    pass(COL.online, i => T.adopter[i] && T.online[i] && !(arr[i] <= t), R);
+    pass(COL.has, i => T.online[i] && arr[i] <= t, R, n < 1500 ? 6 : 0);
+    // arrival flash
+    const win = Math.max(1.2, view.speed * 0.5);
+    ctx.fillStyle = COL.flash; ctx.beginPath();
+    for (let i = 0; i < n; i++) { const a = t - arr[i]; if (a >= 0 && a < win) { const rr = R * (1.2 + 1.6 * (1 - a / win)); ctx.moveTo(x[i] + rr, y[i]); ctx.arc(x[i], y[i], rr, 0, 6.2832); } }
+    ctx.globalAlpha = 0.85; ctx.fill(); ctx.globalAlpha = 1;
+    // combat / group ring for grouped players
+    ctx.strokeStyle = rgba(SERIES[1], 0.7); ctx.lineWidth = 1; ctx.beginPath();
+    for (const g of T.groups.values()) if (!g.raid) for (const p of g.members) { ctx.moveTo(x[p] + R + 1.5, y[p]); ctx.arc(x[p], y[p], R + 1.5, 0, 6.2832); }
+    ctx.stroke();
+    ctx.strokeStyle = rgba(SERIES[2], 0.8); ctx.beginPath();
+    for (const g of T.groups.values()) if (g.raid) for (const p of g.members) { ctx.moveTo(x[p] + R + 1.5, y[p]); ctx.arc(x[p], y[p], R + 1.5, 0, 6.2832); }
+    ctx.stroke();
+  } else {
+    // cluster mode: coverage of the followed post per cluster, interpolated between samples
+    const n = T.n, cov = T.cov[fi], ct = T.covT, ns = ct.length;
+    let k = 0; while (k < ns - 1 && ct[k + 1] <= t) k++;
+    const k2 = Math.min(ns - 1, k + 1), f = ns > 1 && ct[k2] > ct[k] ? Math.max(0, Math.min(1, (t - ct[k]) / (ct[k2] - ct[k]))) : 0;
+    const pre = t < ct[0];
+    for (let i = 0; i < n; i++) {
+      const v = pre || !cov ? 0 : ((cov[k * n + i] || 0) * (1 - f) + (cov[k2 * n + i] || 0) * f) / 255;
+      const on = T.onlineB ? (T.onlineB[k * n + i] || 0) / 255 : 1;
+      const r = T.r[i], tint = T.faction[i] ? COL.horde : COL.alliance;
+      ctx.beginPath(); ctx.arc(T.x[i], T.y[i], r, 0, 6.2832);
+      ctx.fillStyle = `rgba(${tint},${0.10 + 0.18 * on})`; ctx.fill();
+      if (v > 0.004) { ctx.beginPath(); ctx.arc(T.x[i], T.y[i], Math.max(1, r * Math.sqrt(v)), 0, 6.2832); ctx.fillStyle = rgba(COL.has, 0.35 + 0.6 * v); ctx.fill(); }
+      if (r > 5) { ctx.beginPath(); ctx.arc(T.x[i], T.y[i], r, 0, 6.2832); ctx.strokeStyle = `rgba(${tint},${T.kind[i] ? 0.22 : 0.5})`; ctx.lineWidth = 1; ctx.stroke(); }
+    }
+  }
+
+  // messages
+  ctx.globalCompositeOperation = 'lighter';
+  for (let c = 0; c < 6; c++) {
+    ctx.strokeStyle = rgba(SERIES[c], 0.55); ctx.fillStyle = SERIES[c]; ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    for (let i = 0; i < pt.n; i++) {
+      if (pt.col[i] !== c) continue;
+      const a = (now - pt.born[i]) / pt.life[i];
+      if (a < 0 || a >= 1) continue;
+      const e = a * a * (3 - 2 * a), e0 = Math.max(0, e - 0.16);
+      const dx = pt.x1[i] - pt.x0[i], dy = pt.y1[i] - pt.y0[i];
+      ctx.moveTo(pt.x0[i] + dx * e0, pt.y0[i] + dy * e0); ctx.lineTo(pt.x0[i] + dx * e, pt.y0[i] + dy * e);
+    }
+    ctx.stroke();
+    ctx.beginPath();
+    for (let i = 0; i < pt.n; i++) {
+      if (pt.col[i] !== c) continue;
+      const a = (now - pt.born[i]) / pt.life[i];
+      if (a < 0 || a >= 1) continue;
+      const e = a * a * (3 - 2 * a), px = pt.x0[i] + (pt.x1[i] - pt.x0[i]) * e, py = pt.y0[i] + (pt.y1[i] - pt.y0[i]) * e, s = pt.size[i];
+      ctx.rect(px - s / 2, py - s / 2, s, s);
+    }
+    ctx.fill();
+  }
+  for (let i = rings.length - 1; i >= 0; i--) {
+    const r = rings[i], a = (now - r.born) / r.life;
+    if (a >= 1) { rings.splice(i, 1); continue; }
+    ctx.strokeStyle = rgba(SERIES[r.col], 0.6 * (1 - a)); ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(r.x, r.y, (r.r0 || 2) + (r.r1 - (r.r0 || 2)) * a, 0, 6.2832); ctx.stroke();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+  // compact particle pool occasionally
+  if (pt.n > MAXP * 0.8) { let w = 0; for (let i = 0; i < pt.n; i++) if (now - pt.born[i] < pt.life[i]) { if (w !== i) { pt.x0[w] = pt.x0[i]; pt.y0[w] = pt.y0[i]; pt.x1[w] = pt.x1[i]; pt.y1[w] = pt.y1[i]; pt.born[w] = pt.born[i]; pt.life[w] = pt.life[i]; pt.col[w] = pt.col[i]; pt.size[w] = pt.size[i]; } w++; } pt.n = w; }
+
+  // publish bursts
+  const pubs = T.pubs, win = Math.max(2.5, view.speed * 1.1);
+  ctx.font = '600 15px "Segoe UI", system-ui, sans-serif'; ctx.textAlign = 'center';
+  for (let k = 0; k < pubs.length; k += 3) {
+    const a = (t - pubs[k]) / win;
+    if (a < 0 || a >= 1) continue;
+    const who = pubs[k + 1], item = pubs[k + 2], kind = T.raw.items[item][0];
+    if (who < 0) continue;
+    const big = kind === 'P';
+    ctx.strokeStyle = rgba(big ? '#ffffff' : SERIES[kind === 'V' ? 4 : 3], (1 - a) * (big ? 0.9 : 0.5)); ctx.lineWidth = big ? 2 : 1.2;
+    ctx.beginPath(); ctx.arc(T.x[who], T.y[who], 4 + a * (big ? 56 : 22), 0, 6.2832); ctx.stroke();
+    if (big && a < 0.7) { ctx.fillStyle = rgba('#ffffff', 1 - a / 0.7); ctx.fillText('new post', T.x[who], T.y[who] - 14 - a * 30); }
+  }
+  ctx.restore();
+}
+
+function niceMax(v) { if (!(v > 0)) return 1; const p = Math.pow(10, Math.floor(Math.log10(v))), m = v / p; return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p; }
+function sampleIndex(t) { const st = T.series.t; let lo = 0, hi = st.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (st[mid] <= t) lo = mid; else hi = mid - 1; } return lo; }
+
+function panelBox(y, h, title, sub) {
+  ctx.fillStyle = COL.panel; ctx.strokeStyle = COL.line; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.roundRect(P.x, y, P.w, h, 10); ctx.fill(); ctx.stroke();
+  ctx.textAlign = 'left'; ctx.fillStyle = COL.text; ctx.font = '600 18px "Segoe UI", system-ui, sans-serif'; ctx.fillText(title, P.x + 18, y + 30);
+  if (sub) { ctx.fillStyle = COL.muted; ctx.font = '15px "Segoe UI", system-ui, sans-serif'; ctx.textAlign = 'right'; ctx.fillText(sub, P.x + P.w - 18, y + 30); ctx.textAlign = 'left'; }
+}
+
+function drawPanel(t) {
+  const S = T.series, k = sampleIndex(t), nS = S.t.length;
+  // --- stat tiles
+  const delivSeries = view.colorBy === 'chan' ? S.deliv : groupTagSeries();
+  let delivNow = 0; for (const row of delivSeries) delivNow += row[k] || 0;
+  const tiles = [
+    ['AzNet clients online', fmtNum(S.online[k] || 0), T.mode === 'node' ? `of ${T.meta.players.toLocaleString('en-US')} players` : `${T.meta.adopters.toLocaleString('en-US')} installed`],
+    ['Server deliveries / s', fmtNum(delivNow), 'all channels'],
+    ['Avg client upload', fmtNum(S.txAvg[k] || 0) + ' B/s', `busiest ${fmtNum(S.txMax[k] || 0)} B in 1 s`],
+  ];
+  const tw = (P.w - 2 * 12) / 3;
+  tiles.forEach((tl, i) => {
+    const x = P.x + i * (tw + 12), y = P.y;
+    ctx.fillStyle = COL.panel; ctx.strokeStyle = COL.line; ctx.beginPath(); ctx.roundRect(x, y, tw, 104, 10); ctx.fill(); ctx.stroke();
+    ctx.textAlign = 'left'; ctx.fillStyle = COL.text2; ctx.font = '15px "Segoe UI", system-ui, sans-serif'; ctx.fillText(tl[0], x + 14, y + 26);
+    ctx.fillStyle = COL.text; ctx.font = '600 30px "Segoe UI", system-ui, sans-serif'; ctx.fillText(tl[1], x + 14, y + 64);
+    ctx.fillStyle = COL.muted; ctx.font = '15px "Segoe UI", system-ui, sans-serif'; ctx.fillText(tl[2], x + 14, y + 88);
+  });
+
+  // --- convergence chart
+  const c1 = { y: P.y + 122, h: 330 };
+  panelBox(c1.y, c1.h, 'Convergence', '% of online clients holding each item');
+  const px = P.x + 54, pw = P.w - 54 - 96, py = c1.y + 52, ph = c1.h - 52 - 38;
+  const X = (i) => px + pw * (S.t[i] / T.D), Y = (v) => py + ph * (1 - v);
+  ctx.font = '15px "Segoe UI", system-ui, sans-serif'; ctx.textAlign = 'right';
+  for (const gv of [0, 0.5, 1]) { ctx.strokeStyle = COL.grid; ctx.beginPath(); ctx.moveTo(px, Y(gv)); ctx.lineTo(px + pw, Y(gv)); ctx.stroke(); ctx.fillStyle = COL.muted; ctx.fillText(Math.round(gv * 100) + '%', px - 8, Y(gv) + 5); }
+  const ends = [];
+  CONV.forEach(([key, label], si) => {
+    const row = S[key];
+    const path = (from, to) => { ctx.beginPath(); for (let i = from; i <= to; i++) { const xx = X(i), yy = Y(row[i]); if (i === from) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy); } ctx.stroke(); };
+    ctx.lineJoin = 'round'; ctx.lineWidth = 2;
+    ctx.strokeStyle = rgba(SERIES[si], 0.22); path(k, nS - 1);
+    ctx.strokeStyle = SERIES[si]; path(0, k);
+    ctx.fillStyle = SERIES[si]; ctx.beginPath(); ctx.arc(X(k), Y(row[k]), 4, 0, 6.2832); ctx.fill();
+    ctx.strokeStyle = COL.panel; ctx.lineWidth = 2; ctx.stroke();
+    ends.push({ y: Y(row[k]), label, v: row[k], si });
+  });
+  // direct labels at the right edge, de-overlapped
+  ends.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < ends.length; i++) if (ends[i].y - ends[i - 1].y < 19) ends[i].y = ends[i - 1].y + 19;
+  const over = ends.length ? ends[ends.length - 1].y - (py + ph) : 0;
+  if (over > 0) for (const e of ends) e.y -= over;
+  ctx.textAlign = 'left'; ctx.font = '15px "Segoe UI", system-ui, sans-serif';
+  for (const e of ends) {
+    ctx.fillStyle = SERIES[e.si]; ctx.beginPath(); ctx.arc(px + pw + 14, e.y, 4, 0, 6.2832); ctx.fill();
+    ctx.fillStyle = COL.text2; ctx.fillText(`${e.label} ${Math.round(e.v * 100)}%`, px + pw + 24, e.y + 5);
+  }
+  timeAxis(px, pw, py + ph, t);
+
+  // --- server load chart (stacked area)
+  const c2 = { y: c1.y + c1.h + 18, h: 384 };
+  const byChan = view.colorBy === 'chan';
+  panelBox(c2.y, c2.h, 'Server deliveries per second', byChan ? 'by channel' : 'by frame type');
+  const qx = P.x + 54, qw = P.w - 54 - 18, qy = c2.y + 52, qh = c2.h - 52 - 104;
+  let max = 0; for (let i = 0; i < nS; i++) { let s = 0; for (const row of delivSeries) s += row[i] || 0; if (s > max) max = s; }
+  max = niceMax(max);
+  const QX = (i) => qx + qw * (S.t[i] / T.D), QY = (v) => qy + qh * (1 - v / max);
+  ctx.textAlign = 'right'; ctx.font = '15px "Segoe UI", system-ui, sans-serif';
+  for (const gv of [0, 0.5, 1]) { ctx.strokeStyle = COL.grid; ctx.beginPath(); ctx.moveTo(qx, QY(gv * max)); ctx.lineTo(qx + qw, QY(gv * max)); ctx.stroke(); ctx.fillStyle = COL.muted; ctx.fillText(fmtNum(gv * max).replace(/\.0+$/, ''), qx - 8, QY(gv * max) + 5); }
+  const base = new Float64Array(nS);
+  for (let c = 0; c < delivSeries.length; c++) {
+    const row = delivSeries[c];
+    const area = (from, to, alpha) => {
+      if (to <= from) return;
+      ctx.beginPath();
+      for (let i = from; i <= to; i++) { const yy = QY(base[i] + (row[i] || 0)); if (i === from) ctx.moveTo(QX(i), yy); else ctx.lineTo(QX(i), yy); }
+      for (let i = to; i >= from; i--) ctx.lineTo(QX(i), QY(base[i]));
+      ctx.closePath(); ctx.fillStyle = rgba(SERIES[c], alpha); ctx.fill();
+      ctx.strokeStyle = COL.panel; ctx.lineWidth = 1; ctx.stroke();
+    };
+    area(0, k, 0.92); area(k, nS - 1, 0.2);
+    for (let i = 0; i < nS; i++) base[i] += row[i] || 0;
+  }
+  timeAxis(qx, qw, qy + qh, t);
+  // legend (doubles as the colour key for the animated messages)
+  const names = byChan ? CHAN_LABEL : TAG_LABEL;
+  ctx.textAlign = 'left'; ctx.font = '15px "Segoe UI", system-ui, sans-serif';
+  names.forEach((nm, i) => {
+    const lx = P.x + 22 + (i % 2) * 250, ly = qy + qh + 46 + Math.floor(i / 2) * 22;
+    ctx.fillStyle = SERIES[i]; ctx.beginPath(); ctx.roundRect(lx, ly - 10, 12, 12, 3); ctx.fill();
+    ctx.fillStyle = COL.text2; ctx.fillText(`${nm}  ${fmtNum((delivSeries[i] && delivSeries[i][k]) || 0)}/s`, lx + 20, ly + 1);
+  });
+
+  // hover read-out
+  const hv = view.hover;
+  if (hv && hv.x >= px && hv.x <= px + pw && hv.y >= c1.y && hv.y <= c2.y + c2.h) {
+    const th = (hv.x - px) / pw * T.D, hk = sampleIndex(th), top = hv.y < c2.y;
+    const lines = top ? CONV.map(([key, label], i) => [SERIES[i], `${label} ${(100 * S[key][hk]).toFixed(1)}%`])
+      : names.map((nm, i) => [SERIES[i], `${nm} ${fmtNum((delivSeries[i] && delivSeries[i][hk]) || 0)}/s`]);
+    const hx = px + pw * (S.t[hk] / T.D);
+    ctx.strokeStyle = COL.text2; ctx.lineWidth = 1; ctx.setLineDash([3, 4]);
+    ctx.beginPath(); ctx.moveTo(hx, top ? py : qy); ctx.lineTo(hx, top ? py + ph : qy + qh); ctx.stroke(); ctx.setLineDash([]);
+    const bw = 224, bh = 34 + lines.length * 21, bx = Math.min(P.x + P.w - bw - 8, Math.max(P.x + 8, hx - bw - 12)), by = Math.min(H - bh - 8, hv.y + 14);
+    ctx.fillStyle = '#05070a'; ctx.strokeStyle = '#3b4458'; ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 8); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = COL.text; ctx.font = '600 15px "Segoe UI", system-ui, sans-serif'; ctx.textAlign = 'left'; ctx.fillText('t = ' + fmtTime(S.t[hk]), bx + 12, by + 22);
+    ctx.font = '15px "Segoe UI", system-ui, sans-serif';
+    lines.forEach((ln, i) => { ctx.fillStyle = ln[0]; ctx.beginPath(); ctx.arc(bx + 17, by + 39 + i * 21, 4, 0, 6.2832); ctx.fill(); ctx.fillStyle = COL.text2; ctx.fillText(ln[1], bx + 28, by + 44 + i * 21); });
+  }
+}
+
+let tagCache = null;
+function groupTagSeries() {
+  if (tagCache && tagCache.src === T) return tagCache.rows;
+  const S = T.series, n = S.t.length, rows = Array.from({ length: 6 }, () => new Float64Array(n));
+  S.delivTag.forEach((row, tag) => { const g = TAG_GROUP[tag]; for (let i = 0; i < n; i++) rows[g][i] += row[i] || 0; });
+  tagCache = { src: T, rows };
+  return rows;
+}
+
+function timeAxis(x, w, y, t) {
+  ctx.strokeStyle = COL.line; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + w, y); ctx.stroke();
+  ctx.fillStyle = COL.muted; ctx.font = '15px "Segoe UI", system-ui, sans-serif';
+  ctx.textAlign = 'left'; ctx.fillText('0:00', x, y + 21); ctx.textAlign = 'right'; ctx.fillText(fmtTime(T.D), x + w, y + 21);
+  const cx = x + w * (t / T.D);
+  ctx.strokeStyle = rgba('#ffffff', 0.5); ctx.beginPath(); ctx.moveTo(cx, y - 4); ctx.lineTo(cx, y + 5); ctx.stroke();
+}
+
+function drawChrome(t) {
+  const m = T.meta, fi = followIndex(t), f = T.featured[fi];
+  ctx.textAlign = 'left';
+  ctx.fillStyle = COL.accent; ctx.font = '700 30px "Segoe UI", system-ui, sans-serif'; ctx.fillText('AzNet', 28, 50);
+  const wA = ctx.measureText('AzNet').width;
+  ctx.fillStyle = COL.text; ctx.font = '600 30px "Segoe UI", system-ui, sans-serif'; ctx.fillText('mesh replay', 28 + wA + 10, 50);
+  const wB = ctx.measureText('mesh replay').width;
+  ctx.fillStyle = COL.text2; ctx.font = '20px "Segoe UI", system-ui, sans-serif';
+  ctx.fillText(`${m.scenario}  ·  ${m.players.toLocaleString('en-US')} players, ${m.adopters.toLocaleString('en-US')} running AzNet  ·  ${m.engine === 'lua' ? 'real addon Lua' : 'abstract protocol model'}`, 28 + wA + wB + 34, 49);
+  ctx.fillStyle = COL.muted; ctx.font = '16px "Segoe UI", system-ui, sans-serif';
+  const sub = T.mode === 'node'
+    ? 'Each dot is a player; circles are guilds. Dots turn green when they receive the followed post. Streaks are addon messages.'
+    : 'Each circle is a guild (or a bucket of small guilds), sized by AzNet clients; the green core is the share holding the followed post.';
+  ctx.fillText(sub, 28, 80);
+  // clock
+  ctx.textAlign = 'right'; ctx.fillStyle = COL.text; ctx.font = '600 30px "Segoe UI", system-ui, sans-serif';
+  ctx.fillText(fmtTime(t), W - 28, 50);
+  ctx.fillStyle = COL.muted; ctx.font = '16px "Segoe UI", system-ui, sans-serif'; ctx.fillText(`of ${fmtTime(T.D)}  ·  ${view.speed}× speed`, W - 28, 80);
+
+  // node key (identity is not colour-alone: every swatch is labelled)
+  const ky = G.y + G.h + 40;
+  const keys = T.mode === 'node'
+    ? [[COL.has, 'has the post'], [COL.online, 'online, not yet'], [COL.offline, 'offline'], [COL.nonAdopter, 'no AzNet'], [SERIES[1], 'in a party', 'ring'], [SERIES[2], 'in a raid', 'ring']]
+    : [[COL.has, 'share holding the post'], [`rgb(${COL.alliance})`, 'Alliance'], [`rgb(${COL.horde})`, 'Horde']];
+  let kx = 28;
+  ctx.textAlign = 'left'; ctx.font = '16px "Segoe UI", system-ui, sans-serif';
+  for (const [c, label, ring] of keys) {
+    ctx.beginPath(); ctx.arc(kx + 7, ky - 5, 6, 0, 6.2832);
+    if (ring) { ctx.strokeStyle = c; ctx.lineWidth = 2; ctx.stroke(); } else { ctx.fillStyle = c; ctx.fill(); ctx.strokeStyle = '#3b4458'; ctx.lineWidth = 1; ctx.stroke(); }
+    ctx.fillStyle = COL.text2; ctx.fillText(label, kx + 20, ky);
+    kx += 34 + ctx.measureText(label).width;
+  }
+  if (f) {
+    ctx.textAlign = 'right'; ctx.fillStyle = COL.text2;
+    ctx.fillText(`following post ${fi + 1} of ${T.featured.length}, published at ${fmtTime(f.t)}`, G.x + G.w, ky);
+  }
+  // timeline with publish ticks
+  const tx = 28, tw = G.w, ty = H - 30;
+  ctx.fillStyle = '#161a23'; ctx.beginPath(); ctx.roundRect(tx, ty, tw, 6, 3); ctx.fill();
+  ctx.fillStyle = COL.accent; ctx.beginPath(); ctx.roundRect(tx, ty, Math.max(6, tw * t / T.D), 6, 3); ctx.fill();
+  const pubs = T.pubs;
+  for (let k = 0; k < pubs.length; k += 3) {
+    if (T.raw.items[pubs[k + 2]][0] !== 'P') continue;
+    const x = tx + tw * pubs[k] / T.D;
+    ctx.fillStyle = pubs[k] <= t ? '#ffffff' : COL.muted; ctx.fillRect(x - 1, ty - 7, 2, 5);
+  }
+  ctx.beginPath(); ctx.arc(tx + tw * t / T.D, ty + 3, 7, 0, 6.2832); ctx.fillStyle = '#ffffff'; ctx.fill();
+}
+
+function drawEmpty() {
+  ctx.fillStyle = COL.bg; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center'; ctx.fillStyle = COL.accent; ctx.font = '700 54px "Segoe UI", system-ui, sans-serif'; ctx.fillText('AzNet mesh replay', W / 2, H / 2 - 40);
+  ctx.fillStyle = COL.text2; ctx.font = '24px "Segoe UI", system-ui, sans-serif';
+  ctx.fillText('Pick a bundled trace below, or drop a .trace.json / .trace.js produced by', W / 2, H / 2 + 14);
+  ctx.fillStyle = COL.text; ctx.font = '22px Consolas, "Cascadia Mono", monospace';
+  ctx.fillText('node test/sim/run.js --scenario single-guild --trace', W / 2, H / 2 + 56);
+}
+
+// -------------------------------------------------------------------- loop
+let lastNow = performance.now(), lastT = 0, fpsAcc = 0, fpsN = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  render(now, Math.min(0.1, (now - lastNow) / 1000));
+}
+function render(now, dt) {
+  lastNow = now;
+  if (!T) { drawEmpty(); return; }
+  if (view.playing) {
+    view.t += dt * view.speed;
+    if (view.t >= T.D) { view.t = T.D; setPlaying(false); }
+    $('seek').value = Math.round(1000 * view.t / T.D);
+  }
+  const t = view.t;
+  const target = view.layout === 'world' && T.mode === 'node' ? 1 : 0;
+  view.mix += (target - view.mix) * Math.min(1, dt * 5);
+  syncState(t);
+  if (t > lastT && t - lastT < view.speed * 0.5 + 1) spawn(lastT, t, now);
+  lastT = t;
+  ctx.fillStyle = COL.bg; ctx.fillRect(0, 0, W, H);
+  drawGraph(now, t);
+  drawPanel(t);
+  drawChrome(t);
+  $('clock').textContent = `${fmtTime(t)} / ${fmtTime(T.D)}`;
+  fpsAcc += dt; fpsN++;
+  if (fpsAcc > 1) { window.__fps = Math.round(fpsN / fpsAcc); fpsAcc = 0; fpsN = 0; }
+}
+
+// ---------------------------------------------------------------- controls
+function setPlaying(on) {
+  if (on && T && view.t >= T.D) view.t = 0;
+  view.playing = on; $('play').textContent = on ? 'Pause' : 'Play';
+}
+function load(raw, name) {
+  T = prepare(raw);
+  pt.n = 0; rings.length = 0; view.t = 0; lastT = 0; view.follow = -1; view.mix = view.layout === 'world' ? 1 : 0;
+  const best = SPEEDS.reduce((b, s) => Math.abs(s - T.D / 45) < Math.abs(b - T.D / 45) ? s : b, SPEEDS[0]);
+  view.speed = best; $('speed').value = String(best);
+  const sel = $('post'); sel.innerHTML = '<option value="-1">Latest post (auto)</option>' + T.featured.map((f, i) => `<option value="${i}">Post ${i + 1} @ ${fmtTime(f.t)}</option>`).join('');
+  $('layout').disabled = T.mode !== 'node';
+  if (T.mode !== 'node') { $('layout').value = 'social'; view.layout = 'social'; }
+  $('seek').value = 0;
+  say(`${name || T.meta.scenario}: ${T.mode} trace, ${T.n.toLocaleString('en-US')} ${T.mode === 'node' ? 'nodes' : 'clusters'}, ${(T.msg.length / 9).toLocaleString('en-US')} message samples`);
+  window.__trace = T;
+}
+function loadDemo(d) {
+  if (!d) return;
+  const reg = (window.AZNET_TRACES = window.AZNET_TRACES || {});
+  if (reg[d.name]) { load(reg[d.name], d.label); return; }
+  say('Loading ' + d.label + ' …');
+  const s = document.createElement('script');
+  s.src = 'demo/' + d.file;
+  s.onload = () => { if (reg[d.name]) load(reg[d.name], d.label); else say('Trace file did not register: ' + d.file); };
+  s.onerror = () => say('Could not load demo/' + d.file + ' (regenerate with tools/viz/make-demos.js)');
+  document.head.appendChild(s);
+}
+function loadText(text, name) {
+  try {
+    const start = text.indexOf('{', text.startsWith('(') ? text.indexOf('=') : 0);
+    const end = text.lastIndexOf('}');
+    load(JSON.parse(text.slice(start, end + 1)), name);
+  } catch (e) { say('Could not read trace: ' + e.message); }
+}
+
+SPEEDS.forEach(s => { const o = document.createElement('option'); o.value = String(s); o.textContent = s + '×'; $('speed').appendChild(o); });
+const demos = window.AZNET_DEMOS || [];
+$('demo').innerHTML = '<option value="">' + (demos.length ? 'choose…' : 'none bundled') + '</option>' + demos.map((d, i) => `<option value="${i}">${d.label}</option>`).join('');
+$('demo').onchange = (e) => loadDemo(demos[Number(e.target.value)]);
+$('play').onclick = () => setPlaying(!view.playing);
+$('speed').onchange = (e) => { view.speed = Number(e.target.value); };
+$('seek').oninput = (e) => { if (T) { view.t = T.D * Number(e.target.value) / 1000; pt.n = 0; } };
+$('layout').onchange = (e) => { view.layout = e.target.value; };
+$('colorBy').onchange = (e) => { view.colorBy = e.target.value; pt.n = 0; };
+$('post').onchange = (e) => { view.follow = Number(e.target.value); };
+$('links').onchange = (e) => { view.links = e.target.checked; };
+$('open').onclick = () => $('file').click();
+$('file').onchange = (e) => { const f = e.target.files[0]; if (f) f.text().then(tx => loadText(tx, f.name)); };
+addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
+  if (e.code === 'Space') { e.preventDefault(); setPlaying(!view.playing); }
+  if (T && e.code === 'ArrowRight') view.t = Math.min(T.D, view.t + T.D / 50);
+  if (T && e.code === 'ArrowLeft') view.t = Math.max(0, view.t - T.D / 50);
+});
+cv.addEventListener('mousemove', (e) => { const r = cv.getBoundingClientRect(); view.hover = { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height }; });
+cv.addEventListener('mouseleave', () => { view.hover = null; });
+cv.addEventListener('click', (e) => {
+  if (!T) return;
+  const r = cv.getBoundingClientRect(), x = (e.clientX - r.left) * W / r.width, y = (e.clientY - r.top) * H / r.height;
+  if (y > H - 50 && x >= 28 && x <= 28 + G.w) { view.t = T.D * (x - 28) / G.w; pt.n = 0; }
+});
+const wrap = $('stageWrap');
+['dragenter', 'dragover'].forEach(ev => wrap.addEventListener(ev, (e) => { e.preventDefault(); $('drop').style.display = 'flex'; }));
+['dragleave', 'drop'].forEach(ev => wrap.addEventListener(ev, (e) => { e.preventDefault(); $('drop').style.display = 'none'; }));
+wrap.addEventListener('drop', (e) => { const f = e.dataTransfer.files[0]; if (f) f.text().then(tx => loadText(tx, f.name)); });
+
+// ---- export: still image and WebM recording of the canvas
+function download(blob, name) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }
+const baseName = () => `aznet-${T ? T.meta.scenario : 'replay'}`;
+$('png').onclick = () => cv.toBlob(b => download(b, `${baseName()}-${Math.round(view.t)}s.png`), 'image/png');
+let recorder = null;
+$('rec').onclick = () => {
+  if (recorder) { recorder.stop(); return; }
+  if (!T || !window.MediaRecorder) { say('Recording is not supported in this browser'); return; }
+  const mime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find(m => MediaRecorder.isTypeSupported(m));
+  const chunks = [];
+  recorder = new MediaRecorder(cv.captureStream(60), { mimeType: mime, videoBitsPerSecond: 12e6 });
+  recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  recorder.onstop = () => { download(new Blob(chunks, { type: 'video/webm' }), baseName() + '.webm'); recorder = null; $('rec').textContent = 'Record WebM'; $('rec').classList.remove('on'); say('Recording saved'); };
+  recorder.start(250);
+  $('rec').textContent = 'Stop & save'; $('rec').classList.add('on');
+  view.t = 0; pt.n = 0; setPlaying(true);
+  say('Recording from the start; stops automatically at the end');
+  const stopAtEnd = setInterval(() => { if (!recorder) clearInterval(stopAtEnd); else if (!view.playing) { clearInterval(stopAtEnd); setTimeout(() => recorder && recorder.stop(), 1200); } }, 300);
+};
+
+// ---- URL parameters: ?demo=<name>&t=<seconds>&play=1&layout=world&color=tag
+const q = new URLSearchParams(location.search);
+if (q.get('layout')) { view.layout = q.get('layout'); $('layout').value = view.layout; }
+if (q.get('color')) { view.colorBy = q.get('color'); $('colorBy').value = view.colorBy; }
+const want = q.get('demo') || (demos[0] && demos[0].name);
+const first = demos.findIndex(d => d.name === want);
+if (first >= 0) {
+  $('demo').value = String(first);
+  loadDemo(demos[first]);
+  const wait = setInterval(() => { if (T) { clearInterval(wait); if (q.get('t')) view.t = Math.min(T.D, Number(q.get('t'))); if (q.get('play') === '1') setPlaying(true); } }, 100);
+}
+window.__view = view;
+// Deterministic stepping for tests and frame-by-frame export: advance wall time by ms and draw once.
+let fakeNow = 0;
+window.__step = (ms) => { const t0 = performance.now(); fakeNow = Math.max(fakeNow, lastNow) + ms; render(fakeNow, ms / 1000); return performance.now() - t0; };
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

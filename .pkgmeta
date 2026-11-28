@@ -9,4 +9,5 @@ ignore:
   - .gitignore
   - .pkgmeta
   - test
+  - tools
   - WHITEPAPER.md
