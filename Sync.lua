@@ -704,8 +704,8 @@ end
 -- Queue one stored envelope for a peer, preceded by its cert only if the peer cannot be shown to hold it.
 -- peerHasKey: optional set of author:kid keys the peer's Bloom summary proves it holds an envelope of.
 -- frameCap: optional remaining wire-frame budget; returns the number of wire frames queued (0 if skipped).
--- viaGuild: answer on GUILD (the request came in there); the cert then also goes only if it was not on GUILD in
--- the last 600 s.
+-- viaGuild: answer on GUILD (the request came in there). The cert goes with it unless the requester can be shown
+-- to hold it: a guildmate that asks may well have missed the cert's last appearance on GUILD.
 local function sendEnvelopeTo(peer, env, peerHasKey, allowOverflow, frameCap, viaGuild)
     if peerHasKey and peerHasKey[env.author .. ":" .. env.kid] then notePeerCert(peer, env.kid) end
     local chan, target
@@ -713,11 +713,8 @@ local function sendEnvelopeTo(peer, env, peerHasKey, allowOverflow, frameCap, vi
     local needCert = nil
     local certFrames = 0
     if env.author ~= peer and not peerHasCert(peer, env.kid) then
-        local ck = viaGuild and certChanKey("GUILD", nil, env.kid)
-        if not (ck and state.certSentAt[ck] and A.MonoTime() - state.certSentAt[ck] < 600) then
-            needCert = Store.GetCert(env.author, env.kid)
-            if needCert then certFrames = 1 end
-        end
+        needCert = Store.GetCert(env.author, env.kid)
+        if needCert then certFrames = 1 end
     end
     local eLine = Wire.EncodeEnvelope(env)
     local envFrames = Wire.FrameCount(eLine, chan)
@@ -740,7 +737,9 @@ function Y.RequestMissing(targetPeer, ids, viaGuild)
     local slice = {}
     for i = 1, min(10, #ids) do slice[i] = ids[i] end
     if viaGuild and isInGuild() then
-        Wire.Enqueue("W\t" .. concat(slice, ",") .. "\t" .. targetPeer, "GUILD", nil, Wire.PRI_NORMAL)
+        -- One request per cert on GUILD: cancelled when the cert, or another guildmate's request for it, is heard.
+        local dk = (#slice == 1 and sub(slice[1], 1, 2) == "K_") and ("W" .. slice[1]) or nil
+        Wire.Enqueue("W\t" .. concat(slice, ",") .. "\t" .. targetPeer, "GUILD", nil, Wire.PRI_NORMAL, dk)
         return
     end
     Y.EnqueueToPeer(targetPeer, "W\t" .. concat(slice, ","), Wire.PRI_NORMAL)
@@ -997,6 +996,10 @@ local function handlePayload(line, chan, sender)
         local list, addr = string.match(line, "^W\t([^\t]*)\t?([^\t]*)$")
         if not list then return end
         local viaGuild = (chan == "GUILD")
+        if viaGuild then
+            -- Someone already asked for this cert on GUILD: its answer reaches us too.
+            for id in gmatch(list, "K_[%w_%-]+") do Wire.CancelEcho("W" .. id, "GUILD") end
+        end
         if chan ~= "WHISPER" and chan ~= "BNET" and (not viaGuild or addr ~= A.PlayerFullName()) then return end
         Y.TouchPeer(sender, nil, chan, nil, nil)
         local sent = 0
@@ -1040,6 +1043,7 @@ local function handlePayload(line, chan, sender)
             state.certSentAt[certChanKey(chan, nil, cert.kid)] = mNow
         end
         Wire.CancelEcho("K_" .. cert.kid, chan)
+        Wire.CancelEcho("WK_" .. cert.kid, chan)
         notePeerCert(sender, cert.kid)
         local ok, why = Store.IngestCert(cert, sender)
         if ok then

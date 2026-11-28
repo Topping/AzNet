@@ -35,7 +35,7 @@ const { TAG } = require('./metrics');
 const { substream } = require('./rng');
 
 // Wire dedup-key kinds (kT < 16): ENV = env.id, CERT = K_<kid>, SYNC = SQ_<peer>, SYNC_A = SA_<peer>, BREP = BREP_<peer>.
-const K_ENV = 1, K_CERT = 2, K_BEACON = 3, K_BEACON_BN = 4, K_BEACON_FR = 5, K_SYNC = 6, K_PROBE = 7, K_SYNC_A = 8, K_BREP = 9;
+const K_ENV = 1, K_CERT = 2, K_BEACON = 3, K_BEACON_BN = 4, K_BEACON_FR = 5, K_SYNC = 6, K_PROBE = 7, K_SYNC_A = 8, K_BREP = 9, K_WANT = 10;
 const PRI_HIGH = 0, PRI_NORMAL = 1, PRI_LOW = 2;
 const popcnt = (x) => { x -= (x >>> 1) & 0x55555555; x = (x & 0x33333333) + ((x >>> 2) & 0x33333333); return (Math.imul((x + (x >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24); };
 
@@ -239,7 +239,11 @@ class AbstractEngine {
   }
   // Y.RequestMissing: a W for an item that came in on GUILD goes back on GUILD, addressed (phase 3).
   _want(rs, r, sp, e, chan) {
-    if (chan === CH.GUILD && this.world.guild[r] >= 0) { e.c = CH.GUILD; e.to = -1; e.addr = sp; e.len += 1 + this.nameLen[sp]; return this._enqueue(rs, PRI_NORMAL, e); }
+    if (chan === CH.GUILD && this.world.guild[r] >= 0) {
+      e.c = CH.GUILD; e.to = -1; e.addr = sp; e.len += 1 + this.nameLen[sp];
+      if (e.reqCert >= 0) { e.kT = K_WANT; e.kR = e.reqCert; }   // dedup key "WK_<kid>": one request per cert on GUILD
+      return this._enqueue(rs, PRI_NORMAL, e);
+    }
     return this._toPeer(rs, r, sp, e, PRI_NORMAL);
   }
   // Sync's E / K handlers count GUILD frames from a peer towards its batch while a follow-up with it is pending.
@@ -902,9 +906,10 @@ class AbstractEngine {
         return;
       }
       case TAG.W: {
-        // On GUILD only the addressee answers, on GUILD (phase 3).
+        // On GUILD only the addressee answers, on GUILD (phase 3); a request for a cert heard there cancels ours.
         const viaG = !unicast;
         if (viaG) {
+          if (chan === CH.GUILD && e.reqCert >= 0) this._cancelEcho(rs, K_WANT, e.reqCert, chan);
           if (chan !== CH.GUILD || e.addr !== r) return;
           rec = this._rec(rs, sp); rec.t = now; rec.ch = chan; rec.off = 0;
         }
@@ -922,6 +927,7 @@ class AbstractEngine {
       }
       case TAG.K: {
         this._cancelEcho(rs, K_CERT, e.a, chan);
+        this._cancelEcho(rs, K_WANT, e.a, chan);
         if (!rec) rec = this._peek(rs, sp);
         if (rec) { this._notePeerCert(rec, e.a); rec.lastIn = now; if (unicast || this._syncingOnGuild(rs, sp, chan)) rec.rxF++; }
         const newCert = this.m.gainCert(r, e.a, now);
@@ -1183,8 +1189,8 @@ class AbstractEngine {
   _sendEnvelopeTo(rs, r, sp, rec, item, snap, fpItems, frameCap = Infinity, viaG = false, now = 0) {
     const a = this.m.items[item].author;
     if (snap && !this._peerHasCert(rec, a) && this._bloomHasAuthor(rs, a, snap, fpItems)) this._notePeerCert(rec, a);
-    // Answering on GUILD (phase 3): the cert also stays home if it was on GUILD in the last 600 s.
-    const needCert = a !== sp && !this._peerHasCert(rec, a) && !(viaG && this._guildCertRecent(rs, r, a, now));
+    // Answering on GUILD (phase 3): the cert goes unless the requester can be shown to hold it.
+    const needCert = a !== sp && !this._peerHasCert(rec, a);
     const len = this.itemLen[item], limit = 250;
     const frames = (needCert ? 1 : 0) + (len <= limit ? 1 : Math.ceil(len / 215));
     if (frames > frameCap) return -1;
@@ -1202,12 +1208,7 @@ class AbstractEngine {
     return frames;
   }
 
-  // Sync's certSentAt[certChanKey("GUILD", nil, kid)]: our own sends, and K / the author's beacon heard on GUILD.
-  _guildCertRecent(rs, r, a, now) {
-    if (a === r) return now - Math.max(this.certGuild[rs], this._chanCertHeard(r, CH.GUILD, r, false)) < 600;
-    const m = this.relayCert[rs], own = m && m.has(a) ? m.get(a) : -1e9;
-    return now - Math.max(own, this._chanCertHeard(r, CH.GUILD, a, true)) < 600;
-  }
+  // Sync's certSentAt[certChanKey("GUILD", nil, kid)] after a cert went out on GUILD.
   _guildCertMark(rs, r, a, now) {
     if (a === r) { this.certGuild[rs] = now; return; }
     (this.relayCert[rs] || (this.relayCert[rs] = new Map())).set(a, now);
