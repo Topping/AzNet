@@ -35,7 +35,7 @@ const { TAG } = require('./metrics');
 const { substream } = require('./rng');
 
 // Wire dedup-key kinds (kT < 16): ENV = env.id, CERT = K_<kid>, SYNC = SQ_<peer>, SYNC_A = SA_<peer>, BREP = BREP_<peer>.
-const K_ENV = 1, K_CERT = 2, K_BEACON = 3, K_BEACON_BN = 4, K_BEACON_FR = 5, K_SYNC = 6, K_PROBE = 7, K_SYNC_A = 8, K_BREP = 9, K_WANT = 10;
+const K_ENV = 1, K_CERT = 2, K_BEACON = 3, K_BEACON_BN = 4, K_BEACON_FR = 5, K_SYNC = 6, K_PROBE = 7, K_SYNC_A = 8, K_BREP = 9, K_WANT = 10, K_WANT_ITEM = 11;
 const PRI_HIGH = 0, PRI_NORMAL = 1, PRI_LOW = 2;
 const popcnt = (x) => { x -= (x >>> 1) & 0x55555555; x = (x & 0x33333333) + ((x >>> 2) & 0x33333333); return (Math.imul((x + (x >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24); };
 
@@ -243,7 +243,8 @@ class AbstractEngine {
   _want(rs, r, sp, e, chan) {
     if (chan === CH.GUILD && this.world.guild[r] >= 0) {
       e.c = CH.GUILD; e.to = -1; e.addr = sp; e.len += 1 + this.nameLen[sp];
-      if (e.reqCert >= 0) { e.kT = K_WANT; e.kR = e.reqCert; }   // dedup key "WK_<kid>": one request per cert on GUILD
+      // dedup key "W<id>": one request per cert ("WK_<kid>") / envelope on GUILD
+      if (e.reqCert >= 0) { e.kT = K_WANT; e.kR = e.reqCert; } else { e.kT = K_WANT_ITEM; e.kR = e.reqItem; }
       return this._enqueue(rs, PRI_NORMAL, e);
     }
     return this._toPeer(rs, r, sp, e, PRI_NORMAL);
@@ -954,7 +955,7 @@ class AbstractEngine {
         // On GUILD only the addressee answers, on GUILD (phase 3); a request for a cert heard there cancels ours.
         const viaG = !unicast;
         if (viaG) {
-          if (chan === CH.GUILD && e.reqCert >= 0) this._cancelEcho(rs, K_WANT, e.reqCert, chan);
+          if (chan === CH.GUILD) { if (e.reqCert >= 0) this._cancelEcho(rs, K_WANT, e.reqCert, chan); else this._cancelEcho(rs, K_WANT_ITEM, e.reqItem, chan); }
           if (chan !== CH.GUILD || e.addr !== r) return;
           rec = this._rec(rs, sp); rec.t = now; rec.ch = chan; rec.off = 0;
         }
@@ -992,6 +993,7 @@ class AbstractEngine {
         // A guildmate relayed it first: drop our pending guild relay of it (621840d).
         if (chan === CH.GUILD && this.relay[rs] && this.relay[rs].delete(item)) this.st.guildRelayCancelled++;
         this._cancelEcho(rs, K_ENV, item, chan);
+        this._cancelEcho(rs, K_WANT_ITEM, item, chan);
         const author = this.m.items[item].author;
         // Whoever relays an envelope holds the cert it was verified with. (A broadcast relayer is remembered
         // only if we already have a unicast record for it: the abstract engine keeps no per-listener table of

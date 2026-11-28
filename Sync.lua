@@ -738,8 +738,9 @@ function Y.RequestMissing(targetPeer, ids, viaGuild)
     local slice = {}
     for i = 1, min(10, #ids) do slice[i] = ids[i] end
     if viaGuild and isInGuild() then
-        -- One request per cert on GUILD: cancelled when the cert, or another guildmate's request for it, is heard.
-        local dk = (#slice == 1 and sub(slice[1], 1, 2) == "K_") and ("W" .. slice[1]) or nil
+        -- One request per cert / envelope on GUILD: cancelled when it, or another guildmate's request for it, is
+        -- heard there (a relayed reply whose root the guild lacks made every guildmate ask at once).
+        local dk = (#slice == 1) and ("W" .. slice[1]) or nil
         Wire.Enqueue("W\t" .. concat(slice, ",") .. "\t" .. targetPeer, "GUILD", nil, Wire.PRI_NORMAL, dk)
         return
     end
@@ -1026,7 +1027,7 @@ local function handlePayload(line, chan, sender)
         local viaGuild = (chan == "GUILD")
         if viaGuild then
             -- Someone already asked for this cert on GUILD: its answer reaches us too.
-            for id in gmatch(list, "K_[%w_%-]+") do Wire.CancelEcho("W" .. id, "GUILD") end
+            for id in gmatch(list, "[%w_%-]+") do Wire.CancelEcho("W" .. id, "GUILD") end
         end
         if chan ~= "WHISPER" and chan ~= "BNET" and (not viaGuild or addr ~= A.PlayerFullName()) then return end
         Y.TouchPeer(sender, nil, chan, nil, nil)
@@ -1099,6 +1100,7 @@ local function handlePayload(line, chan, sender)
             state.pendingGuildRelayCount = max(0, state.pendingGuildRelayCount - 1)
         end
         Wire.CancelEcho(expectedId, chan)
+        Wire.CancelEcho("W" .. expectedId, chan)
         notePeerCert(sender, env.kid)   -- whoever relays an envelope holds the cert it was verified with
 
         local ok, reason, missAuthor, missKid = Store.IngestEnvelope(env, sender)
