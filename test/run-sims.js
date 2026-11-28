@@ -13,6 +13,8 @@
 //                                                           paired with a control run) -> per-event network cost
 //   node test/run-sims.js --micro post,vote --micro-only    only these events, no ordinary runs
 //   node test/run-sims.js --micro-seeds 3                   use only the first N seeds for micro-scenarios
+//   node test/run-sims.js --idle-seeds 3                    ... and only the first N of those for the 15-minute idle run
+//   node test/run-sims.js --micro-horizon 60                measure every micro event over (T, T+60 s] (default: per event)
 //   node test/run-sims.js --check test/budgets/x.json       compare against budgets; exit 1 if any is exceeded
 //   node test/run-sims.js --write-budgets f.json            write "no worse than this run" budgets (--margin 0.3)
 //   node test/run-sims.js --concurrency 12                  THREAD budget; default: logical cores - 2, also capped by memory
@@ -40,7 +42,9 @@ const DEFAULT_TIERS = [20, 80, 200, 500];
 const PROFILES = {
   quick: { tiers: [20, 80, 200], seeds: [42, 1, 2] },
   standard: { tiers: [20, 80, 200, 500], seeds: [42, 1, 2, 3, 4] },
-  full: { tiers: [20, 80, 200, 500], seeds: [42, 1, 2, 3, 4, 5, 6, 7, 8, 9], micro: true, microSeeds: 3 },
+  // full: micro-scenario events get 5 seeds (their standard error at tiers 200/500 needs it), the 15-minute idle
+  // run (the most expensive job) keeps 3
+  full: { tiers: [20, 80, 200, 500], seeds: [42, 1, 2, 3, 4, 5, 6, 7, 8, 9], micro: true, microSeeds: 5, idleSeeds: 3 },
 };
 
 // Micro-scenario events and the control run each is compared against (mirrors loadsim/world.js MICRO).
@@ -82,7 +86,7 @@ function parseArgs(argv) {
   const opts = {
     tiers: null, seeds: null, profile: null, workers: null, concurrency: null, duration: null, out: null, md: null,
     memBudgetMb: null, quiet: false, passthrough: [], help: false,
-    micro: null, microOnly: false, microSeeds: null, check: [], writeBudgets: null, margin: 0.3,
+    micro: null, microOnly: false, microSeeds: null, microHorizon: null, idleSeeds: null, check: [], writeBudgets: null, margin: 0.3,
   };
   for (let i = 0; i < argv.length; i++) {
     let a = argv[i], inline = null;
@@ -111,6 +115,8 @@ function parseArgs(argv) {
     else if (a === '--micro') { const v = optVal(); opts.micro = v ? v.split(',').map(s => s.trim()) : Object.keys(MICRO_EVENTS).concat(MICRO_STANDALONE); }
     else if (a === '--micro-only') opts.microOnly = true;
     else if (a === '--micro-seeds') opts.microSeeds = Number(val());
+    else if (a === '--micro-horizon') opts.microHorizon = Number(val());
+    else if (a === '--idle-seeds') opts.idleSeeds = Number(val());
     else if (a === '--check') opts.check.push(...val().split(','));
     else if (a === '--write-budgets') opts.writeBudgets = val();
     else if (a === '--margin') opts.margin = Number(val());
@@ -126,12 +132,14 @@ function parseArgs(argv) {
   if (!opts.seeds) opts.seeds = prof.seeds.slice();
   if (!opts.micro && prof.micro) opts.micro = Object.keys(MICRO_EVENTS).concat(MICRO_STANDALONE);
   if (opts.microSeeds === null && prof.microSeeds) opts.microSeeds = prof.microSeeds;
+  if (opts.idleSeeds === null && prof.idleSeeds) opts.idleSeeds = prof.idleSeeds;
   if (opts.microOnly && !opts.micro) opts.micro = Object.keys(MICRO_EVENTS).concat(MICRO_STANDALONE);
   if (opts.micro) {
     for (const v of opts.micro) {
       if (!(v in MICRO_EVENTS) && !MICRO_STANDALONE.includes(v)) throw new Error(`unknown micro-scenario ${v}; available: ${Object.keys(MICRO_EVENTS).concat(MICRO_STANDALONE).join(', ')}`);
     }
   }
+  if (opts.microHorizon !== null && !(opts.microHorizon > 0)) throw new Error('--micro-horizon must be > 0 seconds');
   if (opts.seeds.some(s => s <= 0)) throw new Error('seeds must be positive integers');
   return opts;
 }
@@ -209,7 +217,11 @@ async function runMatrix(opts, log = () => {}) {
       for (const v of opts.micro) { variants.add(v); if (MICRO_EVENTS[v]) variants.add(MICRO_EVENTS[v]); }
       const seeds = opts.microSeeds ? opts.seeds.slice(0, opts.microSeeds) : opts.seeds;
       // the idle network is observed for 15 minutes so that "after a 10-minute settle" can be measured
-      for (const seed of seeds) for (const v of variants) jobs.push({ tier, seed, workers, micro: v, duration: v === 'idle' ? IDLE_DURATION_SEC : undefined });
+      const idleSeeds = opts.idleSeeds ? seeds.slice(0, opts.idleSeeds) : seeds;
+      for (const seed of seeds) for (const v of variants) {
+        if (v === 'idle' && !idleSeeds.includes(seed)) continue;
+        jobs.push({ tier, seed, workers, micro: v, duration: v === 'idle' ? IDLE_DURATION_SEC : undefined });
+      }
     }
   }
   jobs.sort((a, b) => b.tier - a.tier || a.seed - b.seed);
@@ -269,6 +281,8 @@ async function runMatrix(opts, log = () => {}) {
     meta: {
       profile: opts.profile || null, tiers: opts.tiers, seeds: opts.seeds, durationSec: opts.duration || null,
       passthrough: opts.passthrough, micro: opts.micro || null,
+      microSeeds: opts.micro ? (opts.microSeeds ? opts.seeds.slice(0, opts.microSeeds) : opts.seeds) : null,
+      microHorizonSec: opts.micro ? (opts.microHorizon || MICRO_HORIZON_SEC) : null,
       cores, concurrency, peakParallel, peakThreads, memBudgetMb, wallSec: Number(wallSec.toFixed(1)),
       cpuUtilMean: Number(cpu.mean.toFixed(3)), cpuUtilPeak: Number(cpu.peak.toFixed(3)),
       childCpuSec: Number(childCpuSec.toFixed(1)),
@@ -284,8 +298,23 @@ async function runMatrix(opts, log = () => {}) {
 const stat = (vals) => {
   const v = vals.filter(x => typeof x === 'number' && Number.isFinite(x));
   if (!v.length) return null;
-  return { mean: v.reduce((s, x) => s + x, 0) / v.length, min: Math.min(...v), max: Math.max(...v), n: v.length };
+  const n = v.length, mean = v.reduce((s, x) => s + x, 0) / n;
+  // se = standard error of the mean (sample standard deviation / sqrt(n)); null for a single sample
+  const se = n > 1 ? Math.sqrt(v.reduce((s, x) => s + (x - mean) * (x - mean), 0) / (n - 1) / n) : null;
+  return { mean, min: Math.min(...v), max: Math.max(...v), n, se };
 };
+
+// One-sided 95% Student-t quantile by degrees of freedom: a mean is "above noise" when mean > t * se.
+const T95 = [null, 6.314, 2.920, 2.353, 2.132, 2.015, 1.943, 1.895, 1.860, 1.833, 1.812, 1.796, 1.782, 1.771, 1.761, 1.753];
+const t95 = (n) => (n < 2 ? null : (T95[n - 1] || 1.645 + 2.4 / (n - 1)));
+// 'positive' | 'negative' (below 0 beyond noise) | 'noise' (indistinguishable from 0) | 'unknown' (one seed)
+function significance(s) {
+  if (!s) return 'unknown';
+  if (s.n < 2 || s.se === null) return 'unknown';
+  if (s.se === 0) return s.mean > 0 ? 'positive' : s.mean < 0 ? 'negative' : 'noise';
+  const t = t95(s.n);
+  return s.mean > t * s.se ? 'positive' : s.mean < -t * s.se ? 'negative' : 'noise';
+}
 
 function getPath(obj, p) {
   let cur = obj;
@@ -384,12 +413,35 @@ function renderTable(rows, columns = COLUMNS, markdown = false) {
 }
 
 // ---- micro-scenarios: per-event network cost = test run minus its control run (same tier and seed) --------
-const MICRO_FIELDS = [
-  ['frames', r => r.txPackets],
-  ['bytes', r => r.txBytes],
-  ['deliveries', r => r.serverDeliveries],
-  ['deliveredBytes', r => r.avgServerBytesPerSec * r.durationSec],
-];
+// The difference is taken over the window (T, T + horizon] after the injection at T, not over the whole run:
+// the twins are bit-identical before T (checked), but after T the event changes the random draws of every client
+// it reaches, and that background divergence grows with time and network size. A window that ends once the
+// event's own traffic has died down keeps the event and drops most of the drift. Default horizons (measured from
+// the 5 s series at tiers 200/500, see test/README.md): 30 s for events that propagate one item or one handshake
+// (a post reaches everybody within ~25 s at tier 500, after that only drift accumulates), 75 s for the events that
+// catch a cold client up (its catch-up runs ~70 s at tiers 200 and 500; `offline` drops at T + 12 s but the peers
+// keep serving it). Both fit in the 96 s left after T = 0.6 x 240 s. --micro-horizon S sets one horizon for all.
+// Seeds are combined as mean +- standard error.
+const MICRO_HORIZON_SEC = {
+  post: 30, reply: 30, vote: 30, votechange: 30, roster: 30, syncedlogin: 30,
+  coldlogin: 75, offline: 75,
+};
+const microHorizonFor = (event, override) => (override ? override : MICRO_HORIZON_SEC[event]);
+const MICRO_FIELDS = ['frames', 'bytes', 'deliveries', 'deliveredBytes'];
+const MICRO_WHOLE_RUN = {
+  frames: r => r.txPackets, bytes: r => r.txBytes, deliveries: r => r.serverDeliveries,
+  deliveredBytes: r => r.avgServerBytesPerSec * r.durationSec,
+};
+
+// Traffic of one run in the window (T, T + horizon]; null when the run has no post-injection series (old JSON).
+function microWindow(r, horizon) {
+  const a = r.micro && r.micro.after;
+  if (!a) return null;
+  const bins = Math.min(a.frames.length, Math.ceil(horizon / a.binSec - 1e-9));
+  const out = { horizonSec: bins * a.binSec };
+  for (const f of MICRO_FIELDS) { let s = 0; for (let k = 0; k < bins; k++) s += a[f][k]; out[f] = s; }
+  return out;
+}
 
 // Idle traffic after a 10-minute settle: frames per client per 5 minutes in [600 s, end) and its trend
 // (last 150 s over the first 150 s after the settle; <= 1 means non-increasing).
@@ -406,10 +458,10 @@ function idleSettled(tr, n) {
   };
 }
 
-function microSummary(microRuns) {
+function microSummary(microRuns, horizonOverride = null) {
   const key = (r) => `${r.numPlayers}:${r.seed}:${r.micro.variant}`;
   const byKey = new Map(microRuns.map(r => [key(r), r]));
-  const out = {}; // tier -> event -> { field: stat, ..., samples }
+  const out = {}; // tier -> event -> { field: stat, ..., samples, signal: { field: significance } }
   for (const r of microRuns) {
     const v = r.micro.variant;
     const tier = r.numPlayers;
@@ -434,9 +486,23 @@ function microSummary(microRuns) {
     if (!ctlName) continue;
     const ctl = byKey.get(`${tier}:${r.seed}:${ctlName}`);
     if (!ctl) continue;
-    const e = t[v] || (t[v] = { control: ctlName, samples: [] });
+    const e = t[v] || (t[v] = { control: ctlName, samples: [], warnings: [] });
     const s = { seed: r.seed };
-    for (const [name, get] of MICRO_FIELDS) s[name] = get(r) - get(ctl);
+    const horizon = microHorizonFor(v, horizonOverride);
+    const wr = microWindow(r, horizon), wc = microWindow(ctl, horizon);
+    if (wr && wc) {
+      e.horizonSec = wr.horizonSec;
+      for (const f of MICRO_FIELDS) s[f] = wr[f] - wc[f];
+      const b = r.micro.before, bc = ctl.micro.before;
+      if (b && bc && MICRO_FIELDS.some(f => b[f] !== bc[f])) {
+        e.warnings.push(`seed ${r.seed}: test and control differ BEFORE the injection (frames ${b.frames} vs ${bc.frames}) - the twins are not identical`);
+      }
+    } else {
+      e.horizonSec = null; // no series: fall back to whole-run totals
+      for (const f of MICRO_FIELDS) s[f] = MICRO_WHOLE_RUN[f](r) - MICRO_WHOLE_RUN[f](ctl);
+    }
+    // whole-run difference, kept for comparison with older baselines
+    s.framesWholeRun = MICRO_WHOLE_RUN.frames(r) - MICRO_WHOLE_RUN.frames(ctl);
     const online = r.convergence.players;
     s.framesPerOnlineNode = s.frames / Math.max(1, online - 1);
     s.bytesPerOnlineNode = s.bytes / Math.max(1, online - 1);
@@ -456,16 +522,42 @@ function microSummary(microRuns) {
       for (const s of e.samples) for (const k of Object.keys(s)) if (k !== 'seed') fields.add(k);
       for (const f of fields) e[f] = stat(e.samples.map(s => s[f]));
       e.seeds = e.samples.length;
+      if (e.control) {
+        e.signal = {};
+        // derived per-node / per-item fields are the windowed frames or bytes scaled by a positive count
+        for (const f of MICRO_FIELDS) e.signal[f] = significance(e[f]);
+        e.signal.framesPerOnlineNode = e.signal.framesPerMissingItem = e.signal.frames;
+        e.signal.bytesPerOnlineNode = e.signal.bytes;
+        if (e.signal.frames === 'negative') e.warnings.push(`frames induced ${fmtPm(e.frames, 0)} is negative beyond noise`);
+      }
     }
   }
   return out;
 }
 
+// Warnings for micro deltas: twins that differ before the injection, deltas negative beyond noise.
+function microWarnings(micro) {
+  const out = [];
+  for (const tier of Object.keys(micro).map(Number).sort((a, b) => a - b)) {
+    for (const ev of Object.keys(micro[tier])) for (const w of micro[tier][ev].warnings || []) out.push(`micro ${ev} @${tier}: ${w}`);
+  }
+  return out;
+}
+
+// mean +- standard error [min..max]
+function fmtPm(s, dec) {
+  if (!s) return '-';
+  const f = (x) => x.toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec });
+  return s.n > 1 ? `${f(s.mean)} ± ${f(s.se)} [${f(s.min)}..${f(s.max)}]` : f(s.mean);
+}
+const SIGNAL_MARK = { positive: '', noise: ' (noise)', negative: ' (NEGATIVE)', unknown: ' (1 seed)' };
+
 function renderMicro(micro, markdown) {
   const lines = [];
   const events = Object.keys(MICRO_EVENTS);
-  const header = ['tier', 'event', 'seeds', 'frames induced', 'bytes induced', 'deliveries induced', 'frames / online node', 'notes'];
+  const header = ['tier', 'event', 'seeds', 'window', 'frames induced', 'bytes induced', 'deliveries induced', 'frames / online node', 'whole-run frames', 'notes'];
   const body = [];
+  const mark = (e, f) => SIGNAL_MARK[(e.signal && e.signal[f]) || 'unknown'];
   for (const tier of Object.keys(micro).map(Number).sort((a, b) => a - b)) {
     for (const ev of events) {
       const e = micro[tier][ev];
@@ -475,10 +567,16 @@ function renderMicro(micro, markdown) {
         notes = `${fmtStat(e.framesPerMissingItem, 1)} frames/missing item, served by ${fmtStat(e.servedByPeers, 1)} peers` +
           (e.whispersToOffline && e.whispersToOffline.max > 0 ? `, ${fmtStat(e.whispersToOffline, 0)} whispers to the offline player` : '');
       }
-      body.push([String(tier), ev, String(e.seeds), fmtStat(e.frames, 0), fmtStat(e.bytes, 0), fmtStat(e.deliveries, 0), fmtStat(e.framesPerOnlineNode, 2), notes]);
+      body.push([String(tier), ev, String(e.seeds), e.horizonSec ? `${e.horizonSec} s` : 'whole run',
+        fmtPm(e.frames, 0) + mark(e, 'frames'), fmtPm(e.bytes, 0) + mark(e, 'bytes'), fmtPm(e.deliveries, 0) + mark(e, 'deliveries'),
+        fmtStat(e.framesPerOnlineNode, 2), fmtPm(e.framesWholeRun, 0), notes]);
     }
   }
-  if (body.length) lines.push(renderCells({ header, body }, markdown));
+  if (body.length) {
+    lines.push(renderCells({ header, body }, markdown));
+    lines.push((markdown ? '\n' : '') + 'mean ± standard error [min..max] across seeds, test minus control over (T, T + window]; ' +
+      '(noise) = not distinguishable from 0 (one-sided 95% t-test), (NEGATIVE) = below 0 beyond noise; whole-run frames = the old whole-run difference');
+  }
   const idleBody = [];
   for (const tier of Object.keys(micro).map(Number).sort((a, b) => a - b)) {
     const e = micro[tier].idle;
@@ -591,7 +689,14 @@ function checkBudgets(file, matrix) {
       else if (b.max !== undefined && value > b.max) verdict = 'FAIL';
       else if (b.min !== undefined && value < b.min) verdict = 'FAIL';
       else verdict = 'pass';
-      rows.push({ id: b.id || b.metric, metric: b.metric, tier, limit: b.max !== undefined ? `<= ${b.max}` : `>= ${b.min}`, value, verdict, hard: !!b.hard, rationale: b.rationale || '' });
+      // a micro-scenario delta that is not statistically above 0 passes a max budget vacuously: say so
+      let noise = false;
+      if (isMicroDelta(b.metric) && tier !== null) {
+        const [ev, field] = b.metric.slice(6).split('.');
+        const e = matrix.micro[tier] && matrix.micro[tier][ev];
+        noise = !!(e && e.signal && e.signal[field] && e.signal[field] !== 'positive');
+      }
+      rows.push({ id: b.id || b.metric, metric: b.metric, tier, limit: b.max !== undefined ? `<= ${b.max}` : `>= ${b.min}`, value, verdict, hard: !!b.hard, noise, rationale: b.rationale || '' });
     }
   }
   return { file, name: spec.name || path.basename(file), kind: spec.kind || 'budget', rows,
@@ -601,7 +706,7 @@ function checkBudgets(file, matrix) {
 function renderCheck(chk, markdown) {
   const header = ['verdict', 'budget', 'tier', 'limit', 'measured', 'gate'];
   const f = (v) => (v === undefined || v === null || Number.isNaN(v) ? 'not measured' : (Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(3)));
-  const body = chk.rows.map(r => [r.verdict, r.id, r.tier === null ? 'all' : String(r.tier), r.limit, f(r.value), r.hard ? 'hard' : '']);
+  const body = chk.rows.map(r => [r.verdict, r.id, r.tier === null ? 'all' : String(r.tier), r.limit, f(r.value) + (r.noise ? ' (noise)' : ''), r.hard ? 'hard' : '']);
   const passed = chk.rows.length - chk.failed - chk.skipped;
   return `Budget check: ${chk.name} [${chk.kind}] - ${passed} pass, ${chk.failed} FAIL, ${chk.skipped} not measured\n` + (markdown ? '\n' : '') + renderCells({ header, body }, markdown);
 }
@@ -621,24 +726,52 @@ const GUARDED = [
   ['amplification.duplicates.duplicateRatio', 'max', 0.03], ['amplification.overhead.wireBytesPerContentByte', 'max', 20],
   ['amplification.fanOut.maxDirectFanOut', 'max', 5], ['propagation.posts.to90pct.p50', 'max', 5],
   ['coldJoiners.catchUpAllSec.p50', 'max', 5],
-  ['micro:post.frames', 'max', 50], ['micro:reply.frames', 'max', 50], ['micro:vote.frames', 'max', 50],
-  ['micro:coldlogin.frames', 'max', 50], ['micro:syncedlogin.frames', 'max', 50], ['micro:idle.framesPerClientPer5Min', 'max', 2],
+  // micro-scenario deltas (windowed, see MICRO_HORIZON_SEC); their noise is handled with the standard error
+  ['micro:post.frames', 'max', 10], ['micro:reply.frames', 'max', 10], ['micro:vote.frames', 'max', 10],
+  ['micro:votechange.frames', 'max', 10], ['micro:coldlogin.frames', 'max', 10], ['micro:offline.frames', 'max', 10],
+  ['micro:syncedlogin.frames', 'max', 10], ['micro:idle.framesPerClientPer5Min', 'max', 2],
 ];
 
-function regressionBudgets(matrix, margin) {
+// Micro-scenario deltas: limit = mean + max(MICRO_REL x mean, MICRO_SE_K x se) + slack. A later check compares a
+// new mean (same seeds) against this, so the difference of the two means has a standard error of about
+// sqrt(2) x se; 4 se is ~2.8 of those. Deltas not statistically above 0 get no limit at all (see notGuarded).
+const MICRO_REL = 0.5, MICRO_SE_K = 4;
+const isMicroDelta = (metric) => metric.startsWith('micro:') && !metric.startsWith('micro:idle');
+
+function regressionBudgets(matrix, margin, warn = () => {}) {
   const tiers = [...new Set(matrix.runs.map(r => r.numPlayers).concat(Object.keys(matrix.micro).map(Number)))].sort((a, b) => a - b);
-  const budgets = [];
+  const budgets = [], notGuarded = [];
   for (const [metric, dir, slack] of GUARDED) {
     for (const tier of tiers) {
       const value = measureBudget({ metric, agg: 'mean' }, matrix, tier);
       if (value === undefined || value === null || Number.isNaN(value)) continue;
-      // micro-scenario deltas are differences of two noisy runs: give them a much wider margin
-      // too noisy for a 30% guard: micro-scenario deltas (differences of two runs) and the steady-state window
-      // (+-70% between seeds at tier 20) get 100% / 150%
-      const rel = metric.startsWith('micro:') && !metric.startsWith('micro:idle') ? Math.max(margin, 1.0)
-        : metric.startsWith('steadyState.') ? Math.max(margin, 1.5) : margin;
-      const lim = dir === 'max' ? Math.max(value, 0) * (1 + rel) + slack : Math.max(0, value * (1 - rel) - slack);
-      budgets.push({ id: `${metric} @${tier}`, metric, tiers: [tier], [dir]: Number(lim.toPrecision(4)), agg: 'mean', measured: Number(value.toPrecision(5)) });
+      const id = `${metric} @${tier}`;
+      let lim;
+      if (isMicroDelta(metric)) {
+        const [ev, field] = metric.slice(6).split('.');
+        const e = matrix.micro[tier][ev], st = e[field];
+        const signal = (e.signal && e.signal[field]) || significance(st);
+        if (signal !== 'positive') {
+          // never derive a limit from a value that is not statistically above 0: it would collapse to the slack
+          const why = `${signal === 'negative' ? 'negative beyond noise' : signal === 'unknown' ? 'one seed, no standard error' : 'not distinguishable from 0'}: ${fmtPm(st, 1)} over ${st.n} seeds`;
+          notGuarded.push({ id, metric, tier, reason: why, mean: Number(st.mean.toPrecision(5)), se: st.se === null ? null : Number(st.se.toPrecision(3)), seeds: st.n });
+          warn(`regression guard: ${id} not guarded (${why})`);
+          continue;
+        }
+        lim = st.mean + Math.max(MICRO_REL * st.mean, MICRO_SE_K * st.se) + slack;
+        budgets.push({ id, metric, tiers: [tier], max: Number(lim.toPrecision(4)), agg: 'mean', measured: Number(value.toPrecision(5)),
+                       se: Number(st.se.toPrecision(3)), seeds: st.n, horizonSec: e.horizonSec });
+        continue;
+      }
+      if (dir === 'max' && value < 0) {
+        notGuarded.push({ id, metric, tier, reason: `negative mean ${value}`, mean: value });
+        warn(`regression guard: ${id} not guarded (negative mean ${value})`);
+        continue;
+      }
+      // the steady-state window is too noisy for a 30% guard (+-70% between seeds at tier 20): it gets 150%
+      const rel = metric.startsWith('steadyState.') ? Math.max(margin, 1.5) : margin;
+      lim = dir === 'max' ? value * (1 + rel) + slack : Math.max(0, value * (1 - rel) - slack);
+      budgets.push({ id, metric, tiers: [tier], [dir]: Number(lim.toPrecision(4)), agg: 'mean', measured: Number(value.toPrecision(5)) });
     }
   }
   return {
@@ -646,10 +779,14 @@ function regressionBudgets(matrix, margin) {
     kind: 'regression-guard',
     description: `"No worse than today": generated by run-sims.js --write-budgets from a measured matrix (mean across seeds) with a ` +
       `${Math.round(margin * 100)}% relative margin plus a small absolute slack per metric to stay above the seed noise ` +
-      '(micro-scenario costs, being differences of two runs, get 100%, the noisy steady-state window 150%). These are NOT targets - they only catch regressions. ' +
+      '(the noisy steady-state window gets 150%). Micro-scenario costs (test minus control over a window after the injection) get ' +
+      `mean + max(${MICRO_REL * 100}% of the mean, ${MICRO_SE_K} standard errors) + slack, and no limit at all where the cost is not statistically ` +
+      'above 0 (listed under notGuarded). These are NOT targets - they record current behaviour, including its weaknesses, and only catch regressions. ' +
       'Tighten or replace them as the protocol improves.',
-    generatedFrom: { tiers: matrix.meta.tiers, seeds: matrix.meta.seeds, passthrough: matrix.meta.passthrough, margin },
+    generatedFrom: { tiers: matrix.meta.tiers, seeds: matrix.meta.seeds, microSeeds: matrix.meta.microSeeds || null,
+                     microHorizonSec: matrix.meta.microHorizonSec || null, passthrough: matrix.meta.passthrough, margin },
     budgets,
+    notGuarded,
   };
 }
 
@@ -682,12 +819,12 @@ async function main(argv) {
   }
   if (opts.help) {
     console.log('usage: node test/run-sims.js [--profile quick|standard|full] [--tiers 20,80,200,500] [--seeds 42,1-4]\n' +
-                '                             [--micro [events]] [--micro-only] [--micro-seeds N] [--check budgets.json] [--write-budgets file] [--margin 0.3]\n' +
+                '                             [--micro [events]] [--micro-only] [--micro-seeds N] [--idle-seeds N] [--micro-horizon S] [--check budgets.json] [--write-budgets file] [--margin 0.3]\n' +
                 '                             [--concurrency N] [--workers N] [--duration S] [--out file] [--md file] [--mem-budget-mb N] [--quiet] [-- <load-sim flags>]');
     return;
   }
   const matrix = await runMatrix(opts, opts.quiet ? () => {} : (m) => console.error(m));
-  matrix.micro = microSummary(matrix.microRuns);
+  matrix.micro = microSummary(matrix.microRuns, opts.microHorizon);
   matrix.scaling = scalingSummary(matrix.runs, matrix.micro);
   matrix.summary = summarize(matrix.runs);
   console.log(renderAll(matrix, false));
@@ -697,6 +834,8 @@ async function main(argv) {
     console.log(`\nWARNING: client-limits profile "${anyRun.clientLimits.profile}" has ${anyRun.clientLimits.unverified.length} value(s) not verified in game:`);
     for (const u of anyRun.clientLimits.unverified) console.log(`  ${u}`);
   }
+  const microWarn = microWarnings(matrix.micro);
+  if (microWarn.length) { console.log(''); for (const w of microWarn) console.log(`WARNING: ${w}`); }
   for (const f of matrix.failures) console.log(`FAILED tier ${f.tier} seed ${f.seed}${f.micro ? ' micro ' + f.micro : ''}: ${f.error}`);
 
   let budgetFailures = 0;
@@ -708,7 +847,7 @@ async function main(argv) {
     console.log('\n' + renderCheck(chk, false));
   }
   if (opts.writeBudgets) {
-    fs.writeFileSync(path.resolve(opts.writeBudgets), JSON.stringify(regressionBudgets(matrix, opts.margin), null, 2) + '\n');
+    fs.writeFileSync(path.resolve(opts.writeBudgets), JSON.stringify(regressionBudgets(matrix, opts.margin, (m) => console.log('WARNING: ' + m)), null, 2) + '\n');
     console.log(`\nwrote regression-guard budgets to ${opts.writeBudgets}`);
   }
   if (opts.out) fs.writeFileSync(path.resolve(opts.out), JSON.stringify(matrix, null, 2));
@@ -720,7 +859,7 @@ async function main(argv) {
 }
 
 module.exports = {
-  PROFILES, MICRO_EVENTS, workersForTier, runMatrix, summarize, microSummary, scalingSummary, checkBudgets, regressionBudgets,
+  PROFILES, MICRO_EVENTS, MICRO_HORIZON_SEC, workersForTier, microWarnings, significance, runMatrix, summarize, microSummary, scalingSummary, checkBudgets, regressionBudgets,
   renderTable, renderAll, renderFooter, renderCheck, parseArgs, parseList, COLUMNS,
 };
 
