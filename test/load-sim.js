@@ -710,19 +710,114 @@ const SCENARIOS = [
   },
 ];
 
-console.log('Running AzNet Multi-Scale Network Simulation...');
-const results = [];
-for (const sc of SCENARIOS) {
-  const t0 = Date.now();
-  const r = runScenario(sc);
-  r.wallSec = ((Date.now() - t0) / 1000).toFixed(1);
-  results.push(r);
-  console.log(`\n=== ${r.label} [sim=${r.durationSec}s in ${r.wallSec}s wall] ===`);
-  console.log(`  Client TX   : avg ${r.avgClientTxBps.toFixed(1)} B/s | PEAK single-client ${r.maxClientTxBps.toFixed(0)} B/s`);
-  console.log(`  Client RX   : PEAK single-client ${r.maxClientRxBps.toFixed(0)} B/s (${r.maxClientRxPps} pkts/s)`);
-  console.log(`  Server Load : avg ${r.avgServerDeliveriesPerSec.toFixed(1)} deliveries/s (${(r.avgServerBytesPerSec / 1024).toFixed(1)} KB/s) | PEAK ${r.peakServerDeliveriesPerSec} deliveries/s`);
-  console.log(`  Frame Mix   : B=${r.byTagTx.B} S=${r.byTagTx.S} W=${r.byTagTx.W} K=${r.byTagTx.K} E=${r.byTagTx.E} C=${r.byTagTx.C}`);
-  console.log(`  Fanout Chans: GUILD=${r.byChanDeliveries.GUILD} YELL=${r.byChanDeliveries.YELL} WHISPER=${r.byChanDeliveries.WHISPER} BNET=${r.byChanDeliveries.BNET}`);
-  console.log(`  Convergence : ${r.convergencePct.toFixed(1)}% of all posts reached all ${r.numPlayers} players across both factions`);
+// ---------------------------------------------------------------------------------------------
+// CLI
+//   node test/load-sim.js                      all tiers, seed 42, writes test/sim_results.json (legacy default)
+//   node test/load-sim.js --tier 20,80         only these tiers (by player count)
+//   node test/load-sim.js --seed 7             JS topology/activity seed (default 42)
+//   node test/load-sim.js --duration 120       simulated seconds per tier (default 240)
+//   node test/load-sim.js --out results.json   write the JSON result array there instead
+//   node test/load-sim.js --json               print the JSON result array on stdout (human log goes to stderr;
+//                                              no file is written unless --out is also given)
+// ---------------------------------------------------------------------------------------------
+function parseArgs(argv) {
+  const opts = { tiers: null, seed: null, duration: null, out: null, json: false, help: false };
+  const need = (i, flag) => {
+    if (i >= argv.length) throw new Error(`${flag} needs a value`);
+    return argv[i];
+  };
+  for (let i = 0; i < argv.length; i++) {
+    let a = argv[i], inline = null;
+    const eq = a.indexOf('=');
+    if (a.startsWith('--') && eq > 0) { inline = a.slice(eq + 1); a = a.slice(0, eq); }
+    const val = () => (inline !== null ? inline : need(++i, a));
+    if (a === '--tier' || a === '--tiers') {
+      opts.tiers = val().split(',').map(x => Number(x.trim()));
+      if (opts.tiers.some(n => !Number.isFinite(n))) throw new Error('--tier expects player counts, e.g. --tier 20,80');
+    } else if (a === '--seed') {
+      opts.seed = Number(val());
+      if (!Number.isInteger(opts.seed) || opts.seed <= 0) throw new Error('--seed expects a positive integer');
+    } else if (a === '--duration') {
+      opts.duration = Number(val());
+      if (!(opts.duration > 0)) throw new Error('--duration expects seconds > 0');
+    } else if (a === '--out') {
+      opts.out = val();
+    } else if (a === '--json') {
+      opts.json = true;
+    } else if (a === '--help' || a === '-h') {
+      opts.help = true;
+    } else {
+      throw new Error(`unknown argument: ${a}`);
+    }
+  }
+  return opts;
 }
-fs.writeFileSync(path.join(__dirname, 'sim_results.json'), JSON.stringify(results, null, 2));
+
+const USAGE = 'usage: node test/load-sim.js [--tier 20,80,200,500] [--seed N] [--duration S] [--out file] [--json]';
+
+function selectScenarios(opts) {
+  let list = SCENARIOS;
+  if (opts.tiers) {
+    const known = new Set(SCENARIOS.map(s => s.numPlayers));
+    const bad = opts.tiers.filter(t => !known.has(t));
+    if (bad.length) throw new Error(`unknown tier(s) ${bad.join(',')}; available: ${[...known].join(',')}`);
+    list = SCENARIOS.filter(s => opts.tiers.includes(s.numPlayers));
+  }
+  return list.map(s => {
+    const sc = { ...s };
+    if (opts.seed !== null) sc.seed = opts.seed;
+    if (opts.duration !== null) sc.durationSec = opts.duration;
+    return sc;
+  });
+}
+
+function printHuman(r, log) {
+  log(`\n=== ${r.label} [sim=${r.durationSec}s in ${r.wallSec}s wall] ===`);
+  log(`  Client TX   : avg ${r.avgClientTxBps.toFixed(1)} B/s | PEAK single-client ${r.maxClientTxBps.toFixed(0)} B/s`);
+  log(`  Client RX   : PEAK single-client ${r.maxClientRxBps.toFixed(0)} B/s (${r.maxClientRxPps} pkts/s)`);
+  log(`  Server Load : avg ${r.avgServerDeliveriesPerSec.toFixed(1)} deliveries/s (${(r.avgServerBytesPerSec / 1024).toFixed(1)} KB/s) | PEAK ${r.peakServerDeliveriesPerSec} deliveries/s`);
+  log(`  Frame Mix   : B=${r.byTagTx.B} S=${r.byTagTx.S} W=${r.byTagTx.W} K=${r.byTagTx.K} E=${r.byTagTx.E} C=${r.byTagTx.C}`);
+  log(`  Fanout Chans: GUILD=${r.byChanDeliveries.GUILD} YELL=${r.byChanDeliveries.YELL} WHISPER=${r.byChanDeliveries.WHISPER} BNET=${r.byChanDeliveries.BNET}`);
+  log(`  Convergence : ${r.convergencePct.toFixed(1)}% of all posts reached all ${r.numPlayers} players across both factions`);
+}
+
+function main(argv) {
+  let opts;
+  try {
+    opts = parseArgs(argv);
+  } catch (e) {
+    console.error(`${e.message}\n${USAGE}`);
+    process.exit(2);
+  }
+  if (opts.help) { console.log(USAGE); return; }
+  let scenarios;
+  try {
+    scenarios = selectScenarios(opts);
+  } catch (e) {
+    console.error(`${e.message}\n${USAGE}`);
+    process.exit(2);
+  }
+  const log = opts.json ? (...a) => console.error(...a) : (...a) => console.log(...a);
+  log('Running AzNet Multi-Scale Network Simulation...');
+  const results = [];
+  for (const sc of scenarios) {
+    const t0 = Date.now();
+    const cpu0 = process.cpuUsage();
+    const r = runScenario(sc);
+    r.wallSec = ((Date.now() - t0) / 1000).toFixed(1);
+    const cpu = process.cpuUsage(cpu0);
+    r.seed = sc.seed || 42;
+    r.cpuSec = Number(((cpu.user + cpu.system) / 1e6).toFixed(1));
+    r.peakRssMb = Math.round(process.resourceUsage().maxRSS / 1024);
+    results.push(r);
+    printHuman(r, log);
+  }
+  const text = JSON.stringify(results, null, 2);
+  if (opts.out) fs.writeFileSync(path.resolve(opts.out), text);
+  else if (!opts.json) fs.writeFileSync(path.join(__dirname, 'sim_results.json'), text);
+  if (opts.json) process.stdout.write(text + '\n');
+}
+
+module.exports = { runScenario, SCENARIOS, parseArgs };
+
+if (require.main === module) main(process.argv.slice(2));
