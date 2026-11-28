@@ -121,11 +121,82 @@ function buildWorld(cfg) {
   }
   events.sort((a, b) => a.at - b.at);
 
-  return {
+  const world = {
     players, byName, byBnet, parties, events, rng,
     startTime: SIM_START,
     activityEndsAt: SIM_START + 25 + activeSpan, // upper bound of any scheduled action
+    micro: null,
   };
+  if (cfg.micro) applyMicro(world, cfg);
+  return world;
 }
 
-module.exports = { buildWorld, mulberry32, SIM_START };
+// ---- micro-scenarios: exactly one injected event in an otherwise quiet network ------------------------
+// The tier's normal activity and cold logins are squeezed into the first ~30% of the run (warm-up); the event
+// is injected at 60%. Its network cost is the DIFFERENCE between the run with the event and the matching
+// control run with the same seed: both are bit-identical up to the injection, so the difference is exactly
+// what the event induced (attribution-free). Applied after all rng draws, so the topology is unchanged.
+const MICRO = {
+  // variant: control it is compared against (null = it is a control / standalone)
+  control: null,            // warm-up only
+  'control-voted': null,    // warm-up + player 1 upvotes the first post at 45%
+  'control-absent': null,   // warm-up, the designated late player never logs in
+  'control-leave': null,    // warm-up, the designated player logs out 30 s before the injection time
+  idle: null,               // no user activity at all, everybody online from the start
+  post: 'control',          // player 1 publishes one new post
+  reply: 'control',         // player 1 replies to the first post
+  vote: 'control',          // player 1 upvotes the first post
+  votechange: 'control-voted', // player 1 flips its earlier upvote to a downvote
+  roster: 'control',        // GROUP_ROSTER_UPDATE fires for the members of one party
+  coldlogin: 'control-absent',   // the designated player logs in with an empty store
+  offline: 'control-absent',     // ... and drops offline 12 s later, in the middle of being caught up
+  syncedlogin: 'control-leave',  // the designated player logs back in 30 s after logging out
+};
+
+function applyMicro(world, cfg) {
+  const variant = cfg.micro;
+  if (!(variant in MICRO)) throw new Error(`unknown micro-scenario "${variant}"; available: ${Object.keys(MICRO).join(', ')}`);
+  const { players, events, startTime: t0 } = world;
+  const D = cfg.durationSec;
+  const T = t0 + 0.6 * D;
+  world.micro = { variant, control: MICRO[variant], injectAt: T, injectAtSec: 0.6 * D };
+  if (variant === 'idle') {
+    events.length = 0;
+    for (const p of players) { p.cold = false; p.online = true; p.joinAt = t0; }
+    world.activityEndsAt = t0;
+    return;
+  }
+  const squeeze = (t) => t0 + (t - t0) * 0.4;
+  for (const ev of events) ev.at = squeeze(ev.at);
+  for (const p of players) if (p.cold) p.joinAt = squeeze(p.joinAt);
+  world.activityEndsAt = squeeze(world.activityEndsAt);
+  const X = players[players.length - 1]; // designated late / leaving player (one of the cold joiners)
+  const act = (kind, extra) => events.push({ at: T, kind, idx: 9000, micro: true, actor: 0, target: 0, ...extra });
+  switch (variant) {
+    case 'post': act('post'); break;
+    case 'reply': act('reply'); break;
+    case 'vote': act('vote', { val: 1 }); break;
+    case 'control-voted': events.push({ at: t0 + 0.45 * D, kind: 'vote', idx: 9001, micro: true, actor: 0, target: 0, val: 1 }); break;
+    case 'votechange':
+      events.push({ at: t0 + 0.45 * D, kind: 'vote', idx: 9001, micro: true, actor: 0, target: 0, val: 1 });
+      act('vote', { val: -1, label: 'votechange' });
+      break;
+    case 'roster': act('roster'); break;
+    case 'control-absent': X.joinAt = Infinity; break;
+    case 'coldlogin': X.joinAt = T; break;
+    case 'offline': X.joinAt = T; X.leaveAt = T + 12; break;
+    case 'control-leave': X.leaveAt = T - 30; break;
+    case 'syncedlogin': X.leaveAt = T - 30; X.rejoinAt = T; break;
+    default: break;
+  }
+  events.sort((a, b) => a.at - b.at);
+}
+
+// Is player p online at simulated time t (after the presence changes of that step were applied)?
+function isOnlineAt(p, t) {
+  if (t < p.joinAt) return false;
+  if (p.leaveAt !== undefined && t >= p.leaveAt) return p.rejoinAt !== undefined && t >= p.rejoinAt;
+  return true;
+}
+
+module.exports = { buildWorld, mulberry32, isOnlineAt, MICRO, SIM_START };

@@ -244,6 +244,178 @@ function steadyState(m, n, secs, lastSec, windowSec, activityEndSec) {
   };
 }
 
+// ---- amplification ------------------------------------------------------------------------------------
+const ITEM_KIND = { P: 'posts', R: 'replies', V: 'votes', D: 'deletes', K: 'certs' };
+const CONTROL_TYPES = new Set(['B', 'S', 'W']);
+
+function amplification(m, onlineAtEnd, durationSec, n) {
+  // 1. Redundancy per item: how often was each unique envelope version / cert transmitted and delivered,
+  //    relative to the number of nodes that needed it (everyone online at the end except its author)?
+  const needed = Math.max(1, onlineAtEnd - 1);
+  const perKind = {};
+  let contentBytes = 0;
+  for (const key of Object.keys(m.items)) {
+    const kind = key[0];
+    const it = m.items[key];
+    let g = perKind[kind];
+    if (!g) g = perKind[kind] = { tx: [], deliveries: [], redundancy: [] };
+    g.tx.push(it.tx);
+    g.deliveries.push(it.deliveries);
+    g.redundancy.push(it.deliveries / needed);
+    if (kind !== 'K') contentBytes += Number(key.slice(key.lastIndexOf('|') + 1));
+  }
+  const redundancy = { neededRecipientsPerItem: needed };
+  for (const kind of Object.keys(ITEM_KIND)) {
+    const g = perKind[kind];
+    if (!g) continue;
+    const tx = pct(g.tx, 1), dl = pct(g.deliveries, 1), rf = pct(g.redundancy, 2);
+    redundancy[ITEM_KIND[kind]] = {
+      items: g.tx.length,
+      transmissionsPerItem: { mean: tx.mean, p95: tx.p95, max: tx.max },
+      deliveriesPerItem: { mean: dl.mean, p95: dl.p95, max: dl.max },
+      // deliveries per needed recipient: 1.0 = everybody got it exactly once
+      redundancyFactor: { mean: rf.mean, p95: rf.p95, max: rf.max },
+    };
+  }
+
+  // 2. Duplicate receives: item-carrying frames (E, K) whose item the receiver had already sent or been sent.
+  const dupBy = (keyOf) => {
+    const out = {};
+    for (const k of Object.keys(m.itemRx)) {
+      const g = keyOf(k);
+      const o = out[g] || (out[g] = { frames: 0, bytes: 0, dupFrames: 0, dupBytes: 0 });
+      const v = m.itemRx[k];
+      o.frames += v.frames; o.bytes += v.bytes; o.dupFrames += v.dupFrames; o.dupBytes += v.dupBytes;
+    }
+    for (const g of Object.keys(out)) out[g].dupRatio = out[g].frames ? round(out[g].dupFrames / out[g].frames, 4) : 0;
+    return sortedObj(out);
+  };
+  const dupAll = dupBy(() => 'all').all || { frames: 0, bytes: 0, dupFrames: 0, dupBytes: 0, dupRatio: 0 };
+  const duplicates = {
+    itemFramesReceived: dupAll.frames,
+    duplicateFrames: dupAll.dupFrames,
+    duplicateRatio: dupAll.dupRatio,
+    wastedBytes: dupAll.dupBytes,
+    wastedBytesShare: dupAll.bytes ? round(dupAll.dupBytes / dupAll.bytes, 4) : 0,
+    byChannel: dupBy(k => k.split('/')[0]),
+    byType: dupBy(k => k.split('/')[1]),
+  };
+
+  // 3. Causal fan-out.
+  const pairs = {};
+  for (const k of Object.keys(m.causePairs)) {
+    const cause = k.slice(0, k.indexOf('>'));
+    const handled = m.rxByType[cause];
+    pairs[k] = { frames: m.causePairs[k] };
+    // frames of the child type sent per handled frame of the parent type (only for frame->frame pairs)
+    if (handled) pairs[k].perReceived = round(m.causePairs[k] / handled, 4);
+  }
+  const direct = {};
+  let maxDirect = 0;
+  for (const t of Object.keys(m.rxByType)) {
+    const h = m.fanoutHist[t];
+    const handled = m.rxByType[t];
+    let caused = 0, withAny = 0, mx = 0;
+    const hist = {};
+    if (h) {
+      for (let k = 1; k < h.length; k++) {
+        if (h[k] > 0) { hist[k === h.length - 1 ? `${k}+` : String(k)] = h[k]; withAny += h[k]; caused += h[k] * k; mx = k; }
+      }
+    }
+    hist['0'] = handled - withAny;
+    direct[t] = { handled, meanFramesCaused: round(caused / handled, 4), maxFramesCaused: mx, histogram: sortedObj(hist, (a, b) => parseInt(a, 10) - parseInt(b, 10)) };
+    if (mx > maxDirect) maxDirect = mx;
+  }
+  const rootsByClass = {};
+  for (const key of Object.keys(m.cascadeRoots)) {
+    const cls = key.slice(0, key.lastIndexOf(':'));
+    (rootsByClass[cls] || (rootsByClass[cls] = [])).push(m.cascadeRoots[key]);
+  }
+  const cascades = {};
+  let totalFrames = 0, timerFrames = 0;
+  for (const cls of Object.keys(m.cascade)) {
+    const c = m.cascade[cls];
+    const dh = m.cascadeDepth[cls];
+    let maxDepth = 0, roots = dh ? dh[1] : 0;
+    if (dh) for (let d = 1; d < dh.length; d++) if (dh[d] > 0) maxDepth = d;
+    totalFrames += c.frames;
+    if (cls.startsWith('timer')) timerFrames += c.frames;
+    const out = { frames: c.frames, bytes: c.bytes, deliveries: c.deliveries, maxDepth };
+    const list = rootsByClass[cls];
+    if (list) {
+      // one entry per scheduled user action: its whole attributable cascade, all nodes
+      const fr = pct(list.map(x => x.frames), 1), by = pct(list.map(x => x.bytes), 0), dl = pct(list.map(x => x.deliveries), 1);
+      out.roots = list.length;
+      out.framesPerRoot = { mean: fr.mean, p95: fr.p95, max: fr.max };
+      out.bytesPerRoot = { mean: by.mean, p95: by.p95, max: by.max };
+      out.deliveriesPerRoot = { mean: dl.mean, p95: dl.p95, max: dl.max };
+    } else {
+      // timer roots: every frame queued from an OnUpdate timer starts its own cascade
+      out.roots = roots;
+      out.framesPerRoot = { mean: roots ? round(c.frames / roots, 2) : null };
+      out.bytesPerRoot = { mean: roots ? round(c.bytes / roots, 0) : null };
+    }
+    cascades[cls] = out;
+  }
+  const fanOut = {
+    attribution: 'A frame is linked to what the client was handling when the payload was queued (hook on Wire.Enqueue, ' +
+      'matched to the send by channel+target+bytes: exact for single-frame payloads). Work the addon defers to its ' +
+      'OnUpdate timers (slotted sync replies to a beacon, the "dirty bridge" beacon after new content, periodic beacons) ' +
+      'starts a new timer-rooted cascade, so cascades of user actions are LOWER bounds; use the micro-scenario costs ' +
+      '(run-sims.js --micro) for the full induced cost of one event.',
+    unattributedFrames: m.unattributedFrames,
+    timerRootedFrameShare: totalFrames ? round(timerFrames / totalFrames, 4) : 0,
+    framesSentPerFrameReceived: sortedObj(pairs),
+    directFanOut: sortedObj(direct),
+    maxDirectFanOut: maxDirect,
+    cascades: sortedObj(cascades),
+  };
+
+  // 5. Overhead: protocol bytes per byte of user-authored content, cert frames per envelope frame,
+  //    control (B/S/W) vs payload (E/K) share.
+  let ePkts = 0, kPkts = 0, ctlPkts = 0, ctlBytes = 0, payPkts = 0, payBytes = 0;
+  for (const t of Object.keys(m.byType)) {
+    const v = m.byType[t];
+    if (t.startsWith('E:')) ePkts += v.txPkts;
+    if (t === 'K') kPkts += v.txPkts;
+    if (CONTROL_TYPES.has(t)) { ctlPkts += v.txPkts; ctlBytes += v.txBytes; } else { payPkts += v.txPkts; payBytes += v.txBytes; }
+  }
+  const overhead = {
+    // bytes of the envelope bodies of all unique envelope versions that were authored (posts, replies, votes)
+    userContentBytes: contentBytes,
+    wireBytesPerContentByte: contentBytes ? round(m.txBytes / contentBytes, 1) : null,
+    deliveredBytesPerContentByte: contentBytes ? round(m.serverDeliveredBytes / contentBytes, 1) : null,
+    certFramesPerEnvelopeFrame: ePkts ? round(kPkts / ePkts, 3) : null,
+    controlShareOfPackets: m.txPackets ? round(ctlPkts / m.txPackets, 4) : 0,
+    controlShareOfBytes: m.txBytes ? round(ctlBytes / m.txBytes, 4) : 0,
+    payloadShareOfPackets: m.txPackets ? round(payPkts / m.txPackets, 4) : 0,
+    payloadShareOfBytes: m.txBytes ? round(payBytes / m.txBytes, 4) : 0,
+  };
+
+  // 7. Traffic over time in 10 s bins (network-wide frames/s) and its trend: last third vs first third.
+  const bin = 10;
+  const series = [];
+  const whole = Math.floor(durationSec / bin);
+  for (let b = 0; b < whole; b++) {
+    let k = 0;
+    for (let s = b * bin; s < (b + 1) * bin; s++) k += m.secTxPkts[s];
+    series.push(round(k / bin, 2));
+  }
+  const third = Math.max(1, Math.floor(series.length / 3));
+  const avg = (a) => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0);
+  const first = avg(series.slice(0, third)), last = avg(series.slice(series.length - third));
+  const trafficOverTime = {
+    binSec: bin,
+    framesPerSec: series,
+    firstThirdFramesPerSec: round(first, 2),
+    lastThirdFramesPerSec: round(last, 2),
+    lastThirdFramesPerClientPerSec: round(last / n, 4),
+    lastOverFirst: first ? round(last / first, 3) : null,
+  };
+
+  return { redundancy, duplicates, fanOut, overhead, trafficOverTime };
+}
+
 function parseFinalState(idx, text) {
   const lines = text.split('\n');
   const st = { idx, digest: lines[0], envs: new Map(), certs: new Set() };
@@ -353,6 +525,9 @@ function buildResult({ cfg, opts, world, raw, publishedIds, steadyWindowSec, tim
     timeline: prop.timeline,
     // ---- idle chatter: traffic in the last N seconds, after scheduled activity has stopped ----
     steadyState: steadyState(m, n, secs, lastSec, steadyWindowSec, Math.ceil(world.activityEndsAt - world.startTime)),
+
+    // ---- amplification: redundancy, duplicates, causal fan-out, overhead, traffic trend ----
+    amplification: amplification(m, finalStates.length, durationSec, n),
 
     addonStats: raw.luaStats,
   };

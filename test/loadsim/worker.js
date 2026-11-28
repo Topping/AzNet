@@ -36,7 +36,7 @@ async function createRuntime(kind) {
           break;
         }
         case 'exec':
-          parentPort.postMessage({ result: part.exec(msg.idx, msg.code, msg.ord) });
+          parentPort.postMessage({ result: part.exec(msg.idx, msg.code, msg.ord, msg.cause) });
           break;
         case 'end':
           parentPort.postMessage({ out: part.endStep() });

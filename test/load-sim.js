@@ -18,7 +18,7 @@ const path = require('node:path');
 
 const harness = require('./harness-env');
 const { SCENARIOS } = require('./loadsim/scenarios');
-const { buildWorld } = require('./loadsim/world');
+const { buildWorld, isOnlineAt, MICRO } = require('./loadsim/world');
 const { Partition, DT } = require('./loadsim/partition');
 const { buildResult } = require('./loadsim/report');
 
@@ -50,7 +50,7 @@ async function createRuntime(kind) {
 function localPart(part) {
   return {
     step(inbound, end) { part.beginStep(inbound); return end ? part.endStep() : null; },
-    exec(idx, code, ord) { return part.exec(idx, code, ord); },
+    exec(idx, code, ord, cause) { return part.exec(idx, code, ord, cause); },
     end() { return part.endStep(); },
     finish(publishedIds) { return part.finish(publishedIds); },
     close() {},
@@ -74,7 +74,7 @@ function workerPart(cfg, opts, partIndex, partCount) {
     const call = (msg) => new Promise((resolve, reject) => { pending = { resolve, reject }; w.postMessage(msg); });
     const api = {
       step: (inbound, end) => call({ cmd: 'step', inbound, end }).then(m => m.out),
-      exec: (idx, code, ord) => call({ cmd: 'exec', idx, code, ord }).then(m => m.result),
+      exec: (idx, code, ord, cause) => call({ cmd: 'exec', idx, code, ord, cause }).then(m => m.result),
       end: () => call({ cmd: 'end' }).then(m => m.out),
       finish: (publishedIds) => call({ cmd: 'finish', finishArgs: publishedIds }).then(m => m.fin),
       close: () => w.terminate(),
@@ -100,7 +100,18 @@ function mergeAdditive(dst, src) {
 }
 
 // The Lua code of one scheduled user action. Returns '' when the action cannot run (nothing to reply to).
+// Micro-scenario events name their target explicitly and draw nothing from the rng.
 function eventCode(ev, actor, rng, publishedIds) {
+  if (ev.micro && ev.kind !== 'post') {
+    const targetId = publishedIds[ev.target];
+    if (!targetId) return '';
+    if (ev.kind === 'reply') {
+      return `AzNet.PublishReply({ app = "scrolls", root = ${JSON.stringify(targetId)}, parent = ${JSON.stringify(targetId)},
+                body = ${JSON.stringify(`Reply from ${actor.name}: count me in!`)} })`;
+    }
+    if (ev.kind === 'vote') return `AzNet.Vote(${JSON.stringify(targetId)}, ${ev.val})`;
+    return '';
+  }
   if (ev.kind === 'post') {
     const boards = ['tavern', 'drama', 'market', 'raids', 'lore'];
     const board = boards[ev.idx % boards.length];
@@ -221,12 +232,27 @@ async function runScenario(cfg, runOpts = {}) {
         let ord = 0;
         while (evPtr < events.length && events[evPtr].at <= simTime) {
           const ev = events[evPtr++];
-          const onlinePlayers = world.players.filter(x => simTime >= x.joinAt);
-          const actor = onlinePlayers[Math.floor(rng() * onlinePlayers.length)];
+          const label = ev.label || ev.kind;
+          const cause = { rclass: 'action:' + label, root: `action:${label}:${evPtr}` };
+          if (ev.kind === 'roster') {
+            // GROUP_ROSTER_UPDATE for every online member of the first party (no-op in tiers without parties)
+            const members = (world.parties.values().next().value || []).filter(x => isOnlineAt(x, simTime));
+            for (const mbr of members) {
+              await parts[mbr.idx % partCount].exec(mbr.idx, '__fire("GROUP_ROSTER_UPDATE")', ord++, cause);
+            }
+            continue;
+          }
+          let actor;
+          if (ev.micro) {
+            actor = world.players[ev.actor];
+          } else {
+            const onlinePlayers = world.players.filter(x => isOnlineAt(x, simTime));
+            actor = onlinePlayers[Math.floor(rng() * onlinePlayers.length)];
+          }
           if (!actor) continue;
           const code = eventCode(ev, actor, rng, publishedIds);
           if (!code) continue;
-          const out = await parts[actor.idx % partCount].exec(actor.idx, code, ord++);
+          const out = await parts[actor.idx % partCount].exec(actor.idx, code, ord++, cause);
           if (ev.kind === 'post' && out) publishedIds.push(out);
         }
         // Advance all online client frame drivers
@@ -250,6 +276,7 @@ async function runScenario(cfg, runOpts = {}) {
     workers: partCount,
     rng: opts.rng,
     crypto: opts.crypto,
+    micro: world.micro ? { ...world.micro, servedByPeers: fin.metrics.microServedByPeers } : null,
     luaProfile: fin.luaProfile ? aggregateLuaProfile(fin.luaProfile, Number(opts.luaProfile) || 1000) : undefined,
     ...result,
   };
@@ -264,6 +291,9 @@ async function runScenario(cfg, runOpts = {}) {
 //   node test/load-sim.js --out results.json   write the JSON result array there instead
 //   node test/load-sim.js --json               print the JSON result array on stdout (human log goes to stderr;
 //                                              no file is written unless --out is also given)
+//   node test/load-sim.js --micro <variant>    micro-scenario: one injected event (post, reply, vote, votechange,
+//                                              roster, coldlogin, offline, syncedlogin), its control run, or idle;
+//                                              normally driven by `run-sims.js --micro` which pairs test and control
 //   node test/load-sim.js --steady-window S    length of the steady-state window at the end of the run (default 30)
 //   node test/load-sim.js --crypto real        load the real Crypto.lua (pure-Lua SHA-256 + Schnorr) instead of the
 //                                              host-native stub; same as --real-crypto. Slow: meant for tiers 20/80.
@@ -281,7 +311,7 @@ async function runScenario(cfg, runOpts = {}) {
 function parseArgs(argv) {
   const opts = { tiers: null, seed: null, duration: null, out: null, json: false, help: false, luaProfile: 0,
                  runtime: 'auto', rng: 'per-vm', workers: 1, steadyWindow: 30,
-                 crypto: 'fast', enforceThrottle: false, legacyGroupRouting: false };
+                 crypto: 'fast', enforceThrottle: false, legacyGroupRouting: false, micro: null };
   const need = (i, flag) => {
     if (i >= argv.length) throw new Error(`${flag} needs a value`);
     return argv[i];
@@ -308,6 +338,9 @@ function parseArgs(argv) {
     } else if (a === '--workers') {
       opts.workers = Number(val());
       if (!Number.isInteger(opts.workers) || opts.workers < 1) throw new Error('--workers expects an integer >= 1');
+    } else if (a === '--micro') {
+      opts.micro = val();
+      if (!(opts.micro in MICRO)) throw new Error(`--micro expects one of: ${Object.keys(MICRO).join(', ')}`);
     } else if (a === '--crypto') {
       opts.crypto = val();
       if (!['fast', 'real'].includes(opts.crypto)) throw new Error('--crypto expects fast or real');
@@ -337,7 +370,7 @@ function parseArgs(argv) {
 }
 
 const USAGE = 'usage: node test/load-sim.js [--tier 20,80,200,500] [--seed N] [--duration S] [--out file] [--json]\n' +
-              '                             [--rng per-vm|shared] [--runtime auto|wasmoon|fengari] [--workers N] [--steady-window S]\n' +
+              '                             [--rng per-vm|shared] [--runtime auto|wasmoon|fengari] [--workers N] [--steady-window S] [--micro <variant>]\n' +
               '                             [--crypto fast|real] [--enforce-throttle] [--legacy-group-routing] [--lua-profile[=N]]';
 
 function selectScenarios(opts) {
@@ -352,6 +385,7 @@ function selectScenarios(opts) {
     const sc = { ...s };
     if (opts.seed !== null) sc.seed = opts.seed;
     if (opts.duration !== null) sc.durationSec = opts.duration;
+    if (opts.micro) sc.micro = opts.micro;
     return sc;
   });
 }
@@ -382,6 +416,18 @@ function printDetails(r, log) {
   const reach = (x) => `50% in p50 ${n(x.to50pct.p50)}s | 90% in p50 ${n(x.to90pct.p50)}s (${x.to90pct.reached}/${x.total}) | 100% in p50 ${n(x.to100pct.p50)}s max ${n(x.to100pct.max)}s (${x.to100pct.reached}/${x.total} reached everyone)`;
   log(`  Propagation : posts reach ${reach(r.propagation.posts)}`);
   log(`  Cold joiners: ${cj.count} (${cj.nothingToCatchUp} joined before anything existed) | caught up with everything in p50 ${n(cj.catchUpAllSec.p50)}s p95 ${n(cj.catchUpAllSec.p95)}s max ${n(cj.catchUpAllSec.max)}s (${cj.catchUpAllSec.n} did, ${cj.neverCaughtUpAll} never) | posts only p50 ${n(cj.catchUpPostsSec.p50)}s (${cj.neverCaughtUpPosts} never)`);
+  const am = r.amplification;
+  const rk = (k) => (am.redundancy[k] ? `${k} x${n(am.redundancy[k].redundancyFactor.mean, 2)} (p95 ${n(am.redundancy[k].redundancyFactor.p95, 2)}, max ${n(am.redundancy[k].redundancyFactor.max, 2)}; ${n(am.redundancy[k].transmissionsPerItem.mean, 0)} tx/item)` : null);
+  log(`  Redundancy  : deliveries per needed recipient: ${['posts', 'replies', 'votes', 'certs'].map(rk).filter(Boolean).join(' | ')}`);
+  log(`  Duplicates  : ${n(100 * am.duplicates.duplicateRatio)}% of received E/K frames carried something the receiver already had (${am.duplicates.duplicateFrames}/${am.duplicates.itemFramesReceived}, ${am.duplicates.wastedBytes} B wasted) | ` +
+      Object.keys(am.duplicates.byChannel).map(k => `${k} ${n(100 * am.duplicates.byChannel[k].dupRatio)}%`).join(' '));
+  const topPairs = Object.keys(am.fanOut.framesSentPerFrameReceived).filter(k => am.fanOut.framesSentPerFrameReceived[k].perReceived !== undefined)
+    .sort((a, b) => am.fanOut.framesSentPerFrameReceived[b].frames - am.fanOut.framesSentPerFrameReceived[a].frames).slice(0, 8);
+  log(`  Fan-out     : frames sent per frame received: ${topPairs.map(k => `${k} ${n(am.fanOut.framesSentPerFrameReceived[k].perReceived, 3)}`).join(' | ')} | max direct fan-out ${am.fanOut.maxDirectFanOut}`);
+  const cas = Object.keys(am.fanOut.cascades).filter(k => k.startsWith('action')).map(k => { const c = am.fanOut.cascades[k]; return `${k.slice(7)}: ${n(c.framesPerRoot.mean, 0)} frames / ${n(c.bytesPerRoot.mean, 0)} B per action (max ${n(c.framesPerRoot.max, 0)}, depth ${c.maxDepth})`; });
+  log(`  Cascades    : ${cas.join(' | ') || 'none'} [lower bounds; ${n(100 * am.fanOut.timerRootedFrameShare)}% of frames start at timers]`);
+  log(`  Overhead    : ${n(am.overhead.wireBytesPerContentByte)} wire bytes (${n(am.overhead.deliveredBytesPerContentByte)} delivered) per byte of user content | ${n(am.overhead.certFramesPerEnvelopeFrame, 2)} K per E frame | control B/S/W ${n(100 * am.overhead.controlShareOfBytes)}% of bytes`);
+  log(`  Trend       : ${n(am.trafficOverTime.firstThirdFramesPerSec)} frames/s in the first third -> ${n(am.trafficOverTime.lastThirdFramesPerSec)} in the last (x${n(am.trafficOverTime.lastOverFirst, 2)})`);
   log(`  Steady state: last ${ss.windowSec}s${ss.overlapsActivity ? ' (OVERLAPS scheduled activity)' : ''}: ${n(ss.avgClientTxBps, 2)} B/s and ${n(ss.avgClientTxMsgsPerSec, 3)} msg/s per client (p95 ${ss.perClientTxBps.p95} B/s) | ${n(ss.serverDeliveriesPerSec)} deliveries/s | ` +
       Object.keys(ss.byType).map(k => `${k} ${ss.byType[k].txBytesPerSec} B/s`).join(', '));
 }

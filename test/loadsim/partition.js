@@ -94,6 +94,45 @@ function frameType(text) {
   return '?' + (c >= 33 && c < 127 ? String.fromCharCode(c) : '0x' + (c === undefined ? '' : c.toString(16)));
 }
 
+function latin1(u8) {
+  let s = '';
+  for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+  return s;
+}
+
+// Identity of the item a frame carries, or null: 'P|R|V|D' + '|' + signature + '|' + content length for
+// envelopes (one key per envelope VERSION - a changed vote is a new item), 'K|author:kid|0' for certs.
+function itemKey(text, type) {
+  const len = text.length;
+  if (type.charCodeAt(0) === 69 && type.length === 3) {   // E \t kind \t author \t kid \t ts \t pow \t sig \t wire
+    let tabs = 0, s6 = -1;
+    for (let i = 0; i < len; i++) {
+      if (text[i] !== TAB) continue;
+      tabs++;
+      if (tabs === 6) s6 = i + 1;
+      else if (tabs === 7) return type[2] + '|' + latin1(text.subarray(s6, i)) + '|' + (len - i - 1);
+    }
+    return null;
+  }
+  if (type === 'K') {                                      // K \t author \t kid \t ts \t pub \t sig
+    let tabs = 0, s1 = -1, s2 = -1;
+    for (let i = 0; i < len; i++) {
+      if (text[i] !== TAB) continue;
+      tabs++;
+      if (tabs === 1) s1 = i + 1;
+      else if (tabs === 2) s2 = i;
+      else if (tabs === 3) return 'K|' + latin1(text.subarray(s1, s2)) + ':' + latin1(text.subarray(s2 + 1, i)) + '|0';
+    }
+    return null;
+  }
+  return null;
+}
+
+const FANOUT_BINS = 65; // direct fan-out 0..63, last bin = 64 or more
+const DEPTH_BINS = 65;  // cascade depth 1..63, last bin = 64 or more
+// Cause context while nothing attributable is running (OnUpdate timers, logins).
+const TIMER_CTX = { ptype: null, rclass: 'timer', root: null, depth: 0, sent: 0, isDelivery: false };
+
 function bump(obj, key, field, by) {
   let o = obj[key];
   if (!o) o = obj[key] = { txPkts: 0, txBytes: 0, deliveries: 0, deliveredBytes: 0 };
@@ -144,7 +183,21 @@ class Partition {
       // modelled server-side addon-message throttle (see THROTTLE)
       throttlesHit: 0,
       nodeThrottled: new Float64Array(n),
+      // ---- amplification (observation only) ----
+      items: {},        // item key -> { tx, txBytes, deliveries, deliveredBytes }
+      itemRx: {},       // 'CHAN/type' -> { frames, bytes, dupFrames, dupBytes }: item-carrying frames received
+      rxByType: {},     // frame type -> frames handled by receivers (excludes the sender's own echo)
+      causePairs: {},   // 'cause>frameType' -> frames sent; cause = type of the received frame that enqueued it,
+                        //                     or a root class (timer, action:post, ...)
+      fanoutHist: {},   // received frame type -> Float64Array(FANOUT_BINS): handled frames by #frames they caused
+      cascade: {},      // root class -> { frames, bytes, deliveries }
+      cascadeDepth: {}, // root class -> Float64Array(DEPTH_BINS)
+      cascadeRoots: {}, // root key (scheduled user actions only) -> { frames, bytes, deliveries }
+      unattributedFrames: 0,
     };
+    this.ctx = TIMER_CTX;
+    this.microX = this.world.micro ? this.players.length - 1 : -1;
+    this.microServers = new Set();
     this.arrivals = []; // flat [playerIdx, simTime, kind, id, ts, ...] from the accept hooks
     this.throttleTokens = new Float64Array(n).fill(THROTTLE.burst);
     this.throttleAt = new Float64Array(n).fill(this.simTime);
@@ -190,6 +243,8 @@ class Partition {
       __hostRand(p, a) { a.retNum(p.rng()); },
       // accept hook (A.On post/reply/vote/delete): kind, envelope id, ts
       __hostArrive(p, a) { self.arrivals.push(p.idx, self.simTime, a.str(1), a.str(2), a.num(3)); },
+      // enqueue hook (wrapper around Wire.Enqueue): remember what was being handled when a payload was queued
+      __hostEnq(p, a) { p.enq.set(a.str(1) + '|' + a.str(2) + '|' + a.str(3), self.ctx); },
 
       __hostSendAddon(p, a) { self.sendAddon(p, a); },
       BNSendGameData(p, a) { self.sendBNet(p, a); },
@@ -270,6 +325,8 @@ class Partition {
     for (const p of this.owned) {
       p.rng = mulberry32(((cfg.seed || 42) * 0x9e3779b1 + 10000 + p.idx * 7919) >>> 0);
       p.fullBytes = rt.bytes(p.full);
+      p.enq = new Map();  // 'chan|target|payload' -> cause context at enqueue time
+      p.held = new Set(); // item keys this client has sent or been sent
       const vm = rt.newVM(p, fns);
       p.vm = vm;
       vm.exec(lualib.preamble(p, opts.rng, opts.legacyGroupRouting), '=exec');
@@ -291,6 +348,52 @@ class Partition {
   // underlying ArrayBuffer of a view.
   compact(u8) {
     return (this.partCount > 1 && u8.byteLength !== u8.buffer.byteLength) ? u8.slice() : u8;
+  }
+
+  // Causal attribution of a frame that is being sent: which received frame / user action / timer queued it.
+  // Exact for single-frame payloads (matched by channel + target + bytes against the enqueue hook); frames
+  // without a match (chunks of multi-frame payloads) fall back to the currently running context.
+  attribute(p, chan, target, text, type, bytes) {
+    const m = this.m;
+    const key = chan + '|' + target + '|' + latin1(text);
+    let c = p.enq.get(key);
+    if (c) p.enq.delete(key);
+    else { c = this.ctx; m.unattributedFrames++; }
+    const rclass = c.rclass === 'timer' ? 'timer:' + type : c.rclass;
+    const depth = c.depth + 1;
+    const pair = (c.ptype || c.rclass) + '>' + type;
+    m.causePairs[pair] = (m.causePairs[pair] || 0) + 1;
+    if (c.isDelivery) {
+      let h = m.fanoutHist[c.ptype];
+      if (!h) h = m.fanoutHist[c.ptype] = new Float64Array(FANOUT_BINS);
+      if (c.sent > 0) h[Math.min(c.sent, FANOUT_BINS - 1)]--;
+      h[Math.min(c.sent + 1, FANOUT_BINS - 1)]++;
+      c.sent++;
+    }
+    let cs = m.cascade[rclass];
+    if (!cs) cs = m.cascade[rclass] = { frames: 0, bytes: 0, deliveries: 0 };
+    cs.frames++;
+    cs.bytes += bytes;
+    let dh = m.cascadeDepth[rclass];
+    if (!dh) dh = m.cascadeDepth[rclass] = new Float64Array(DEPTH_BINS);
+    dh[Math.min(depth, DEPTH_BINS - 1)]++;
+    let rs = null;
+    if (c.root) {
+      rs = m.cascadeRoots[c.root];
+      if (!rs) rs = m.cascadeRoots[c.root] = { frames: 0, bytes: 0, deliveries: 0 };
+      rs.frames++;
+      rs.bytes += bytes;
+    }
+    let it = null;
+    const item = itemKey(text, type);
+    if (item) {
+      it = m.items[item];
+      if (!it) it = m.items[item] = { tx: 0, txBytes: 0, deliveries: 0, deliveredBytes: 0 };
+      it.tx++;
+      it.txBytes += bytes;
+      p.held.add(item);
+    }
+    return { rclass, root: c.root, depth, item, cs, rs, it };
   }
 
   // TX accounting shared by both send paths; returns the frame type.
@@ -379,6 +482,7 @@ class Partition {
     this.throttleTokens[p.idx] = tokens;
 
     const type = this.countTx(p, chatType, text, si);
+    const fr = this.attribute(p, chatType, target, text, type, bytes);
 
     let recipients = [];
     if (chatType === 'GUILD') {
@@ -412,7 +516,13 @@ class Partition {
       m.byChanDeliveries[chatType] = (m.byChanDeliveries[chatType] || 0) + nr;
       m.secDeliveries[si] += nr;
       this.countDelivered(chatType, type, bytes, nr, si);
-      const pkt = { bn: false, prefix: this.compact(prefix), text: this.compact(text), chan: this.chanToBytes(chatType), from: p.idx, ord: this.curOrd };
+      // deliveries that somebody else has to handle (a broadcast also echoes back to its sender)
+      const others = nr - (recipients.indexOf(p) >= 0 ? 1 : 0);
+      fr.cs.deliveries += others;
+      if (fr.rs) fr.rs.deliveries += others;
+      if (fr.it) { fr.it.deliveries += others; fr.it.deliveredBytes += bytes * others; }
+      const pkt = { bn: false, prefix: this.compact(prefix), text: this.compact(text), chan: this.chanToBytes(chatType), from: p.idx, ord: this.curOrd,
+                    chanName: chatType, type, rclass: fr.rclass, root: fr.root, depth: fr.depth, item: fr.item };
       for (let i = 0; i < nr; i++) {
         const r = recipients[i];
         if (r.idx !== p.idx) {
@@ -437,6 +547,10 @@ class Partition {
     const bytes = text.length;
     const si = Math.floor(this.simTime) - this.startSec;
     const type = this.countTx(p, 'BNET', text, si);
+    const fr = this.attribute(p, 'BNET', String(targetGid), text, type, bytes);
+    fr.cs.deliveries++;
+    if (fr.rs) fr.rs.deliveries++;
+    if (fr.it) { fr.it.deliveries++; fr.it.deliveredBytes += bytes; }
     this.countDelivered('BNET', type, bytes, 1, si);
     m.serverDeliveries++;
     m.serverDeliveredBytes += bytes;
@@ -444,7 +558,8 @@ class Partition {
     m.secDeliveries[si]++;
     m.nodeSecRxBytes[dest.idx * this.secs + si] += bytes;
     m.nodeSecRxPkts[dest.idx * this.secs + si]++;
-    this.enqueue(dest, { bn: true, prefix: this.compact(prefix), text: this.compact(text), chan: null, from: p.idx, ord: this.curOrd });
+    this.enqueue(dest, { bn: true, prefix: this.compact(prefix), text: this.compact(text), chan: null, from: p.idx, ord: this.curOrd,
+                         chanName: 'BNET', type, rclass: fr.rclass, root: fr.root, depth: fr.depth, item: fr.item });
     a.retBool(true);
   }
 
@@ -462,11 +577,23 @@ class Partition {
       }
     }
 
-    // Bring cold joiners online when their joinAt arrives (every partition tracks everyone's online flag)
+    // Bring cold joiners online when their joinAt arrives (every partition tracks everyone's online flag).
+    // Micro-scenarios may additionally take one player offline (leaveAt) and bring it back (rejoinAt).
+    this.ctx = TIMER_CTX;
     let anyJoined = false;
     for (const p of players) {
-      if (!p.online && this.simTime >= p.joinAt) {
+      if (!p.online && !p.left && this.simTime >= p.joinAt) {
         p.online = true;
+        anyJoined = true;
+        if (p.vm) p.vm.exec('__fire("PLAYER_LOGIN")');
+      } else if (p.online && p.leaveAt !== undefined && !p.left && this.simTime >= p.leaveAt) {
+        p.online = false;
+        p.left = true;
+        p.rxQueue = [];
+        anyJoined = true;
+      } else if (p.left && !p.rejoined && p.rejoinAt !== undefined && this.simTime >= p.rejoinAt) {
+        p.online = true;
+        p.rejoined = true;
         anyJoined = true;
         if (p.vm) p.vm.exec('__fire("PLAYER_LOGIN")');
       }
@@ -486,6 +613,20 @@ class Partition {
       for (let i = 0; i < batch.length; i++) {
         const pkt = batch[i];
         const sender = players[pkt.from];
+        const m = this.m;
+        m.rxByType[pkt.type] = (m.rxByType[pkt.type] || 0) + 1;
+        if (pkt.item) {
+          const k = pkt.chanName + '/' + pkt.type;
+          let rx = m.itemRx[k];
+          if (!rx) rx = m.itemRx[k] = { frames: 0, bytes: 0, dupFrames: 0, dupBytes: 0 };
+          rx.frames++;
+          rx.bytes += pkt.text.length;
+          if (p.held.has(pkt.item)) { rx.dupFrames++; rx.dupBytes += pkt.text.length; }
+          // micro-scenarios: which peers serve items to the designated late joiner?
+          if (this.microX === p.idx) this.microServers.add(pkt.from);
+          else p.held.add(pkt.item);
+        }
+        this.ctx = { ptype: pkt.type, rclass: pkt.rclass, root: pkt.root, depth: pkt.depth, sent: 0, isDelivery: true };
         if (pkt.bn) vm.fireBNet(pkt.prefix, pkt.text, sender.gameAccountID);
         else vm.fireAddon(pkt.prefix, pkt.text, pkt.chan, sender.fullBytes || (sender.fullBytes = this.rt.bytes(sender.full)));
       }
@@ -493,12 +634,17 @@ class Partition {
   }
 
   // Run a scheduled user action on an owned player. `ord` = ordinal of the action within this step.
-  exec(playerIdx, code, ord) {
+  // `cause` = { rclass, root } labels everything the action queues (e.g. 'action:post', 'action:post:17').
+  exec(playerIdx, code, ord, cause) {
     this.curOrd = ord;
-    return this.players[playerIdx].vm.exec(code);
+    this.ctx = { ptype: null, rclass: (cause && cause.rclass) || 'action', root: (cause && cause.root) || null, depth: 0, sent: 0, isDelivery: false };
+    const out = this.players[playerIdx].vm.exec(code);
+    this.ctx = TIMER_CTX;
+    return out;
   }
 
   endStep() {
+    this.ctx = TIMER_CTX;
     for (const p of this.owned) {
       if (!p.online) continue;
       this.curOrd = TICK_ORD_BASE + p.idx;
@@ -534,6 +680,7 @@ class Partition {
     }
     // Final store of every owned client that ever logged in, read straight from the saved variables
     // (digest, envelope ids with kind / ts / author key, cert keys) + the addon's own counters.
+    this.m.microServedByPeers = this.microServers.size;
     const finalStates = [];
     const luaStats = {};
     for (const p of this.owned) {

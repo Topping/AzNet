@@ -1,23 +1,31 @@
 'use strict';
-// Parallel runner for test/load-sim.js: fans tiers x seeds out as separate child processes across the
-// available cores, collects each child's JSON and prints one table (mean and min..max across seeds).
+// Parallel runner for test/load-sim.js: fans tiers x seeds (x micro-scenario variants) out as separate child
+// processes across the available cores, collects each child's JSON and prints summary tables
+// (mean and min..max across seeds), scaling exponents and, on request, a budget check.
 //
 //   node test/run-sims.js                                   tiers 20,80,200,500 x seed 42
-//   node test/run-sims.js --profile quick                   dev-loop smoke: tiers 20,80,200 x 3 seeds   (~15 s)
-//   node test/run-sims.js --profile standard                tiers 20,80,200,500 x 5 seeds                (~1.5 min)
-//   node test/run-sims.js --profile full                    tiers 20,80,200,500 x 10 seeds               (~3 min)
+//   node test/run-sims.js --profile quick                   dev-loop smoke: tiers 20,80,200 x 3 seeds
+//   node test/run-sims.js --profile standard                tiers 20,80,200,500 x 5 seeds
+//   node test/run-sims.js --profile full                    tiers 20,80,200,500 x 10 seeds + micro-scenarios
 //                                                           (explicit --tiers/--seeds/--duration override a profile)
 //   node test/run-sims.js --tiers 20,80 --seeds 42,1-4      seed lists and ranges
+//   node test/run-sims.js --micro                           also run the micro-scenarios (one injected event each,
+//                                                           paired with a control run) -> per-event network cost
+//   node test/run-sims.js --micro post,vote --micro-only    only these events, no ordinary runs
+//   node test/run-sims.js --micro-seeds 3                   use only the first N seeds for micro-scenarios
+//   node test/run-sims.js --check test/budgets/x.json       compare against budgets; exit 1 if any is exceeded
+//   node test/run-sims.js --write-budgets f.json            write "no worse than this run" budgets (--margin 0.3)
 //   node test/run-sims.js --concurrency 12                  THREAD budget; default: logical cores - 2, also capped by memory
 //   node test/run-sims.js --workers 4                       worker threads per run (default: by tier, see workersForTier)
 //   node test/run-sims.js --duration 120                    forwarded to load-sim.js
-//   node test/run-sims.js --out matrix.json                 write the collected results (+ summary) as JSON
+//   node test/run-sims.js --out matrix.json                 write the collected results (+ summaries) as JSON
+//   node test/run-sims.js --md table.md                     write the summary tables as markdown
 //   node test/run-sims.js -- --some-load-sim-flag           everything after `--` is forwarded to every child
 //
 // Scheduling: biggest tiers first; every run uses `workers` threads (big tiers are partitioned across worker
-// threads inside the run, see load-sim.js --workers); a job starts when enough threads are free AND its estimated memory fits in the
-// budget (free RAM at start x 0.85 unless --mem-budget-mb is given). Estimates per tier are refined from
-// the peak RSS that finished children report.
+// threads inside the run, see load-sim.js --workers); a job starts when enough threads are free AND its
+// estimated memory fits in the budget (free RAM at start x 0.85 unless --mem-budget-mb is given). Estimates
+// per tier are refined from the peak RSS that finished children report.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -32,8 +40,15 @@ const DEFAULT_TIERS = [20, 80, 200, 500];
 const PROFILES = {
   quick: { tiers: [20, 80, 200], seeds: [42, 1, 2] },
   standard: { tiers: [20, 80, 200, 500], seeds: [42, 1, 2, 3, 4] },
-  full: { tiers: [20, 80, 200, 500], seeds: [42, 1, 2, 3, 4, 5, 6, 7, 8, 9] },
+  full: { tiers: [20, 80, 200, 500], seeds: [42, 1, 2, 3, 4, 5, 6, 7, 8, 9], micro: true, microSeeds: 3 },
 };
+
+// Micro-scenario events and the control run each is compared against (mirrors loadsim/world.js MICRO).
+const MICRO_EVENTS = {
+  post: 'control', reply: 'control', vote: 'control', votechange: 'control-voted', roster: 'control',
+  coldlogin: 'control-absent', offline: 'control-absent', syncedlogin: 'control-leave',
+};
+const MICRO_STANDALONE = ['idle'];
 
 // Worker threads used inside one run. Results do not depend on this (see load-sim.js), only wall time does.
 function workersForTier(tier, threadBudget) {
@@ -64,8 +79,9 @@ function parseList(str, what) {
 
 function parseArgs(argv) {
   const opts = {
-    tiers: null, seeds: null, profile: null, workers: null, concurrency: null, duration: null, out: null,
+    tiers: null, seeds: null, profile: null, workers: null, concurrency: null, duration: null, out: null, md: null,
     memBudgetMb: null, quiet: false, passthrough: [], help: false,
+    micro: null, microOnly: false, microSeeds: null, check: [], writeBudgets: null, margin: 0.3,
   };
   for (let i = 0; i < argv.length; i++) {
     let a = argv[i], inline = null;
@@ -77,6 +93,11 @@ function parseArgs(argv) {
       if (++i >= argv.length) throw new Error(`${a} needs a value`);
       return argv[i];
     };
+    const optVal = () => { // optional value: only consumed when it does not look like another flag
+      if (inline !== null) return inline;
+      if (i + 1 < argv.length && !argv[i + 1].startsWith('-')) return argv[++i];
+      return null;
+    };
     if (a === '--tiers' || a === '--tier') opts.tiers = parseList(val(), 'tier');
     else if (a === '--seeds' || a === '--seed') opts.seeds = parseList(val(), 'seed');
     else if (a === '--concurrency' || a === '-j') opts.concurrency = Number(val());
@@ -84,7 +105,14 @@ function parseArgs(argv) {
     else if (a === '--workers') opts.workers = Number(val());
     else if (a === '--duration') opts.duration = Number(val());
     else if (a === '--out') opts.out = val();
+    else if (a === '--md') opts.md = val();
     else if (a === '--mem-budget-mb') opts.memBudgetMb = Number(val());
+    else if (a === '--micro') { const v = optVal(); opts.micro = v ? v.split(',').map(s => s.trim()) : Object.keys(MICRO_EVENTS).concat(MICRO_STANDALONE); }
+    else if (a === '--micro-only') opts.microOnly = true;
+    else if (a === '--micro-seeds') opts.microSeeds = Number(val());
+    else if (a === '--check') opts.check.push(...val().split(','));
+    else if (a === '--write-budgets') opts.writeBudgets = val();
+    else if (a === '--margin') opts.margin = Number(val());
     else if (a === '--quiet') opts.quiet = true;
     else if (a === '--help' || a === '-h') opts.help = true;
     else throw new Error(`unknown argument: ${a}`);
@@ -95,6 +123,14 @@ function parseArgs(argv) {
   const prof = opts.profile ? PROFILES[opts.profile] : { tiers: DEFAULT_TIERS, seeds: [42] };
   if (!opts.tiers) opts.tiers = prof.tiers.slice();
   if (!opts.seeds) opts.seeds = prof.seeds.slice();
+  if (!opts.micro && prof.micro) opts.micro = Object.keys(MICRO_EVENTS).concat(MICRO_STANDALONE);
+  if (opts.microSeeds === null && prof.microSeeds) opts.microSeeds = prof.microSeeds;
+  if (opts.microOnly && !opts.micro) opts.micro = Object.keys(MICRO_EVENTS).concat(MICRO_STANDALONE);
+  if (opts.micro) {
+    for (const v of opts.micro) {
+      if (!(v in MICRO_EVENTS) && !MICRO_STANDALONE.includes(v)) throw new Error(`unknown micro-scenario ${v}; available: ${Object.keys(MICRO_EVENTS).concat(MICRO_STANDALONE).join(', ')}`);
+    }
+  }
   if (opts.seeds.some(s => s <= 0)) throw new Error('seeds must be positive integers');
   return opts;
 }
@@ -133,18 +169,21 @@ function cpuSampler(intervalMs = 500) {
 function runJob(job, opts) {
   return new Promise((resolve) => {
     const args = [LOAD_SIM, '--tier', String(job.tier), '--seed', String(job.seed), '--workers', String(job.workers), '--json'];
-    if (opts.duration) args.push('--duration', String(opts.duration));
+    if (job.micro) args.push('--micro', job.micro);
+    const duration = job.duration || opts.duration;
+    if (duration) args.push('--duration', String(duration));
     args.push(...opts.passthrough);
     const t0 = Date.now();
     const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-    let out = '', err = '';
-    child.stdout.on('data', d => { out += d; });
-    child.stderr.on('data', d => { err += d; });
+    const out = [];
+    let err = '';
+    child.stdout.on('data', d => { out.push(d); });
+    child.stderr.on('data', d => { err += d; if (err.length > 20000) err = err.slice(-10000); });
     child.on('close', (code) => {
       const wallSec = (Date.now() - t0) / 1000;
       if (code !== 0) return resolve({ job, ok: false, wallSec, error: `exit ${code}: ${err.trim().split('\n').slice(-5).join(' | ')}` });
       try {
-        const arr = JSON.parse(out);
+        const arr = JSON.parse(Buffer.concat(out).toString('utf8'));
         resolve({ job, ok: true, wallSec, result: arr[0] });
       } catch (e) {
         resolve({ job, ok: false, wallSec, error: `bad JSON from child: ${e.message}` });
@@ -162,7 +201,14 @@ async function runMatrix(opts, log = () => {}) {
 
   const jobs = [];
   for (const tier of opts.tiers) {
-    for (const seed of opts.seeds) jobs.push({ tier, seed, workers: opts.workers || workersForTier(tier, concurrency) });
+    const workers = opts.workers || workersForTier(tier, concurrency);
+    if (!opts.microOnly) for (const seed of opts.seeds) jobs.push({ tier, seed, workers, micro: null });
+    if (opts.micro) {
+      const variants = new Set();
+      for (const v of opts.micro) { variants.add(v); if (MICRO_EVENTS[v]) variants.add(MICRO_EVENTS[v]); }
+      const seeds = opts.microSeeds ? opts.seeds.slice(0, opts.microSeeds) : opts.seeds;
+      for (const seed of seeds) for (const v of variants) jobs.push({ tier, seed, workers, micro: v });
+    }
   }
   jobs.sort((a, b) => b.tier - a.tier || a.seed - b.seed);
 
@@ -173,8 +219,9 @@ async function runMatrix(opts, log = () => {}) {
   const sampler = cpuSampler();
   const t0 = Date.now();
 
-  log(`run-sims: ${jobs.length} job(s) = tiers [${opts.tiers.join(',')}] x seeds [${opts.seeds.join(',')}] | ` +
-      `thread budget ${concurrency} of ${cores} logical cores | memory budget ${memBudgetMb} MB`);
+  log(`run-sims: ${jobs.length} job(s) = tiers [${opts.tiers.join(',')}] x seeds [${opts.seeds.join(',')}]` +
+      (opts.micro ? ` + micro-scenarios [${opts.micro.join(',')}]` : '') +
+      ` | thread budget ${concurrency} of ${cores} logical cores | memory budget ${memBudgetMb} MB`);
 
   await new Promise((resolveAll) => {
     const pump = () => {
@@ -199,7 +246,7 @@ async function runMatrix(opts, log = () => {}) {
             memEst.set(job.tier, Math.max(memEst.get(job.tier) || 0, Math.round(res.result.peakRssMb * 1.1)));
           }
           done.push(res);
-          log(`  [${done.length}/${jobs.length}] tier ${job.tier} seed ${job.seed}: ` +
+          log(`  [${done.length}/${jobs.length}] tier ${job.tier} seed ${job.seed}${job.micro ? ' micro ' + job.micro : ''}: ` +
               (res.ok ? `ok in ${res.wallSec.toFixed(1)}s (conv ${res.result.convergencePct.toFixed(1)}%)` : `FAILED ${res.error}`));
           if (!pending.length && running.size === 0) resolveAll(); else pump();
         });
@@ -215,17 +262,20 @@ async function runMatrix(opts, log = () => {}) {
   const wallSec = (Date.now() - t0) / 1000;
   const childCpuSec = done.reduce((s, d) => s + (d.ok ? d.result.cpuSec || 0 : 0), 0);
   done.sort((a, b) => a.job.tier - b.job.tier || a.job.seed - b.job.seed);
+  const ok = done.filter(d => d.ok);
   return {
     meta: {
-      tiers: opts.tiers, seeds: opts.seeds, durationSec: opts.duration || null, passthrough: opts.passthrough,
-      profile: opts.profile || null, cores, concurrency, peakParallel, peakThreads, memBudgetMb, wallSec: Number(wallSec.toFixed(1)),
+      profile: opts.profile || null, tiers: opts.tiers, seeds: opts.seeds, durationSec: opts.duration || null,
+      passthrough: opts.passthrough, micro: opts.micro || null,
+      cores, concurrency, peakParallel, peakThreads, memBudgetMb, wallSec: Number(wallSec.toFixed(1)),
       cpuUtilMean: Number(cpu.mean.toFixed(3)), cpuUtilPeak: Number(cpu.peak.toFixed(3)),
       childCpuSec: Number(childCpuSec.toFixed(1)),
       childCpuCoresAvg: Number((childCpuSec / Math.max(wallSec, 0.001)).toFixed(2)),
       node: process.version, platform: `${os.platform()} ${os.release()}`, cpuModel: os.cpus()[0].model,
     },
-    runs: done.filter(d => d.ok).map(d => d.result),
-    failures: done.filter(d => !d.ok).map(d => ({ tier: d.job.tier, seed: d.job.seed, error: d.error })),
+    runs: ok.filter(d => !d.job.micro).map(d => d.result),
+    microRuns: ok.filter(d => d.job.micro).map(d => d.result),
+    failures: done.filter(d => !d.ok).map(d => ({ tier: d.job.tier, seed: d.job.seed, micro: d.job.micro, error: d.error })),
   };
 }
 
@@ -235,9 +285,18 @@ const stat = (vals) => {
   return { mean: v.reduce((s, x) => s + x, 0) / v.length, min: Math.min(...v), max: Math.max(...v), n: v.length };
 };
 
-// Columns of the summary table: [header, accessor, decimals]
+function getPath(obj, p) {
+  let cur = obj;
+  for (const key of p.split('.')) {
+    if (cur === null || cur === undefined) return undefined;
+    cur = cur[key];
+  }
+  return cur;
+}
+
+// Columns of the summary tables: [header, accessor, decimals]
 const COLUMNS = [
-  ['conv %', r => r.convergencePct, 1],
+  ['posts %', r => r.convergencePct, 1],
   ['avg TX B/s', r => r.avgClientTxBps, 1],
   ['peak TX B/s', r => r.maxClientTxBps, 0],
   ['peak RX B/s', r => r.maxClientRxBps, 0],
@@ -245,17 +304,52 @@ const COLUMNS = [
   ['TX pkts', r => r.txPackets, 0],
   ['wall s', r => Number(r.wallSec), 1],
 ];
+const COLUMNS_CONV = [
+  ['posts %', r => r.convergence.postsPct, 1],
+  ['replies %', r => r.convergence.repliesPct, 1],
+  ['votes %', r => r.convergence.votesPct, 1],
+  ['certs %', r => r.convergence.certsPct, 1],
+  ['has all %', r => r.convergence.playersWithEverythingPct, 1],
+  ['digests', r => r.convergence.digest.distinct, 0],
+  ['largest digest grp %', r => r.convergence.digest.largestGroupPct, 1],
+  ['post->90% s (p50)', r => r.propagation.posts.to90pct.p50, 1],
+  ['cold catch-up s (p50)', r => r.coldJoiners.catchUpAllSec.p50, 1],
+];
+const COLUMNS_LOAD = [
+  ['TX B/s p50', r => r.perClient.txBytesPerSec.avg.p50, 1],
+  ['TX B/s p99', r => r.perClient.txBytesPerSec.avg.p99, 1],
+  ['TX msg/s p99', r => r.perClient.txMsgsPerSec.avg.p99, 2],
+  ['RX B/s p99', r => r.perClient.rxBytesPerSec.avg.p99, 0],
+  ['RX msg/s p99', r => r.perClient.rxMsgsPerSec.avg.p99, 2],
+  ['steady B/s/client', r => r.steadyState.avgClientTxBps, 1],
+  ['steady msg/s/client', r => r.steadyState.avgClientTxMsgsPerSec, 3],
+  ['throttle hits', r => r.throttlesHit, 0],
+  ['whisper->offline', r => r.whisper.toOfflinePackets, 0],
+];
+const COLUMNS_AMP = [
+  ['post redund.', r => getPath(r, 'amplification.redundancy.posts.redundancyFactor.mean'), 2],
+  ['reply redund.', r => getPath(r, 'amplification.redundancy.replies.redundancyFactor.mean'), 2],
+  ['vote redund.', r => getPath(r, 'amplification.redundancy.votes.redundancyFactor.mean'), 2],
+  ['cert redund.', r => getPath(r, 'amplification.redundancy.certs.redundancyFactor.mean'), 2],
+  ['max redund.', r => Math.max(...['posts', 'replies', 'votes', 'certs'].map(k => getPath(r, `amplification.redundancy.${k}.redundancyFactor.max`) || 0)), 2],
+  ['tx per post', r => getPath(r, 'amplification.redundancy.posts.transmissionsPerItem.mean'), 0],
+  ['dup rx %', r => 100 * r.amplification.duplicates.duplicateRatio, 1],
+  ['wire B / content B', r => r.amplification.overhead.wireBytesPerContentByte, 0],
+  ['K per E', r => r.amplification.overhead.certFramesPerEnvelopeFrame, 2],
+  ['control bytes %', r => 100 * r.amplification.overhead.controlShareOfBytes, 1],
+  ['max fan-out', r => r.amplification.fanOut.maxDirectFanOut, 0],
+];
 
-function summarize(matrix, columns = COLUMNS) {
+function summarize(runs, columns = COLUMNS) {
   const byTier = new Map();
-  for (const r of matrix.runs) {
+  for (const r of runs) {
     if (!byTier.has(r.numPlayers)) byTier.set(r.numPlayers, []);
     byTier.get(r.numPlayers).push(r);
   }
   const rows = [];
-  for (const [tier, runs] of [...byTier].sort((a, b) => a[0] - b[0])) {
-    const row = { tier, seeds: runs.map(r => r.seed), stats: {} };
-    for (const [name, get] of columns) row.stats[name] = stat(runs.map(get));
+  for (const [tier, list] of [...byTier].sort((a, b) => a[0] - b[0])) {
+    const row = { tier, seeds: list.map(r => r.seed), stats: {} };
+    for (const [name, get] of columns) row.stats[name] = stat(list.map(r => { try { return get(r); } catch (e) { return undefined; } }));
     rows.push(row);
   }
   return rows;
@@ -267,18 +361,284 @@ function fmtStat(s, dec) {
   return s.n > 1 ? `${f(s.mean)} [${f(s.min)}..${f(s.max)}]` : f(s.mean);
 }
 
-function renderTable(rows, columns = COLUMNS) {
+function tableCells(rows, columns) {
   const header = ['tier', 'seeds', ...columns.map(c => c[0])];
   const body = rows.map(row => [String(row.tier), String(row.seeds.length), ...columns.map(([name, , dec]) => fmtStat(row.stats[name], dec))]);
+  return { header, body };
+}
+
+function renderCells({ header, body }, markdown) {
+  if (markdown) {
+    return [`| ${header.join(' | ')} |`, `|${header.map(() => '---').join('|')}|`, ...body.map(b => `| ${b.join(' | ')} |`)].join('\n');
+  }
   const widths = header.map((h, i) => Math.max(h.length, ...body.map(b => b[i].length)));
   const line = (cells) => cells.map((c, i) => (i === 0 ? c.padEnd(widths[i]) : c.padStart(widths[i]))).join('  ');
   return [line(header), widths.map(w => '-'.repeat(w)).join('  '), ...body.map(line)].join('\n');
+}
+
+function renderTable(rows, columns = COLUMNS, markdown = false) {
+  return renderCells(tableCells(rows, columns), markdown);
+}
+
+// ---- micro-scenarios: per-event network cost = test run minus its control run (same tier and seed) --------
+const MICRO_FIELDS = [
+  ['frames', r => r.txPackets],
+  ['bytes', r => r.txBytes],
+  ['deliveries', r => r.serverDeliveries],
+  ['deliveredBytes', r => r.avgServerBytesPerSec * r.durationSec],
+];
+
+function microSummary(microRuns) {
+  const key = (r) => `${r.numPlayers}:${r.seed}:${r.micro.variant}`;
+  const byKey = new Map(microRuns.map(r => [key(r), r]));
+  const out = {}; // tier -> event -> { field: stat, ..., samples }
+  for (const r of microRuns) {
+    const v = r.micro.variant;
+    const tier = r.numPlayers;
+    const t = out[tier] || (out[tier] = {});
+    if (MICRO_STANDALONE.includes(v)) {
+      const e = t[v] || (t[v] = { samples: [] });
+      const tr = r.amplification.trafficOverTime;
+      e.samples.push({
+        seed: r.seed,
+        framesPerSec: r.txPackets / r.durationSec,
+        framesPerClientPerSec: r.txPackets / r.durationSec / tier,
+        framesPerClientPer5Min: 300 * r.txPackets / r.durationSec / tier,
+        bytesPerClientPerSec: r.avgClientTxBps,
+        lastThirdFramesPerClientPer5Min: 300 * tr.lastThirdFramesPerClientPerSec,
+        lastOverFirst: tr.lastOverFirst,
+        digestsDistinct: r.convergence.digest.distinct,
+      });
+      continue;
+    }
+    const ctlName = MICRO_EVENTS[v];
+    if (!ctlName) continue;
+    const ctl = byKey.get(`${tier}:${r.seed}:${ctlName}`);
+    if (!ctl) continue;
+    const e = t[v] || (t[v] = { control: ctlName, samples: [] });
+    const s = { seed: r.seed };
+    for (const [name, get] of MICRO_FIELDS) s[name] = get(r) - get(ctl);
+    const online = r.convergence.players;
+    s.framesPerOnlineNode = s.frames / Math.max(1, online - 1);
+    s.bytesPerOnlineNode = s.bytes / Math.max(1, online - 1);
+    if (v === 'coldlogin' || v === 'offline') {
+      const items = ctl.convergence.items.posts + ctl.convergence.items.replies + ctl.convergence.items.votes;
+      s.missingItems = items;
+      s.framesPerMissingItem = items ? s.frames / items : null;
+      s.servedByPeers = getPath(r, 'micro.servedByPeers');
+      s.whispersToOffline = r.whisper.toOfflinePackets - ctl.whisper.toOfflinePackets;
+    }
+    e.samples.push(s);
+  }
+  for (const tier of Object.keys(out)) {
+    for (const ev of Object.keys(out[tier])) {
+      const e = out[tier][ev];
+      const fields = new Set();
+      for (const s of e.samples) for (const k of Object.keys(s)) if (k !== 'seed') fields.add(k);
+      for (const f of fields) e[f] = stat(e.samples.map(s => s[f]));
+      e.seeds = e.samples.length;
+    }
+  }
+  return out;
+}
+
+function renderMicro(micro, markdown) {
+  const lines = [];
+  const events = Object.keys(MICRO_EVENTS);
+  const header = ['tier', 'event', 'seeds', 'frames induced', 'bytes induced', 'deliveries induced', 'frames / online node', 'notes'];
+  const body = [];
+  for (const tier of Object.keys(micro).map(Number).sort((a, b) => a - b)) {
+    for (const ev of events) {
+      const e = micro[tier][ev];
+      if (!e) continue;
+      let notes = '';
+      if (e.framesPerMissingItem) {
+        notes = `${fmtStat(e.framesPerMissingItem, 1)} frames/missing item, served by ${fmtStat(e.servedByPeers, 1)} peers` +
+          (e.whispersToOffline && e.whispersToOffline.max > 0 ? `, ${fmtStat(e.whispersToOffline, 0)} whispers to the offline player` : '');
+      }
+      body.push([String(tier), ev, String(e.seeds), fmtStat(e.frames, 0), fmtStat(e.bytes, 0), fmtStat(e.deliveries, 0), fmtStat(e.framesPerOnlineNode, 2), notes]);
+    }
+  }
+  if (body.length) lines.push(renderCells({ header, body }, markdown));
+  const idleBody = [];
+  for (const tier of Object.keys(micro).map(Number).sort((a, b) => a - b)) {
+    const e = micro[tier].idle;
+    if (!e) continue;
+    idleBody.push([String(tier), String(e.seeds), fmtStat(e.framesPerSec, 2), fmtStat(e.framesPerClientPer5Min, 1), fmtStat(e.lastThirdFramesPerClientPer5Min, 1),
+                   fmtStat(e.bytesPerClientPerSec, 1), fmtStat(e.lastOverFirst, 2), fmtStat(e.digestsDistinct, 0)]);
+  }
+  if (idleBody.length) {
+    lines.push('');
+    lines.push(renderCells({ header: ['tier', 'seeds', 'idle frames/s (network)', 'frames/client/5 min', '... in last third', 'B/s/client', 'last third / first third', 'distinct digests at end'], body: idleBody }, markdown));
+  }
+  return lines.join('\n');
+}
+
+// ---- scaling: least-squares exponent of metric ~ N^k across tiers ---------------------------------------
+const SCALING = [
+  // [name, kind, accessor]   kind: perClient (should be ~flat) | perEvent (should be <= ~linear) | network
+  ['avg TX B/s per client', 'perClient', (t) => t.run('avgClientTxBps')],
+  ['avg TX msg/s per client', 'perClient', (t) => t.runFn(r => r.txPackets / r.durationSec / r.numPlayers)],
+  ['p99 RX B/s per client', 'perClient', (t) => t.run('perClient.rxBytesPerSec.avg.p99')],
+  ['steady-state TX B/s per client', 'perClient', (t) => t.run('steadyState.avgClientTxBps')],
+  ['idle frames per client per second', 'perClient', (t) => t.micro('idle', 'framesPerClientPerSec')],
+  ['server deliveries/s (network)', 'network', (t) => t.run('avgServerDeliveriesPerSec')],
+  ['frames per post (redundancy tx/item)', 'perEvent', (t) => t.run('amplification.redundancy.posts.transmissionsPerItem.mean')],
+  ['frames induced by one post', 'perEvent', (t) => t.micro('post', 'frames')],
+  ['frames induced by one reply', 'perEvent', (t) => t.micro('reply', 'frames')],
+  ['frames induced by one vote', 'perEvent', (t) => t.micro('vote', 'frames')],
+  ['frames induced by one cold login', 'perEvent', (t) => t.micro('coldlogin', 'frames')],
+  ['frames induced by one synced login', 'perEvent', (t) => t.micro('syncedlogin', 'frames')],
+];
+// perClient load should be ~flat in N, the cost of one event at most ~linear in the number of interested
+// nodes, network totals at most ~quadratic (N senders x N receivers).
+const SCALING_LIMIT = { perClient: 0.15, perEvent: 1.15, network: 2.15 };
+
+function scalingSummary(runs, micro) {
+  const tiers = [...new Set(runs.map(r => r.numPlayers).concat(Object.keys(micro).map(Number)))].sort((a, b) => a - b);
+  const out = [];
+  for (const [name, kind, get] of SCALING) {
+    const pts = [];
+    for (const tier of tiers) {
+      const list = runs.filter(r => r.numPlayers === tier);
+      const src = {
+        run: (p) => { const s = stat(list.map(r => getPath(r, p))); return s ? s.mean : undefined; },
+        runFn: (fn) => { const s = stat(list.map(fn)); return s ? s.mean : undefined; },
+        micro: (ev, field) => { const e = micro[tier] && micro[tier][ev]; return e && e[field] ? e[field].mean : undefined; },
+      };
+      const y = get(src);
+      if (typeof y === 'number' && y > 0) pts.push([tier, y]);
+    }
+    if (pts.length < 3) { out.push({ name, kind, points: pts, exponent: null, limit: SCALING_LIMIT[kind], flagged: false, note: 'needs >= 3 tiers with positive values' }); continue; }
+    const xs = pts.map(p => Math.log(p[0])), ys = pts.map(p => Math.log(p[1]));
+    const mx = xs.reduce((s, x) => s + x, 0) / xs.length, my = ys.reduce((s, y) => s + y, 0) / ys.length;
+    let sxy = 0, sxx = 0;
+    for (let i = 0; i < xs.length; i++) { sxy += (xs[i] - mx) * (ys[i] - my); sxx += (xs[i] - mx) ** 2; }
+    const k = sxy / sxx;
+    out.push({ name, kind, points: pts, exponent: Number(k.toFixed(3)), limit: SCALING_LIMIT[kind], flagged: k > SCALING_LIMIT[kind] });
+  }
+  return out;
+}
+
+function renderScaling(scaling, markdown) {
+  const header = ['metric ~ N^k', 'kind', 'k', 'limit', 'verdict', 'tier means'];
+  const body = scaling.map(s => [s.name, s.kind, s.exponent === null ? '-' : s.exponent.toFixed(2), s.limit === undefined ? '-' : String(s.limit),
+    s.exponent === null ? 'n/a' : (s.flagged ? 'SUPERLINEAR' : 'ok'), s.points.map(p => `${p[0]}: ${p[1] >= 100 ? p[1].toFixed(0) : p[1].toFixed(2)}`).join(', ')]);
+  return renderCells({ header, body }, markdown);
+}
+
+// ---- budgets ----------------------------------------------------------------------------------------------
+// File: { name, kind, description, budgets: [ { id, metric, tiers?: [..]|"all", max?|min?, agg?: "mean"|"max"|"min",
+//                                               hard?: bool, rationale?: string, source?: string } ] }
+// metric: a dot path into a run result ("convergence.postsPct"), "micro:<event>.<field>" for a micro-scenario
+// statistic, or "scaling:<name>" for a scaling exponent. agg says how the seeds of a tier are combined before the
+// comparison (default mean; hard gates use the worst seed).
+function measureBudget(b, matrix, tier) {
+  if (b.metric.startsWith('scaling:')) {
+    const s = matrix.scaling.find(x => x.name === b.metric.slice(8));
+    return s && s.exponent !== null ? s.exponent : undefined;
+  }
+  const agg = b.agg || (b.hard ? (b.max !== undefined ? 'max' : 'min') : 'mean');
+  let s;
+  if (b.metric.startsWith('micro:')) {
+    const [ev, field] = b.metric.slice(6).split('.');
+    const e = matrix.micro[tier] && matrix.micro[tier][ev];
+    s = e && e[field];
+  } else {
+    s = stat(matrix.runs.filter(r => r.numPlayers === tier).map(r => getPath(r, b.metric)));
+  }
+  return s ? s[agg] : undefined;
+}
+
+function checkBudgets(file, matrix) {
+  const spec = JSON.parse(fs.readFileSync(path.resolve(file), 'utf8'));
+  const tiersHave = [...new Set(matrix.runs.map(r => r.numPlayers).concat(Object.keys(matrix.micro).map(Number)))].sort((a, b) => a - b);
+  const rows = [];
+  for (const b of spec.budgets) {
+    const tiers = b.metric.startsWith('scaling:') ? [null] : (!b.tiers || b.tiers === 'all' ? tiersHave : b.tiers.filter(t => tiersHave.includes(t)));
+    for (const tier of tiers) {
+      const value = measureBudget(b, matrix, tier);
+      let verdict;
+      if (value === undefined || value === null || Number.isNaN(value)) verdict = 'SKIP';
+      else if (b.max !== undefined && value > b.max) verdict = 'FAIL';
+      else if (b.min !== undefined && value < b.min) verdict = 'FAIL';
+      else verdict = 'pass';
+      rows.push({ id: b.id || b.metric, metric: b.metric, tier, limit: b.max !== undefined ? `<= ${b.max}` : `>= ${b.min}`, value, verdict, hard: !!b.hard, rationale: b.rationale || '' });
+    }
+  }
+  return { file, name: spec.name || path.basename(file), kind: spec.kind || 'budget', rows,
+           failed: rows.filter(r => r.verdict === 'FAIL').length, skipped: rows.filter(r => r.verdict === 'SKIP').length };
+}
+
+function renderCheck(chk, markdown) {
+  const header = ['verdict', 'budget', 'tier', 'limit', 'measured', 'gate'];
+  const f = (v) => (v === undefined || v === null || Number.isNaN(v) ? 'not measured' : (Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(3)));
+  const body = chk.rows.map(r => [r.verdict, r.id, r.tier === null ? 'all' : String(r.tier), r.limit, f(r.value), r.hard ? 'hard' : '']);
+  const passed = chk.rows.length - chk.failed - chk.skipped;
+  return `Budget check: ${chk.name} [${chk.kind}] - ${passed} pass, ${chk.failed} FAIL, ${chk.skipped} not measured\n` + (markdown ? '\n' : '') + renderCells({ header, body }, markdown);
+}
+
+// "No worse than this run": every guarded metric may degrade by `margin` (relative) plus a small absolute slack.
+const GUARDED = [
+  // [metric, direction, absolute slack]
+  ['convergence.postsPct', 'min', 1], ['convergence.repliesPct', 'min', 1], ['convergence.votesPct', 'min', 1],
+  ['convergence.certsPct', 'min', 1], ['convergence.digest.largestGroupPct', 'min', 1],
+  ['avgClientTxBps', 'max', 2], ['maxClientTxBps', 'max', 50], ['maxClientRxBps', 'max', 200],
+  ['perClient.txBytesPerSec.avg.p99', 'max', 5], ['perClient.txMsgsPerSec.avg.p99', 'max', 0.05],
+  ['perClient.rxBytesPerSec.avg.p99', 'max', 20], ['avgServerDeliveriesPerSec', 'max', 2], ['txPackets', 'max', 50],
+  ['steadyState.avgClientTxBps', 'max', 2], ['throttlesHit', 'max', 20], ['whisper.toOfflinePackets', 'max', 5],
+  ['amplification.redundancy.posts.redundancyFactor.mean', 'max', 0.1], ['amplification.redundancy.replies.redundancyFactor.mean', 'max', 0.1],
+  ['amplification.redundancy.votes.redundancyFactor.mean', 'max', 0.1], ['amplification.redundancy.certs.redundancyFactor.mean', 'max', 0.1],
+  ['amplification.redundancy.posts.transmissionsPerItem.mean', 'max', 5],
+  ['amplification.duplicates.duplicateRatio', 'max', 0.03], ['amplification.overhead.wireBytesPerContentByte', 'max', 20],
+  ['amplification.fanOut.maxDirectFanOut', 'max', 5], ['propagation.posts.to90pct.p50', 'max', 5],
+  ['coldJoiners.catchUpAllSec.p50', 'max', 5],
+  ['micro:post.frames', 'max', 50], ['micro:reply.frames', 'max', 50], ['micro:vote.frames', 'max', 50],
+  ['micro:coldlogin.frames', 'max', 50], ['micro:syncedlogin.frames', 'max', 50], ['micro:idle.framesPerClientPer5Min', 'max', 2],
+];
+
+function regressionBudgets(matrix, margin) {
+  const tiers = [...new Set(matrix.runs.map(r => r.numPlayers).concat(Object.keys(matrix.micro).map(Number)))].sort((a, b) => a - b);
+  const budgets = [];
+  for (const [metric, dir, slack] of GUARDED) {
+    for (const tier of tiers) {
+      const value = measureBudget({ metric, agg: 'mean' }, matrix, tier);
+      if (value === undefined || value === null || Number.isNaN(value)) continue;
+      // micro-scenario deltas are differences of two noisy runs: give them a much wider margin
+      const rel = metric.startsWith('micro:') && !metric.startsWith('micro:idle') ? Math.max(margin, 1.0) : margin;
+      const lim = dir === 'max' ? Math.max(value, 0) * (1 + rel) + slack : Math.max(0, value * (1 - rel) - slack);
+      budgets.push({ id: `${metric} @${tier}`, metric, tiers: [tier], [dir]: Number(lim.toPrecision(4)), agg: 'mean', measured: Number(value.toPrecision(5)) });
+    }
+  }
+  return {
+    name: 'regression guard',
+    kind: 'regression-guard',
+    description: `"No worse than today": generated by run-sims.js --write-budgets from a measured matrix (mean across seeds) with a ` +
+      `${Math.round(margin * 100)}% relative margin plus a small absolute slack per metric to stay above the seed noise ` +
+      '(micro-scenario costs, being differences of two runs, get 100%). These are NOT targets - they only catch regressions. ' +
+      'Tighten or replace them as the protocol improves.',
+    generatedFrom: { tiers: matrix.meta.tiers, seeds: matrix.meta.seeds, passthrough: matrix.meta.passthrough, margin },
+    budgets,
+  };
 }
 
 function renderFooter(meta) {
   return `wall ${meta.wallSec}s | system CPU mean ${(meta.cpuUtilMean * 100).toFixed(0)}% peak ${(meta.cpuUtilPeak * 100).toFixed(0)}% ` +
          `of ${meta.cores} logical cores | children used ${meta.childCpuSec}s CPU = ${meta.childCpuCoresAvg} cores avg | ` +
          `peak parallel jobs ${meta.peakParallel} (${meta.peakThreads} threads)`;
+}
+
+function renderAll(matrix, markdown) {
+  const out = [];
+  const h = (t) => out.push(markdown ? `\n### ${t}\n` : `\n== ${t} ==`);
+  if (matrix.runs.length) {
+    const sets = [['Headline (legacy fields)', COLUMNS], ['Convergence at end of run', COLUMNS_CONV], ['Per-client load', COLUMNS_LOAD], ['Amplification', COLUMNS_AMP]];
+    for (const [title, cols] of sets) { h(title); out.push(renderTable(summarize(matrix.runs, cols), cols, markdown)); }
+    out.push(markdown ? '\nmean [min..max] across seeds' : '(mean [min..max] across seeds)');
+  }
+  if (Object.keys(matrix.micro).length) { h('Per-event network cost (micro-scenarios: run with the event minus its control run)'); out.push(renderMicro(matrix.micro, markdown)); }
+  if (matrix.scaling.some(s => s.exponent !== null)) { h('Scaling with the number of players N'); out.push(renderScaling(matrix.scaling, markdown)); }
+  return out.join('\n');
 }
 
 async function main(argv) {
@@ -290,20 +650,42 @@ async function main(argv) {
     process.exit(2);
   }
   if (opts.help) {
-    console.log('usage: node test/run-sims.js [--profile quick|standard|full] [--tiers 20,80,200,500] [--seeds 42,1-4] [--concurrency N] [--workers N] [--duration S]\n' +
-                '                             [--out file] [--mem-budget-mb N] [--quiet] [-- <load-sim flags>]');
+    console.log('usage: node test/run-sims.js [--profile quick|standard|full] [--tiers 20,80,200,500] [--seeds 42,1-4]\n' +
+                '                             [--micro [events]] [--micro-only] [--micro-seeds N] [--check budgets.json] [--write-budgets file] [--margin 0.3]\n' +
+                '                             [--concurrency N] [--workers N] [--duration S] [--out file] [--md file] [--mem-budget-mb N] [--quiet] [-- <load-sim flags>]');
     return;
   }
   const matrix = await runMatrix(opts, opts.quiet ? () => {} : (m) => console.error(m));
-  const rows = summarize(matrix);
-  matrix.summary = rows;
-  console.log('\n' + renderTable(rows) + '\n(mean [min..max] across seeds)\n');
-  console.log(renderFooter(matrix.meta));
-  for (const f of matrix.failures) console.log(`FAILED tier ${f.tier} seed ${f.seed}: ${f.error}`);
+  matrix.micro = microSummary(matrix.microRuns);
+  matrix.scaling = scalingSummary(matrix.runs, matrix.micro);
+  matrix.summary = summarize(matrix.runs);
+  console.log(renderAll(matrix, false));
+  console.log('\n' + renderFooter(matrix.meta));
+  for (const f of matrix.failures) console.log(`FAILED tier ${f.tier} seed ${f.seed}${f.micro ? ' micro ' + f.micro : ''}: ${f.error}`);
+
+  let budgetFailures = 0;
+  matrix.checks = [];
+  for (const file of opts.check) {
+    const chk = checkBudgets(file, matrix);
+    matrix.checks.push(chk);
+    budgetFailures += chk.failed;
+    console.log('\n' + renderCheck(chk, false));
+  }
+  if (opts.writeBudgets) {
+    fs.writeFileSync(path.resolve(opts.writeBudgets), JSON.stringify(regressionBudgets(matrix, opts.margin), null, 2) + '\n');
+    console.log(`\nwrote regression-guard budgets to ${opts.writeBudgets}`);
+  }
   if (opts.out) fs.writeFileSync(path.resolve(opts.out), JSON.stringify(matrix, null, 2));
-  if (matrix.failures.length) process.exit(1);
+  if (opts.md) {
+    const md = [renderAll(matrix, true), '', renderFooter(matrix.meta), ...matrix.checks.map(c => '\n' + renderCheck(c, true))].join('\n');
+    fs.writeFileSync(path.resolve(opts.md), md + '\n');
+  }
+  if (matrix.failures.length || budgetFailures) process.exit(1);
 }
 
-module.exports = { PROFILES, workersForTier, runMatrix, summarize, renderTable, renderFooter, parseArgs, parseList, COLUMNS };
+module.exports = {
+  PROFILES, MICRO_EVENTS, workersForTier, runMatrix, summarize, microSummary, scalingSummary, checkBudgets, regressionBudgets,
+  renderTable, renderAll, renderFooter, renderCheck, parseArgs, parseList, COLUMNS,
+};
 
 if (require.main === module) main(process.argv.slice(2));

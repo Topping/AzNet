@@ -171,6 +171,15 @@ const ARRIVE_HOOKS = `
       AzNet.On("reply", function(e) arrive("R", e.id, e.ts) end)
       AzNet.On("vote", function(e) arrive("V", e.id, e.ts) end)
       AzNet.On("delete", function(e) arrive("D", e.id, e.ts) end)
+      -- Causal attribution: tell the host what was being handled whenever a payload is really queued.
+      -- Same arguments in, same results out; "already queued" (deduplicated) calls are not reported.
+      local W = AzNet.Wire
+      local origEnqueue, hostEnq = W.Enqueue, __hostEnq
+      W.Enqueue = function(payload, chatType, target, priority, dedupKey)
+        local ok, why = origEnqueue(payload, chatType, target, priority, dedupKey)
+        if ok and why == nil then hostEnq(chatType, tostring(target or ""), payload) end
+        return ok, why
+      end
     `;
 
 // End-of-run dump of a client's store: line 1 = digest, then "kind TAB id TAB ts TAB author:kid" per envelope
