@@ -509,7 +509,8 @@ test('5. Certs: not in the digest, pinned from beacons, shipped once with the co
   bus.tickAll(60, 0.25);
   assert.ok(listener.json(`AzNet.GetPost(${JSON.stringify(postId)})`), 'listener synced the post from the relay');
   assert.equal(listener.json(`AzNet.GetPost(${JSON.stringify(postId)}).trust`), 2, 'the relayed cert matches the pinned key => DIRECT trust');
-  const certsToListener = () => bus.wireLog.slice(mark).filter(f => f.from === relay.name + '-Forever' && f.chatType === 'WHISPER' && f.text.startsWith('K	'));
+  // A guildmate is synced over GUILD (addressed summary), so the cert comes on GUILD (by whisper from a friend).
+  const certsToListener = () => bus.wireLog.slice(mark).filter(f => f.from === relay.name + '-Forever' && (f.chatType === 'WHISPER' || f.chatType === 'GUILD') && f.text.startsWith('K	'));
   assert.equal(certsToListener().length, 1, 'exactly one cert accompanied the content');
   assert.equal(digest(listener), digest(relay), 'digests agree');
 
@@ -947,7 +948,8 @@ test('12. Newcomer serving-peer cap: a cold joiner in a 12-node guild is served 
   assert.equal(crowdSWhispers.length, 0, 'zero guildmates pushed unsolicited S\\tQ whispers at the newcomer');
 
   const servers = new Set(
-    since.filter(f => f.from !== 'Newbie-Forever' && f.target === 'Newbie-Forever' && /^[EKC]\t/.test(f.text)).map(f => f.from)
+    // Guildmates answer the newcomer's addressed summary on GUILD; friends would whisper.
+    since.filter(f => f.from !== 'Newbie-Forever' && (f.target === 'Newbie-Forever' || f.chatType === 'GUILD') && /^[EKC]\t/.test(f.text)).map(f => f.from)
   );
   assert.ok(servers.size >= 1 && servers.size <= 2, `Newbie was served by ${servers.size} peer(s) (<= 2): ${[...servers].join(', ')}`);
 });
