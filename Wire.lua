@@ -149,10 +149,11 @@ end
 
 local function rawSend(frameText, chatType, target)
     if chatType == "BNET" then
-        if type(BNSendGameData) ~= "function" or type(target) ~= "number" then
+        local bnSend = (C_BattleNet and C_BattleNet.SendGameData) or BNSendGameData
+        if type(bnSend) ~= "function" or type(target) ~= "number" then
             return false, "no bnet api"
         end
-        local okB, resB = pcall(BNSendGameData, target, A.PREFIX, frameText)
+        local okB, resB = pcall(bnSend, target, A.PREFIX, frameText)
         if not okB or resB == false then
             W.stats.sendErrors = W.stats.sendErrors + 1
             return false, "bnet error"

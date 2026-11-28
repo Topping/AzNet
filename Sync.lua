@@ -137,10 +137,14 @@ function Y.ScanCharFriends()
     return out
 end
 
--- Routes unicast traffic via BNET if available (cross-faction safe + 3.8KB frame!), else WHISPER
+local function hasBNetSend()
+    return (C_BattleNet and type(C_BattleNet.SendGameData) == "function") or type(BNSendGameData) == "function"
+end
+
+-- Routes unicast traffic via BNET if available (cross-faction safe + 1KB frame!), else WHISPER
 function Y.EnqueueToPeer(peerName, payload, priority, dedupKey)
     local bnetId = state.bnetByPeer[peerName]
-    if bnetId and A.DB().cfg.friendBridge and type(BNSendGameData) == "function" then
+    if bnetId and A.DB().cfg.friendBridge and hasBNetSend() then
         return Wire.Enqueue(payload, "BNET", bnetId, priority, dedupKey)
     end
     return Wire.Enqueue(payload, "WHISPER", peerName, priority, dedupKey)
@@ -313,7 +317,7 @@ function Y.BroadcastEnvelope(env, cert, priority)
 
     -- Bridge across factions & guilds via online Battle.net WoW friends!
     local bnetNotified = {}
-    if A.DB().cfg.friendBridge and type(BNSendGameData) == "function" then
+    if A.DB().cfg.friendBridge and hasBNetSend() then
         local bnetFriends = Y.ScanBNetFriends()
         local bCount = 0
         for peerName, gId in pairs(bnetFriends) do
@@ -384,7 +388,7 @@ function Y.BeaconFriends()
     if not A.DB().cfg.friendBridge then return end
     local b = Y.MakeBeacon()
     local bnetSent = {}
-    if type(BNSendGameData) == "function" then
+    if hasBNetSend() then
         local bCount = 0
         for peerName, gId in pairs(Y.ScanBNetFriends()) do
             bnetSent[peerName] = true
