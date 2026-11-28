@@ -1,9 +1,9 @@
 {
-  "_comment": "Client / server limits of C_ChatInfo.SendAddonMessage as named profiles for the load simulator (--client-limits <name>). Every value carries a 'verified' flag: true = confirmed in game on that client, false = taken from documentation of another client or assumed. Unverified values of the active profile are listed at the end of every run. Result codes are Enum.SendAddonMessageResult values: 0 Success, 3 AddonMessageThrottle, 4 InvalidChatType, 9 General, 11 AddOnMessageLockdown, 12 TargetOffline.",
+  "_comment": "Client / server limits of C_ChatInfo.SendAddonMessage as named profiles for the load simulator (--client-limits <name>). Every value carries a 'verified' flag: true = confirmed in game on that client, false = taken from documentation / developer reports or assumed; an object gives the flag per field. Unverified values of the active profile are listed at the end of every run. Result codes are Enum.SendAddonMessageResult values: 0 Success, 3 AddonMessageThrottle, 4 InvalidChatType, 9 General, 11 AddOnMessageLockdown, 12 TargetOffline.",
   "default": "forever",
   "profiles": {
     "forever": {
-      "description": "World of Warcraft Forever (_forever_ install, product wowf, client 1.60.1, interface 16001) - the addon's target client. Despite the 1.x version it runs the retail 12.1.5 UI/API (warcraft.wiki.gg Patch 1.60.1 API notes), so the retail rules apply; only the YELL result has been confirmed in game by the owner.",
+      "description": "World of Warcraft Forever (_forever_ install, product wowf, client 1.60.1, interface 16001) - the addon's target client. Despite the 1.x version it runs the retail 12.1.5 UI/API (warcraft.wiki.gg Patch 1.60.1 API notes), so the retail rules apply. Verified in game by the owner on 1.60.1: YELL returns 4; a burst of 15 GUILD sends gives 10x result 0 then 5x result 3; 15 rapid whispers in the open world all return 0; C_ChatInfo.InChatMessagingLockdown() exists and is false in the open world (AreOutgoingAddonChatMessagesRestricted does not exist on this build).",
       "enforce": true,
       "validChatTypes": {
         "value": [
@@ -39,8 +39,14 @@
         ],
         "exemptionLiftedInInstances": true,
         "result": 3,
-        "verified": false,
-        "note": "inferred from the retail lineage (per-prefix throttle since 10.2.7); not measured on Forever"
+        "verified": {
+          "burst": true,
+          "result": true,
+          "exemptChatTypes": true,
+          "perSec": false,
+          "exemptionLiftedInInstances": false
+        },
+        "note": "In game on 1.60.1: 15 rapid GUILD sends -> 10x result 0, then 5x result 3 (bucket of 10, result 3: verified); 15 rapid WHISPER sends in the open world -> all 0 (whisper exemption outside instances: verified). The refill rate of 1 message/s and the loss of the whisper exemption inside instanced content are inferred from the retail lineage."
       },
       "offlineWhisper": {
         "result": 12,
@@ -52,7 +58,7 @@
         "applies": true,
         "result": 11,
         "verified": false,
-        "note": "AddOnMessageLockdown (11) exists on Forever; conditions assumed as in retail: active encounter, unfinished Mythic Keystone run, unfinished PvP match (simulated only with --lockdown)"
+        "note": "C_ChatInfo.InChatMessagingLockdown() exists on 1.60.1 and returns false in the open world; AddOnMessageLockdown (11) exists. The conditions inside dungeons / encounters are unverified - assumed as in retail (active encounter, unfinished Mythic Keystone run, unfinished PvP match) and simulated only with --lockdown."
       },
       "restrictedAccounts": {
         "result": 9,

@@ -82,9 +82,15 @@ function limitProfile(name) {
   const unverified = [];
   for (const k of Object.keys(p)) {
     const v = p[k];
-    if (v && typeof v === 'object' && v.verified === false) {
-      const { verified, note, ...vals } = v;
+    if (!v || typeof v !== 'object') continue;
+    const { verified, note, ...vals } = v;
+    if (verified === false) {
       unverified.push(`${k} = ${JSON.stringify(vals)}`);
+    } else if (verified && typeof verified === 'object') {
+      // per-field flags: { burst: true, perSec: false, ... }
+      const open = {};
+      for (const field of Object.keys(vals)) if (verified[field] !== true) open[field] = vals[field];
+      if (Object.keys(open).length) unverified.push(`${k} = ${JSON.stringify(open)}`);
     }
   }
   return { name: key, ...p, unverified };
