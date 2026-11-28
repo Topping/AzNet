@@ -10,4 +10,7 @@ ignore:
   - .pkgmeta
   - test
   - tools
+  - package.json
+  - package-lock.json
+  - node_modules
   - WHITEPAPER.md

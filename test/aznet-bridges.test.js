@@ -7,8 +7,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const ADDONS = 'f:\\blizzard\\World of Warcraft\\_forever_\\Interface\\AddOns';
-const { lua, lauxlib, lualib, to_luastring } = require(path.join(ADDONS, 'Transit', 'tools', 'node_modules', 'fengari'));
+const harness = require('./harness-env');
+const { lua, lauxlib, lualib, to_luastring } = harness.fengari;
 const AZNET_FILES = ['Base.lua', 'Crypto.lua', 'Store.lua', 'Wire.lua', 'Sync.lua'];
 
 function createWorld() {
@@ -131,7 +131,10 @@ function createWorld() {
       });
       lua.lua_setglobal(L, '__hostCharFriends');
 
-      exec(fs.readFileSync(path.join(ADDONS, 'Transit', 'tools', 'test', 'wow-mock.lua'), 'utf8'), '@wow-mock.lua');
+      exec(harness.readWowMock(), '@wow-mock.lua');
+      // Deterministic Lua RNG (fengari falls back to Math.random until seeded; its RNG state is module-global,
+      // so all nodes of one process share one stream). AZNET_TEST_SEED overrides for seed sweeps.
+      exec('math.randomseed(' + (harness.TEST_SEED + nodes.size * 7919) + ')', '=seed');
       exec(`
         local enc
         enc = function(v, out)
@@ -217,7 +220,7 @@ function createWorld() {
       `);
 
       for (const f of AZNET_FILES) {
-        exec(fs.readFileSync(path.join(ADDONS, 'AzNet', f), 'utf8'), '@AzNet/' + f);
+        exec(harness.readAddonFile(f), '@AzNet/' + f);
       }
       exec(`__fire("PLAYER_LOGIN")`);
 

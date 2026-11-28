@@ -28,3 +28,20 @@ jobs:
           done < "$toc_file"
           find . -name '*.lua' -print0 | xargs -0 -n1 luac5.1 -p
           echo "All TOC entries and Lua 5.1 chunks verified."
+
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dev dependencies (fengari, wasmoon)
+        run: npm ci
+      - name: Unit tests against the addon Lua in this checkout
+        run: npm test
+      - name: Load simulator smoke run (tier 20, both runtimes)
+        run: |
+          node test/load-sim.js --tier 20 --json > /dev/null
+          node test/load-sim.js --tier 20 --runtime fengari --json > /dev/null
