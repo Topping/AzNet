@@ -77,6 +77,7 @@ local state = {
     pendingCertQueue = {},    -- author..":"..kid -> { env, ... }
     syncSaltSeq = 0,
     friendCursor = 0,
+    friendBeacon = {},        -- friend -> { at = wall time of our last beacon, miss = n, nextAt = monoTime }
 }
 
 local function jitter(base, spread)
@@ -745,21 +746,48 @@ function Y.RequestMissing(targetPeer, ids, viaGuild)
     Y.EnqueueToPeer(targetPeer, "W\t" .. concat(slice, ","), Wire.PRI_NORMAL)
 end
 
+-- Friend beacons back off like Trickle: a friend that announced our digest is not beaconed at all, and one that
+-- never answered our last beacon (does not run AzNet, or is away) waits 180 s, 360 s, ... up to 48 min. A friend
+-- that answers is beaconed again whenever our digest moves.
+local function friendBeaconDue(name, myDigest, mNow)
+    local p = A.RealmDB().peers[name]
+    local now = A.Now()
+    if p and p.digest == myDigest and now - (p.lastSeen or 0) <= Y.PEER_ONLINE_TTL then return false end
+    local fb = state.friendBeacon[name]
+    if fb and not (p and (p.lastSeen or 0) >= fb.at) and mNow < fb.nextAt then return false end
+    return true
+end
+
+local function noteFriendBeacon(name, mNow)
+    local fb = state.friendBeacon[name]
+    local p = A.RealmDB().peers[name]
+    if not fb then
+        fb = { miss = 0 }
+        state.friendBeacon[name] = fb
+    elseif p and (p.lastSeen or 0) >= fb.at then
+        fb.miss = 0
+    else
+        fb.miss = fb.miss + 1
+    end
+    fb.at = A.Now()
+    fb.nextAt = mNow + Y.BEACON_FRIENDS_SEC * 2 ^ min(fb.miss, 4)
+end
+
 -- Gently beacons at most 2 rotating BNet friends + 2 rotating Character Friends per cycle
 function Y.BeaconFriends(maxPerKind)
     if not A.DB().cfg.friendBridge then return end
     maxPerKind = maxPerKind or 2
     local b = Y.MakeBeacon()
     local myDigest = Store.Digest()
-    local rdb = A.RealmDB()
+    local mNow = A.MonoTime()
     local bnetSent = {}
 
     if hasBNetSend() then
         local bCount = 0
         for peerName, gId in pairs(Y.ScanBNetFriends()) do
             bnetSent[peerName] = true
-            local p = rdb.peers[peerName]
-            if not p or p.digest ~= myDigest or A.Now() - (p.lastSeen or 0) > 120 then
+            if friendBeaconDue(peerName, myDigest, mNow) then
+                noteFriendBeacon(peerName, mNow)
                 Wire.Enqueue(b, "BNET", gId, Wire.PRI_LOW, "BEACON_BN_" .. tostring(gId))
                 bCount = bCount + 1
                 if bCount >= maxPerKind then break end
@@ -775,8 +803,8 @@ function Y.BeaconFriends(maxPerKind)
             for k = 0, #cFriends - 1 do
                 local fName = cFriends[((state.friendCursor + k - 1) % #cFriends) + 1]
                 if fName and not bnetSent[fName] and not state.chanPeers.GUILD[fName] then
-                    local p = rdb.peers[fName]
-                    if not p or p.digest ~= myDigest or A.Now() - (p.lastSeen or 0) > 180 then
+                    if friendBeaconDue(fName, myDigest, mNow) then
+                        noteFriendBeacon(fName, mNow)
                         Wire.Enqueue(b, "WHISPER", fName, Wire.PRI_LOW, "BEACON_FR_" .. fName)
                         fCount = fCount + 1
                         if fCount >= maxPerKind then break end

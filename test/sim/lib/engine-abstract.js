@@ -196,7 +196,8 @@ class AbstractEngine {
     let r = m.get(peer);
     if (!r) {
       r = { t: -Infinity, d1: 0, d2: 0, hasD: false, cnt: -1, ch: CH.WHISPER, off: 0, syncAt: -999, sd1: 0, sd2: 0, hasSd: false,
-        stM1: 0, stM2: 0, stP1: 0, stP2: 0, stTries: 0, stUntil: 0, cursor: 0, brepAt: -999, rx: 0, rxF: 0, lastIn: -999, certU: -1e9, kids: null };
+        stM1: 0, stM2: 0, stP1: 0, stP2: 0, stTries: 0, stUntil: 0, cursor: 0, brepAt: -999, rx: 0, rxF: 0, lastIn: -999, certU: -1e9, kids: null,
+        fbAt: NaN, fbMiss: 0, fbNext: -999 };          // Sync.friendBeacon (phase 3)
       m.set(peer, r);
     }
     return r;
@@ -786,6 +787,23 @@ class AbstractEngine {
   // Byte 9 of SHA-256(id:ts) stands in as a fixed per-item hash byte.
   static shardByte(item) { return AbstractEngine.mix(Math.imul(item, 0x9e3779b1) + 0x51ed27) & 255; }
 
+  // Sync's friendBeaconDue / noteFriendBeacon: no beacon to a friend that announced our digest; one that never
+  // answered waits BF * 2^min(miss, 4).
+  _friendDue(s, f, now) {
+    const r = this._peek(s, f);
+    if (!r) return true;
+    if (r.hasD && r.d1 === this.h1[s] && r.d2 === this.h2[s] && now - r.t <= 600) return false;
+    return !(r.fbAt === r.fbAt && !(r.t >= r.fbAt) && now < r.fbNext);
+  }
+  _friendNote(s, f, now) {
+    const r = this._rec(s, f);
+    if (r.fbAt !== r.fbAt) r.fbMiss = 0;
+    else if (r.t >= r.fbAt) r.fbMiss = 0;
+    else r.fbMiss++;
+    r.fbAt = now;
+    r.fbNext = now + this.BF * Math.pow(2, Math.min(r.fbMiss, 4));
+  }
+
   _beaconFriends(s, p, max, now) {
     const w = this.world;
     const visited = [];
@@ -795,8 +813,8 @@ class AbstractEngine {
       const f = bn[k];
       if (!w.online[f] || w.realm[f] !== w.realm[p]) continue;
       visited.push(f);
-      const r = this._peek(s, f);
-      if (!r || r.t === -Infinity || !r.hasD || r.d1 !== this.h1[s] || r.d2 !== this.h2[s] || now - r.t > 120) {
+      if (this._friendDue(s, f, now)) {
+        this._friendNote(s, f, now);
         const b = this._beacon(s); b.c = CH.BNET; b.to = f; b.kT = K_BEACON_BN; b.kR = f;
         this._enqueue(s, PRI_LOW, b);
         if (++bCount >= max) break;
@@ -809,8 +827,8 @@ class AbstractEngine {
     for (let k = 0; k < cf.length; k++) {
       const f = cf[(this.cursor[s] + k - 1) % cf.length];
       if (visited.includes(f) || this._guildHeard(p, f, now)) continue;
-      const r = this._peek(s, f);
-      if (!r || r.t === -Infinity || !r.hasD || r.d1 !== this.h1[s] || r.d2 !== this.h2[s] || now - r.t > 180) {
+      if (this._friendDue(s, f, now)) {
+        this._friendNote(s, f, now);
         const b = this._beacon(s); b.c = CH.WHISPER; b.to = f; b.kT = K_BEACON_FR; b.kR = f;
         this._enqueue(s, PRI_LOW, b);
         if (++fCount >= max) break;
@@ -1422,7 +1440,7 @@ class AbstractEngine {
     this.dirtyAt[s] = NaN; this.lastDirtySent[s] = -999; this.lastProbe[s] = -999;
     const m = this.contacts[s];
     if (m) for (const r of m.values()) {
-      r.syncAt = -999; r.hasSd = false; r.certU = -1e9; r.kids = null;
+      r.syncAt = -999; r.hasSd = false; r.certU = -1e9; r.kids = null; r.fbAt = NaN; r.fbMiss = 0; r.fbNext = -999;
       r.stTries = 0; r.cursor = 0; r.rx = 0; r.rxF = 0; r.lastIn = -999; r.brepAt = -999;
     }
     this.nextGuild[s] = t + 4 + this._rnd(s) * 16;
