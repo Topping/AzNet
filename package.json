@@ -8,6 +8,7 @@
     "sim": "node test/load-sim.js"
   },
   "devDependencies": {
-    "fengari": "0.1.5"
+    "fengari": "0.1.5",
+    "wasmoon": "1.16.0"
   }
 }

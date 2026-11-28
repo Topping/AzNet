@@ -23,8 +23,25 @@ const { Partition, DT } = require('./loadsim/partition');
 
 const LUA_SOURCES = harness.AZNET_FILES.map(f => ({ name: '@AzNet/' + f, code: harness.readAddonFile(f) }));
 
+// 'auto' = wasmoon (real Lua 5.4 in WebAssembly, ~5x faster) when the devDependency is installed, else fengari.
+function resolveRuntime(kind) {
+  if (kind && kind !== 'auto') return kind;
+  try {
+    require.resolve('wasmoon');
+    return 'wasmoon';
+  } catch (e) {
+    if (!resolveRuntime.warned) {
+      resolveRuntime.warned = true;
+      console.error('load-sim: wasmoon is not installed (run `npm install`); falling back to the slower fengari runtime. ' +
+                    'Results of the two runtimes are statistically equivalent but not identical.');
+    }
+    return 'fengari';
+  }
+}
+
 async function createRuntime(kind) {
   if (kind === 'fengari') return require('./loadsim/runtime-fengari').create(harness.fengari);
+  if (kind === 'wasmoon') return require('./loadsim/runtime-wasmoon').create();
   throw new Error(`unknown runtime: ${kind}`);
 }
 
@@ -142,7 +159,8 @@ function aggregateLuaProfile(dumps, everyInstructions) {
 async function runScenario(cfg, runOpts = {}) {
   const { label, numPlayers, durationSec } = cfg;
   const opts = {
-    runtime: runOpts.runtime || 'fengari',
+    // the legacy shared RNG stream only exists in fengari, so `--rng shared` alone selects it
+    runtime: resolveRuntime(runOpts.rng === 'shared' && (!runOpts.runtime || runOpts.runtime === 'auto') ? 'fengari' : runOpts.runtime),
     rng: runOpts.rng || 'per-vm',
     crypto: runOpts.crypto || 'fast',
     luaProfile: runOpts.luaProfile || 0,
@@ -264,13 +282,14 @@ async function runScenario(cfg, runOpts = {}) {
 //   node test/load-sim.js --rng per-vm|shared  per-vm (default): every client has its own math.random stream seeded
 //                                              from (--seed, player index). shared: the pre-phase-2 behaviour -
 //                                              fengari's single module-global RNG stream shared by all clients.
-//   node test/load-sim.js --runtime fengari|wasmoon   Lua runtime (see test/README.md)
+//   node test/load-sim.js --runtime auto|wasmoon|fengari   Lua runtime; auto (default) = wasmoon if installed
+//                                              (see test/README.md for the differences)
 //   node test/load-sim.js --workers N          partition the players of ONE run across N worker threads
 //                                              (needs --rng per-vm; results do not depend on N)
 // ---------------------------------------------------------------------------------------------
 function parseArgs(argv) {
   const opts = { tiers: null, seed: null, duration: null, out: null, json: false, help: false, luaProfile: 0,
-                 runtime: 'fengari', rng: 'per-vm', workers: 1 };
+                 runtime: 'auto', rng: 'per-vm', workers: 1 };
   const need = (i, flag) => {
     if (i >= argv.length) throw new Error(`${flag} needs a value`);
     return argv[i];
@@ -293,7 +312,7 @@ function parseArgs(argv) {
       opts.out = val();
     } else if (a === '--runtime') {
       opts.runtime = val();
-      if (!['fengari', 'wasmoon'].includes(opts.runtime)) throw new Error('--runtime expects fengari or wasmoon');
+      if (!['auto', 'fengari', 'wasmoon'].includes(opts.runtime)) throw new Error('--runtime expects auto, fengari or wasmoon');
     } else if (a === '--workers') {
       opts.workers = Number(val());
       if (!Number.isInteger(opts.workers) || opts.workers < 1) throw new Error('--workers expects an integer >= 1');
@@ -314,7 +333,7 @@ function parseArgs(argv) {
 }
 
 const USAGE = 'usage: node test/load-sim.js [--tier 20,80,200,500] [--seed N] [--duration S] [--out file] [--json]\n' +
-              '                             [--rng per-vm|shared] [--runtime fengari|wasmoon] [--workers N] [--lua-profile[=N]]';
+              '                             [--rng per-vm|shared] [--runtime auto|wasmoon|fengari] [--workers N] [--lua-profile[=N]]';
 
 function selectScenarios(opts) {
   let list = SCENARIOS;

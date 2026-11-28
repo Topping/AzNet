@@ -12,6 +12,7 @@ const { Partition } = require('./partition');
 
 async function createRuntime(kind) {
   if (kind === 'fengari') return require('./runtime-fengari').create(harness.fengari);
+  if (kind === 'wasmoon') return require('./runtime-wasmoon').create();
   throw new Error(`unknown runtime: ${kind}`);
 }
 
