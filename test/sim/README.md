@@ -15,7 +15,9 @@ file it answers:
 It complements `test/load-sim.js` (four fixed tiers) and does not modify it.
 
 ```
-node test/sim/run.js --profile quick                       # dev-loop check, well under a minute
+node test/sim/run.js --profile quick                       # dev-loop check, about 30 s
+node test/sim/run.js --profile standard --check test/budgets/targets.json   # launch gate: exit 1 on any FAIL
+node test/sim/run.js -s entangled-realm --sweep adoption.rate=0.01,0.05,0.2,0.5,1   # adoption ladder
 node test/sim/run.js --scenario single-guild               # one run, text report
 node test/sim/run.js --scenario large-realm --players 100000
 node test/sim/run.js --scenario large-realm --sweep players=1000,3000,10000,30000,100000
@@ -126,6 +128,9 @@ node test/sim/run.js --profile quick|standard|full
   --probe                 idle traffic and cost of single events (--probe-gap S = horizon)
   --seeds N               repeat over seeds (calibrate, sweep, probe)
   --jobs N                worker processes (default: logical cores - 2, limited by free memory)
+  --check FILE            score a budget file (repeatable); exit 1 on any FAIL   (see "The launch gate")
+  --check-all             also list the budgets that could not be measured
+  --write-budgets FILE    write "no worse than this run" regression budgets (--margin 0.3)
   --list | --list-metrics | --help
 ```
 
@@ -140,14 +145,16 @@ cores busy. A single run prints its own wall and CPU time.
 
 | Profile | What it runs | Purpose |
 |---|---|---|
-| `quick` | 2 short real-Lua runs + every preset on the abstract engine (600 s) + a 30,000-player realm | dev-loop check |
-| `standard` | 5 real-Lua runs at full length + every preset + a 100,000-player realm | before merging a protocol change |
+| `quick` | 2 short real-Lua runs + every preset on the abstract engine (600 s) + a 30,000-player realm + the entangled-realm gate at 2,000 online (ladder, mesh sweep, 4-seed probe, one 100-client Lua run) | dev-loop check |
+| `standard` | 5 real-Lua runs at full length + every preset + a 100,000-player realm + the entangled-realm gate at 10,000 online (ladder, mesh sweep up to 40,000 players, low/high degree, the crossRealm x crossFaction grid, 8-seed probe, 200- and 400-client Lua runs) | before merging a protocol change; the launch go/no-go |
 | `full` | adds the classic-yell and 390-client Lua runs, 3 seeds of every preset, 100,000 *clients* | large-scale confidence |
 
 Measured on this machine (Ryzen 9 7900, 24 logical cores, 31 GB):
 
-* `quick`: 13 runs, **3.9 s wall**, 13.1 s CPU, 3.4 cores busy on average (13 workers)
-* `standard`: 16 runs, **63.8 s wall**, 186.3 s CPU, 2.9 cores busy on average (16 workers)
+* `quick`: 59 runs (23 simulations + a 36-run probe), **30 s wall**, 80 s CPU (22 workers); the slowest member is the
+  100%-adoption ladder rung (4,000 clients, 29 s)
+* `standard`: 105 runs (33 simulations + a 72-run probe), **239 s wall**, 573 s CPU (22 workers); the slowest member is the
+  100%-adoption ladder rung (20,000 abstract clients, 192 s while the rest of the profile runs)
 * `full`: not run end to end; its largest member (100,000 clients) is timed below.
 
 The wall time of a profile is set by its slowest single run (each run is one thread), so "cores busy"
@@ -177,7 +184,9 @@ another scenario; `--set` overrides any field.
                 "fixed": null },                 // e.g. [60] or [{ "size": 60, "realm": 0, "faction": 1 }]
   "friends":  { "meanDegree": 4, "degreeSigma": 0.8, "inGuildShare": 0.4, "closure": 0.3, "crossRealmShare": 0 },
   "bnet":     { "meanDegree": 5, "degreeSigma": 0.9, "inGuildShare": 0.3, "closure": 0.3,
-                "crossFactionShare": 0.3, "crossRealmShare": 0.15 },
+                "crossFactionShare": 0.3, "crossRealmShare": 0.15,
+                "offRealm": false },              // true (one realm only): crossRealmShare of the list is on rulesets
+                                                  // that are not simulated - list slots the addon can never use
   "groups":   { "partyRatePerPlayerHour": 0.4, "raidRatePerPlayerHour": 0.02, "partySize": 5, "raidSize": [10, 40],
                 "fromGuild": 0.4, "fromFriends": 0.2, "partyDurationMin": 25, "raidDurationMin": 120,
                 "inInstanceShare": 0.8, "crossRealm": true, "crossFaction": false,
@@ -219,6 +228,8 @@ to the abstract model, so tuning ideas can be swept before touching the addon.
 | `backlog-catchup` | 150 / 100% | 40 posts of history; cold joiners pull the backlog through Bloom sync. |
 | `large-realm` | 10,000 / 20% | One realm with churn and a diurnal curve; scale with `--players 100000` (Forever has one mega-realm per region, so this is the realistic case). |
 | `multi-realm` | 20,000 / 15% | Five realms; cross-realm reach via group finder and friends only. |
+| `entangled-realm` | 20,000 (≈10,000 online) / 20% | **The launch gate's realm.** One ruleset; guilds of 10-200 linked into one mesh by friends (3/4 of links leave the guild), Battle.net friends and parties (40% stranger seats); ≈14 friends online. Run it as the adoption ladder. |
+| `entangled-realm-low` / `-high` | as above | ≈5 / ≈25 friends online per player. |
 
 ## Metrics
 
@@ -252,12 +263,16 @@ Per run (and per sweep point) the summary JSON contains:
   reach without groups).
 * **Cold join / rejoin**: time to hold 95% of what existed at login.
 * **Boundaries**: latency from publish to the first copy in every other guild,
-  the other faction, other realms, and the share ever reached.
+  the other faction, other realms, and the share ever reached. `boundary.guild.reachedOfConnected` counts only
+  the guilds whose AzNet members are in the author's static component, so topology islands (common at low
+  adoption) are not held against the protocol.
+* **Roles** (`roles`): the per-client figures split by where a client sits in the graph (see "The launch gate").
 * **Budgets** (`budgets`): pass/fail against `test/budgets/targets.json`, evaluated on the `shared`
   block (load-sim's metric names: `clientLimits.throttleResults`, `clientLimits.framesOver255`,
   `clientLimits.maxClient1sBytesInclOverhead`, `clientLimits.nonWhisperMsgsPerSecOver60s`,
-  `convergence.postsPct`, `amplification.redundancy.<kind>.redundancyFactor.mean`, …). Budgets on
-  micro-scenarios and scaling exponents are covered by `--probe` and size sweeps instead; per-item
+  `convergence.postsPct`, `amplification.redundancy.<kind>.redundancyFactor.mean`, …), plus the sim-only
+  `roles.<group>.clientLimits.*` / `roles.<group>.perClient.*` and `boundary.*`. The per-run `budgets` list
+  skips `micro:` and `scaling:` budgets; `--check` scores those from `--probe` and from sweeps. Per-item
   redundancy p95 is not tracked here (the mean is an aggregate over items of a kind).
 * A time series (default every 5 s) of coverage, deliveries and traffic.
 
@@ -280,6 +295,177 @@ as its own event.
 `--trace` writes a compact replay trace. Up to `trace.maxNodes` players every
 player is a node; above that, guilds become the nodes, messages become
 per-interval flows and the epidemic state becomes per-cluster coverage.
+
+## The launch gate: an entangled realm across adoption levels
+
+The real network is not guild-shaped. Guilds are linked through members' character friends, Battle.net friends
+and cross-guild parties into one realm-wide mesh, and the clients whose links span guilds (*bridges*) are where
+cost concentrates. Launch adoption will be tiny, but the protocol has to stay within the per-client limits
+months later at high adoption. The gate checks exactly that, with a machine-readable verdict:
+
+```
+node test/sim/run.js --profile standard --check test/budgets/targets.json    # exit 1 on any FAIL
+node test/sim/run.js --profile quick --check test/budgets/targets.json       # same gate, 2,000 online, ~30 s
+```
+
+### The preset (`scenarios/entangled-realm*.json`)
+
+| | value | why |
+|---|---|---|
+| realms | 1 | one realm = one ruleset; Forever has one mega-realm per region |
+| population | `players` 20,000, `sessions.initialOnline` 0.5 → ≈10,000 online | set the online count with `--players <2 × online>` |
+| guilds | 85% guilded, `P(size) ∝ size^-1.5` on [10, 200] (median ≈24) | heavy-tailed, no 600-member mega-guilds |
+| friends | `inGuildShare` 0.25, `closure` 0.3 (character and BNet) | three quarters of friend links leave the guild |
+| BNet | `crossFactionShare` 0.2, `crossRealmShare` 0.2 with `offRealm` | a fifth of the BNet list is on other rulesets and unusable |
+| parties | 0.6 per player-hour, seats 0.3 guild / 0.3 friends / 0.4 strangers | players party outside their guild more often than not |
+| sessions | 60 min mean session, diurnal amplitude 0.3, 4% cold joiners over 5-95% of the run | churn and installs throughout |
+| content | 40 posts, 2 replies and 8 votes per post, fixed | the same content at every adoption level, so the ladder measures protocol cost, not content volume |
+
+**Degree.** `friends.meanDegree` / `bnet.meanDegree` count *all* friends, offline players and non-adopters
+included. The target is the number of friends *online*, so the degrees are derived from the online share:
+in-realm friends online ≈ (character degree + BNet degree × (1 − off-realm share)) × online share, where the
+realised degree is about 10% below `meanDegree` (duplicate and capped edges). The three variants:
+
+| preset | `friends.meanDegree` | `bnet.meanDegree` | friends online (character + same-realm BNet) |
+|---|---|---|---|
+| `entangled-realm-low` | 6 | 9 | ≈5 |
+| `entangled-realm` | 15 | 25 | ≈14 |
+| `entangled-realm-high` | 27 | 44 | ≈25 |
+
+The same with `--set` on the mid preset: `--set friends.meanDegree=6 --set bnet.meanDegree=9` (low) or `=27` / `=44`
+(high). Only *AzNet* friends matter for gossip, so a client's online AzNet degree is roughly friends online ×
+adoption (≈0.15 at 1%, ≈14 at 100%).
+
+**Uncertain parameters.** Sweep them rather than trusting one value (the standard profile runs the 2 × 2 grid at
+20% adoption):
+
+```
+node test/sim/run.js -s entangled-realm --sweep bnet.crossRealmShare=0.1,0.3 --sweep bnet.crossFactionShare=0.1,0.3
+```
+
+`bnet.offRealm` makes `crossRealmShare` the share of each BNet list that sits on rulesets that are not simulated:
+those friends use up list slots but the addon can never reach them (it only uses same-realm links, `Sync.lua`).
+Off by default, so the other presets draw the same graph as before.
+
+**Adoption ladder** at a fixed realm (default 20,000 players):
+
+```
+node test/sim/run.js -s entangled-realm --sweep adoption.rate=0.01,0.05,0.2,0.5,1 --check test/budgets/targets.json
+node test/sim/run.js -s entangled-realm --sweep players=5000,10000,20000,40000      # mesh size at fixed local degree
+```
+
+The 100% rung is 20,000 abstract clients: 135 s and 2.7 GB on this machine. The real addon runs the low rungs:
+`--engine lua --adoption 0.01` (200 clients) takes 8 s, 400 clients 23 s.
+
+### Graph roles (`summary.roles`)
+
+Every AzNet client gets a role key from its place in the graph:
+
+* **degree**: expected number of *online* AzNet neighbours (character friends + same-realm BNet friends, each
+  weighted by the share of the run it was online), bucketed `0`, `1-2`, `3-5`, `6-10`, `11-20`, `21+`;
+* **bridge**: at least one AzNet friend or BNet neighbour in another guild or the other faction (for an unguilded
+  player every neighbour counts); **span**: how many distinct foreign clusters a bridge touches (`1`, `2-3`,
+  `4-9`, `10+`);
+* **channels**: how many of GUILD PARTY RAID YELL WHISPER BNET the client sent or received on.
+
+For each group (`all`, `bridge`, `nonBridge`, `span:*`, `degree:*`, `channels:*`) and each full key
+(`byKey`, e.g. `deg3-5/bridge/ch4`) the summary has p50 / p95 / p99 / max of TX and RX B/s and msg/s, the busiest
+second (raw and incl. 40 B per message), and, for the sampled clients, the busiest-60 s non-whisper and whisper
+rates and the distinct whisper targets per minute. The text report prints the group table; sweeps and profiles
+print one row per run comparing bridges with everyone. `summary.shared.roles.<group>` exposes them under
+load-sim's `clientLimits.*` / `perClient.*` names, which is what the bridge budgets score.
+
+### Scaling (`scaling`)
+
+A 1-D sweep over `adoption.rate` or `players` with at least 3 points, and every profile, fits the growth exponent
+b in cost ∝ (AzNet clients online)^b for mean / p99 / bridge-p99 TX, TX messages, RX, bridge whisper targets and
+server deliveries per client:
+
+* **vs adoption at a fixed realm** (`scaling:adoption: …`): each player's AzNet degree grows with adoption;
+* **vs mesh size at fixed local degree** (`scaling:…`, players at fixed adoption; same names as
+  `test/run-sims.js`'s player tiers, budgets S1 / S1b).
+
+### `--check` and `--write-budgets`
+
+Same semantics as `test/run-sims.js`. Each run.js mode (single run, sweep, probe, profile) collects what it
+measured and scores every `--check` file against it:
+
+* plain metric paths are scored on every run (`summary.shared`, then the summary itself); `maxFromProfile`
+  limits come from the run's client-limits profile; optional `"runs": [labels]` / `"scenarios": [names]`
+  restrict a budget;
+* `micro:` budgets on `--probe` points, under load-sim's names: `post/reply/vote.framesPerOnlineNode`,
+  `coldlogin.framesPerMissingItem`, `idle.after10MinFramesPerClientPer5Min`, `idle.after10MinTrend`
+  (`coldlogin.servedByPeers` and `offline.*` are not measured here and show as not measured);
+* `scaling:` budgets on the sweep / profile exponents;
+* budgets bound to load-sim tiers (`"tiers"`, as in `regression-guard.json`) are listed as ignored.
+
+Any FAIL sets exit code 1; unmeasured rows are SKIP (`--check-all` lists them). `--write-budgets FILE`
+writes a "no worse than this run" guard (bound to each run label, 30% margin, `--margin`) that the same command
+can then `--check`.
+
+Budgets added to `test/budgets/targets.json` for this (existing ids unchanged; load-sim reports them as not measured):
+
+| id | metric | limit |
+|---|---|---|
+| H7b | `roles.bridge.clientLimits.maxClient1sBytesInclOverhead` | ≤ 800 (hard) |
+| R1b | `roles.bridge.clientLimits.nonWhisperMsgsPerSecOver60s.p99` | ≤ 0.25 × profile refill |
+| R5b | `roles.bridge.clientLimits.whisperMsgsPerSecOver60s.p99` | ≤ 0.25 |
+| R6b | `roles.bridge.clientLimits.distinctWhisperTargetsPerMinute.p99` | ≤ 6 |
+| S8 / S8b / S8c | `scaling:adoption: avg TX B/s per client` / `… msg/s …` / `bridge p99 TX B/s per client` | exponent ≤ 0.15 |
+| C1 | `boundary.guildReachedOfConnectedPct` | ≥ 90 |
+
+### Measured: the adoption ladder, addon Lua at 8c55071 (`--profile standard`, seed 1)
+
+**Provisional:** every rung above 1% is the abstract engine, which is known to lag the current protocol (a
+parallel effort is porting phase 2 into it); the calibration table below also shows it *under*-states
+whisper-driven load in dense meshes. Treat these as a floor. The two real-Lua rungs are the addon itself.
+
+`entangled-realm`, 20,000 players, 900 s. deg = online AzNet degree; br = bridge clients (p99 over bridges unless
+noted); reach = `boundary.guild.reachedOfConnected`.
+
+| adoption | engine | online | deg | bridges | posts conv. | votes conv. | reach | TX B/s avg | TX B/s p99 | br TX p99 | br 1 s +40 B max | br whisper/s 60 s p99 | br whisper targets/min p99 | throttled | whispers to offline |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1% | lua | 103 | 0.18 | 23% | 1.3% | 1.5% | 41% | 3.4 | 16 | 19 | 1830 | 0.28 | 4 | 0 | 2 |
+| 1% | abstract | 103 | 0.18 | 23% | 1.4% | 1.7% | 41% | 4.0 | 19 | 19 | 1883 | 0.27 | 5 | 0 | 2 |
+| 5% | abstract | 500 | 0.73 | 64% | 7.9% | 9.7% | 7% | 8.5 | 52 | 53 | 1950 | 1.25 | 10 | 1,239 | 30 |
+| 20% | abstract | 2,031 | 3.1 | 97% | 90% | 68% | 83% | 104 | 389 | 389 | 7752 | 4.45 | 26 | 332,465 | 4,695 |
+| 50% | abstract | 4,987 | 7.4 | 100% | 97% | 84% | 98% | 212 | 490 | 490 | 12137 | 4.68 | 34 | 1,137,420 | 35,577 |
+| 100% | abstract | 9,811 | 13.7 | 100% | 96% | 79% | 100% | 282 | 516 | 516 | 11536 | 4.67 | 43 | 2,625,444 | 129,612 |
+| 10% (4,000 players, 600 s) | lua | 196 | 1.6 | 89% | 41% | 50% | 31% | 29 | 136 | 136 | 2043 | 3.33 | 12 | 3,495 | 8 |
+
+Limits: br 1 s ≤ 800 B (H7b), br whispers ≤ 0.25/s (R5b), br targets ≤ 6/min (R6b), reach ≥ 90% (C1).
+
+| exponent b (cost ~ clients online^b) | vs adoption (fixed realm) | vs mesh size (adoption 0.2, 5,000-40,000 players) |
+|---|---|---|
+| mean TX B/s per client | **1.03** | 0.155 |
+| mean TX msg/s per client | **0.95** | 0.164 |
+| mean RX B/s per client | **1.44** | 0.171 |
+| p99 TX B/s per client | 0.80 | 0.05 |
+| bridge p99 TX B/s | **0.80** | 0.05 |
+| bridge p99 whisper targets/min | 0.49 | 0.09 |
+| server deliveries per online client | 1.33 | 0.19 |
+
+Probe at 4,000 players / 20% adoption, about 400 AzNet clients online (8 seeds): one post / reply / vote costs 5.6 / 5.6 / 5.3 frames per online
+client (S6 ≤ 2); a cold login costs 5.2 frames per missing item (S5 ≤ 3); the idle network after 10 minutes sends
+11.9 frames per client per 5 min (S7 ≤ 1), still rising (trend 1.57; S7b ≤ 1).
+
+What the gate says today (exit code 1; 477 of 856 measured rows FAIL across the whole profile):
+
+* **Per-client cost grows about linearly with adoption** (S8 / S8b / S8c FAIL at b ≈ 0.8-1.0, against ≤ 0.15). Against
+  mesh size at fixed local degree the growth is near the limit (b ≈ 0.16), so what drives cost is each client's
+  *AzNet degree*, not the realm size. Launch numbers say little about month three: between 1% and 100% mean TX
+  goes from 4 to 282 B/s and the bridge p99 from 19 to 516 B/s.
+* **Bridges are almost everyone** once adoption passes about 20% (97-100% of clients), so bridge-role p99 matches
+  the population p99. At 1% they are a minority (23%), at 5% about two thirds.
+* **Whisper fan-out is the binding limit**: bridge whispers reach 4.5/s in the busiest minute (R5b ≤ 0.25) and
+  26-43 distinct targets per minute (R6b ≤ 6) from 20% adoption on. The non-whisper rate (R1b) passes everywhere.
+* **Every rung breaks H7/H7b** (worst second 1.8-12 KB incl. overhead against 800 B), even at 1% adoption.
+* **At 1-5% adoption nothing converges** (1-10% coverage): AzNet clients have 0.2-0.7 online AzNet friends and are
+  topology islands. Cross-guild reach of statically connected guilds is 41% / 7% there, and 83% / 98% / 100% at
+  20 / 50 / 100%.
+* The crossRealmShare × crossFactionShare {0.1, 0.3} grid at 20% adoption moves convergence by a few points
+  (posts 82-92%) and per-client cost by about ±10%; the low / high degree variants cost less per client than the
+  mid one at 20% adoption, with lower (low) or higher (high) convergence.
 
 ## Calibration: abstract model vs the real addon
 
