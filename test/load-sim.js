@@ -173,7 +173,9 @@ async function runScenario(cfg, runOpts = {}) {
     runtime: resolveRuntime(runOpts.rng === 'shared' && (!runOpts.runtime || runOpts.runtime === 'auto') ? 'fengari' : runOpts.runtime),
     rng: runOpts.rng || 'per-vm',
     crypto: runOpts.crypto || 'fast',
-    enforceThrottle: !!runOpts.enforceThrottle,
+    clientLimits: runOpts.clientLimits || 'retail',
+    lockdownShare: Number(runOpts.lockdownShare) || 0,
+    crossFactionWhispers: !!runOpts.crossFactionWhispers,
     legacyGroupRouting: !!runOpts.legacyGroupRouting,
     luaProfile: runOpts.luaProfile || 0,
   };
@@ -276,6 +278,7 @@ async function runScenario(cfg, runOpts = {}) {
     workers: partCount,
     rng: opts.rng,
     crypto: opts.crypto,
+    clientLimitsMode: opts.clientLimits,
     micro: world.micro ? { ...world.micro, servedByPeers: fin.metrics.microServedByPeers } : null,
     luaProfile: fin.luaProfile ? aggregateLuaProfile(fin.luaProfile, Number(opts.luaProfile) || 1000) : undefined,
     ...result,
@@ -297,7 +300,13 @@ async function runScenario(cfg, runOpts = {}) {
 //   node test/load-sim.js --steady-window S    length of the steady-state window at the end of the run (default 30)
 //   node test/load-sim.js --crypto real        load the real Crypto.lua (pure-Lua SHA-256 + Schnorr) instead of the
 //                                              host-native stub; same as --real-crypto. Slow: meant for tiers 20/80.
-//   node test/load-sim.js --enforce-throttle   refuse sends beyond the modelled server throttle (default: count only)
+//   node test/load-sim.js --client-limits retail|classic|none
+//                                              retail (default): per-prefix throttle on non-whisper chat types
+//                                              (result 3), no SAY/YELL addon messages (4), whisper to an offline
+//                                              player -> 12 + system message, lockdown -> 11. classic: same but
+//                                              SAY/YELL deliver. none: the simulator before these limits existed.
+//   node test/load-sim.js --lockdown 0.2       20% of the players spend one 60 s window in encounter lockdown
+//   node test/load-sim.js --cross-faction-whispers   let addon whispers cross factions (unverified in game; default off)
 //   node test/load-sim.js --legacy-group-routing   pre-fix behaviour: party members pick INSTANCE_CHAT, which reaches nobody
 //   node test/load-sim.js --lua-profile[=N]    sample the addon's Lua every N VM instructions (default 1000)
 //   node test/load-sim.js --rng per-vm|shared  per-vm (default): every client has its own math.random stream seeded
@@ -311,7 +320,8 @@ async function runScenario(cfg, runOpts = {}) {
 function parseArgs(argv) {
   const opts = { tiers: null, seed: null, duration: null, out: null, json: false, help: false, luaProfile: 0,
                  runtime: 'auto', rng: 'per-vm', workers: 1, steadyWindow: 30,
-                 crypto: 'fast', enforceThrottle: false, legacyGroupRouting: false, micro: null };
+                 crypto: 'fast', clientLimits: 'retail', lockdownShare: 0, crossFactionWhispers: false,
+                 legacyGroupRouting: false, micro: null };
   const need = (i, flag) => {
     if (i >= argv.length) throw new Error(`${flag} needs a value`);
     return argv[i];
@@ -346,8 +356,14 @@ function parseArgs(argv) {
       if (!['fast', 'real'].includes(opts.crypto)) throw new Error('--crypto expects fast or real');
     } else if (a === '--real-crypto') {
       opts.crypto = 'real';
-    } else if (a === '--enforce-throttle') {
-      opts.enforceThrottle = true;
+    } else if (a === '--client-limits') {
+      opts.clientLimits = val();
+      if (!['retail', 'classic', 'none'].includes(opts.clientLimits)) throw new Error('--client-limits expects retail, classic or none');
+    } else if (a === '--lockdown') {
+      opts.lockdownShare = Number(val());
+      if (!(opts.lockdownShare >= 0 && opts.lockdownShare <= 1)) throw new Error('--lockdown expects a share between 0 and 1');
+    } else if (a === '--cross-faction-whispers') {
+      opts.crossFactionWhispers = true;
     } else if (a === '--legacy-group-routing') {
       opts.legacyGroupRouting = true;
     } else if (a === '--steady-window') {
@@ -371,7 +387,8 @@ function parseArgs(argv) {
 
 const USAGE = 'usage: node test/load-sim.js [--tier 20,80,200,500] [--seed N] [--duration S] [--out file] [--json]\n' +
               '                             [--rng per-vm|shared] [--runtime auto|wasmoon|fengari] [--workers N] [--steady-window S] [--micro <variant>]\n' +
-              '                             [--crypto fast|real] [--enforce-throttle] [--legacy-group-routing] [--lua-profile[=N]]';
+              '                             [--crypto fast|real] [--client-limits retail|classic|none] [--lockdown F] [--cross-faction-whispers]\n' +
+              '                             [--legacy-group-routing] [--lua-profile[=N]]';
 
 function selectScenarios(opts) {
   let list = SCENARIOS;
@@ -412,7 +429,10 @@ function printDetails(r, log) {
   log(`                TX ${d(pc.txMsgsPerSec, 'msg/s')}`);
   log(`                RX ${d(pc.rxBytesPerSec, 'B/s')}`);
   log(`                RX ${d(pc.rxMsgsPerSec, 'msg/s')}`);
-  log(`  Throttle    : ${r.throttle.throttlesHit} sends over the modelled server limit (${r.throttle.model}) on ${r.throttle.clientsThrottled} clients, worst client ${r.throttle.worstClientHits}${r.throttle.enforced ? ' [enforced]' : ' [observed only]'}`);
+  const cl = r.clientLimits;
+  log(`  Limits      : mode ${cl.mode} | throttle results ${cl.throttleResults}${r.throttle.enforced ? '' : ' (counted only)'} on ${r.throttle.clientsThrottled} clients (worst ${r.throttle.worstClientHits}) | refused sends: ${Object.keys(cl.rejected).map(k => `${k}=${cl.rejected[k]}`).join(' ') || 'none'}`);
+  log(`                whispers to offline ${cl.whispersToOffline} (visible errors ${cl.visibleErrors}) | lockdown sends ${cl.lockdownSends} | frames > 255 B: ${cl.framesOver255} | busiest client second incl. 40 B/msg: ${cl.maxClient1sBytesInclOverhead} B`);
+  log(`                non-whisper msg/s over 60 s: p99 ${cl.nonWhisperMsgsPerSecOver60s.p99} max ${cl.nonWhisperMsgsPerSecOver60s.max}; in 10 s: p99 ${cl.nonWhisperMsgsIn10s.p99} max ${cl.nonWhisperMsgsIn10s.max} | whisper msg/s over 60 s: p99 ${cl.whisperMsgsPerSecOver60s.p99} | whisper targets/min: p99 ${cl.distinctWhisperTargetsPerMinute.p99} max ${cl.distinctWhisperTargetsPerMinute.max}`);
   const reach = (x) => `50% in p50 ${n(x.to50pct.p50)}s | 90% in p50 ${n(x.to90pct.p50)}s (${x.to90pct.reached}/${x.total}) | 100% in p50 ${n(x.to100pct.p50)}s max ${n(x.to100pct.max)}s (${x.to100pct.reached}/${x.total} reached everyone)`;
   log(`  Propagation : posts reach ${reach(r.propagation.posts)}`);
   log(`  Cold joiners: ${cj.count} (${cj.nothingToCatchUp} joined before anything existed) | caught up with everything in p50 ${n(cj.catchUpAllSec.p50)}s p95 ${n(cj.catchUpAllSec.p95)}s max ${n(cj.catchUpAllSec.max)}s (${cj.catchUpAllSec.n} did, ${cj.neverCaughtUpAll} never) | posts only p50 ${n(cj.catchUpPostsSec.p50)}s (${cj.neverCaughtUpPosts} never)`);
@@ -466,7 +486,8 @@ async function main(argv) {
     const cpu0 = process.cpuUsage();
     const r = await runScenario(sc, { luaProfile: opts.luaProfile, runtime: opts.runtime, rng: opts.rng, workers: opts.workers,
                                          steadyWindow: opts.steadyWindow, crypto: opts.crypto,
-                                         enforceThrottle: opts.enforceThrottle, legacyGroupRouting: opts.legacyGroupRouting });
+                                         clientLimits: opts.clientLimits, lockdownShare: opts.lockdownShare,
+                                         crossFactionWhispers: opts.crossFactionWhispers, legacyGroupRouting: opts.legacyGroupRouting });
     r.wallSec = ((Date.now() - t0) / 1000).toFixed(1);
     const cpu = process.cpuUsage(cpu0);
     r.seed = sc.seed || 42;

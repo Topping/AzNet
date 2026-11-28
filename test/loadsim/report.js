@@ -416,6 +416,64 @@ function amplification(m, onlineAtEnd, durationSec, n) {
   return { redundancy, duplicates, fanOut, overhead, trafficOverTime };
 }
 
+// ---- client limits ------------------------------------------------------------------------------------
+// Largest sum over any window of `w` consecutive seconds, per client.
+function maxWindow(matrix, n, secs, lastSec, w) {
+  const out = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    let sum = 0, best = 0;
+    for (let s = 0; s <= lastSec; s++) {
+      sum += matrix[i * secs + s];
+      if (s >= w) sum -= matrix[i * secs + s - w];
+      if (sum > best) best = sum;
+    }
+    out[i] = best;
+  }
+  return out;
+}
+
+function clientLimits(m, opts, n, secs, lastSec) {
+  const nw60 = maxWindow(m.nodeSecTxPktsNW, n, secs, lastSec, 60);
+  const nw10 = maxWindow(m.nodeSecTxPktsNW, n, secs, lastSec, 10);
+  const wh60 = maxWindow(m.nodeSecTxPktsWh, n, secs, lastSec, 60);
+  // ChatThrottleLib accounting: every message costs its length + 40 bytes of overhead
+  let ctlMax = 0;
+  for (let i = 0; i < m.nodeSecTxBytes.length; i++) {
+    const v = m.nodeSecTxBytes[i] + 40 * m.nodeSecTxPkts[i];
+    if (v > ctlMax) ctlMax = v;
+  }
+  const minutes = Math.ceil(secs / 60) + 1;
+  const targets = [];
+  for (let i = 0; i < n; i++) {
+    let mx = 0;
+    for (let k = 0; k < minutes; k++) if (m.nodeMinWhisperTargets[i * minutes + k] > mx) mx = m.nodeMinWhisperTargets[i * minutes + k];
+    targets.push(mx);
+  }
+  const rate = (arr, w) => { const p = pct(Array.from(arr, x => x / w), 3); return { p50: p.p50, p99: p.p99, max: p.max }; };
+  const cnt = (arr) => { const p = pct(Array.from(arr), 0); return { p50: p.p50, p99: p.p99, max: p.max }; };
+  let rejectedTotal = 0;
+  for (const k of Object.keys(m.rejected)) rejectedTotal += m.rejected[k];
+  return {
+    mode: opts.clientLimits,
+    // sends the API refused, by result and chat type (nothing was transmitted for these)
+    rejected: sortedObj(m.rejected),
+    rejectedTotal,
+    throttleResults: m.throttlesHit,
+    invalidChatTypeResults: Object.keys(m.rejected).filter(k => k.startsWith('InvalidChatType')).reduce((s, k) => s + m.rejected[k], 0),
+    lockdownSends: m.lockdownSends,
+    whispersToOffline: m.undelivered.whisperOffline || 0,
+    visibleErrors: m.visibleErrors,
+    framesOver255: m.framesOver255,
+    // busiest second of any client counted the ChatThrottleLib way (bytes + 40 per message); CTL allows 800/s
+    maxClient1sBytesInclOverhead: ctlMax,
+    // per client: busiest 60 s and 10 s window of non-whisper messages (the throttled chat types)
+    nonWhisperMsgsPerSecOver60s: rate(nw60, 60),
+    nonWhisperMsgsIn10s: cnt(nw10),
+    whisperMsgsPerSecOver60s: rate(wh60, 60),
+    distinctWhisperTargetsPerMinute: cnt(targets),
+  };
+}
+
 function parseFinalState(idx, text) {
   const lines = text.split('\n');
   const st = { idx, digest: lines[0], envs: new Map(), certs: new Set() };
@@ -506,11 +564,14 @@ function buildResult({ cfg, opts, world, raw, publishedIds, steadyWindowSec, tim
       rxMsgsPerSec: perClientDist(m.nodeSecRxPkts, n, secs, onlineFrom, lastSec, 3),
     },
 
-    // ---- server-side addon message throttle (observed against a model, not enforced unless requested) ----
+    // ---- client limits: what the real API would refuse, and the per-client windows the budgets use ----
+    clientLimits: clientLimits(m, opts, n, secs, lastSec),
+    // ---- per-prefix addon message throttle ----
     throttlesHit: m.throttlesHit,
     throttle: {
       model: raw.throttleModel,
-      enforced: !!opts.enforceThrottle,
+      enforced: opts.clientLimits !== 'none',
+      byChannel: sortedObj(m.throttleByChan),
       throttlesHit: m.throttlesHit,
       clientsThrottled,
       worstClientHits: maxOf(m.nodeThrottled),

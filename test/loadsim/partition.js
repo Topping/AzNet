@@ -60,13 +60,19 @@ function hasZeroBits(hash, bits) {
   return true;
 }
 
-// Model of the game server's per-prefix addon-message throttle (retail since 10.2.7 and current Classic
-// clients): every client may burst `burst` messages per prefix and regains `perSec` per second; a send beyond
-// that fails with Enum.SendAddonMessageResult.AddonMessageThrottle (3). Battle.net game data is not covered.
-// By default the simulator only COUNTS the sends that would have been refused (throttlesHit); with
-// enforceThrottle it also refuses them, as the server would. The constants are the publicly documented
-// values, not measured against a live realm by this harness.
-const THROTTLE = { burst: 10, perSec: 1, description: '10-message burst, +1 message/s per client per prefix (non-BNet addon messages)' };
+// Client/server limits of C_ChatInfo.SendAddonMessage (retail 12.x; sources: warcraft.wiki.gg API pages,
+// Ace3 ChatThrottleLib - see test/README.md):
+//  * per-PREFIX throttle since 10.2.7: burst of 10 messages, +1 message/s, on every chat type EXCEPT whispers
+//    outside instanced content; a send beyond it returns Enum.SendAddonMessageResult.AddonMessageThrottle (3)
+//    and nothing is sent. Battle.net game data has its own, undocumented limits and is not modelled.
+//  * SAY / YELL addon messages do not exist in retail (Classic only): InvalidChatType (4), nothing is sent.
+//  * a whisper to an offline character returns TargetOffline (12) and prints a system message.
+//  * 12.0 lockdown (active encounter / Mythic+ / PvP match): AddOnMessageLockdown (11), nothing is sent.
+// --client-limits retail (default) enforces all of this, classic is the same but SAY/YELL deliver, none
+// reproduces the pre-limit simulator (throttle hits are still counted, never enforced).
+const THROTTLE = { burst: 10, perSec: 1, description: '10-message burst, +1 message/s per client per prefix on non-whisper chat types (and on whispers while in instanced content)' };
+const RESULT = { Success: 0, AddonMessageThrottle: 3, InvalidChatType: 4, General: 9, AddOnMessageLockdown: 11, TargetOffline: 12 };
+const LOCKDOWN_SEC = 60;
 
 // Frame type of a wire frame (Uint8Array): first tab-separated field, envelopes split by kind.
 const TAB = 9;
@@ -183,6 +189,14 @@ class Partition {
       // modelled server-side addon-message throttle (see THROTTLE)
       throttlesHit: 0,
       nodeThrottled: new Float64Array(n),
+      throttleByChan: {},   // chat type -> sends beyond the throttle
+      rejected: {},         // result name[:chat type] -> sends the API refused (nothing went on the wire)
+      lockdownSends: 0,     // sends attempted while the client was in chat-messaging lockdown
+      visibleErrors: 0,     // "No player named ..." system messages the addon did not filter out
+      framesOver255: 0,     // non-BNet frames longer than the 255-byte API limit
+      nodeSecTxPktsNW: new Float64Array(n * secs),  // non-whisper, non-BNet messages (the throttled chat types)
+      nodeSecTxPktsWh: new Float64Array(n * secs),  // whispers
+      nodeMinWhisperTargets: new Float64Array(n * (Math.ceil(secs / 60) + 1)), // distinct whisper targets per minute
       // ---- amplification (observation only) ----
       items: {},        // item key -> { tx, txBytes, deliveries, deliveredBytes }
       itemRx: {},       // 'CHAN/type' -> { frames, bytes, dupFrames, dupBytes }: item-carrying frames received
@@ -198,6 +212,8 @@ class Partition {
     this.ctx = TIMER_CTX;
     this.microX = this.world.micro ? this.players.length - 1 : -1;
     this.microServers = new Set();
+    this.limits = opts.clientLimits || 'retail';
+    this.whisperTargets = new Map(); // 'idx:minute' -> Set of target names
     this.arrivals = []; // flat [playerIdx, simTime, kind, id, ts, ...] from the accept hooks
     this.throttleTokens = new Float64Array(n).fill(THROTTLE.burst);
     this.throttleAt = new Float64Array(n).fill(this.simTime);
@@ -241,6 +257,7 @@ class Partition {
       GetTime(p, a) { a.retNum(self.simTime); },
       GetServerTime(p, a) { a.retInt(Math.floor(self.simTime) + 1700000000); },
       __hostRand(p, a) { a.retNum(p.rng()); },
+      __hostLockdown(p, a) { a.retBool(self.inLockdown(p)); },
       // accept hook (A.On post/reply/vote/delete): kind, envelope id, ts
       __hostArrive(p, a) { self.arrivals.push(p.idx, self.simTime, a.str(1), a.str(2), a.num(3)); },
       // enqueue hook (wrapper around Wire.Enqueue): remember what was being handled when a payload was queued
@@ -329,7 +346,14 @@ class Partition {
       p.held = new Set(); // item keys this client has sent or been sent
       const vm = rt.newVM(p, fns);
       p.vm = vm;
-      vm.exec(lualib.preamble(p, opts.rng, opts.legacyGroupRouting), '=exec');
+      if (opts.lockdownShare > 0) {
+        // deterministic, rng-free choice of who gets an encounter window and when
+        const h = Math.imul(p.idx + 1, 2654435761) >>> 0;
+        if ((h % 1000) / 1000 < opts.lockdownShare) {
+          p.lockdownAt = this.world.startTime + 20 + (h >>> 10) % Math.max(1, Math.floor(cfg.durationSec) - 20 - LOCKDOWN_SEC);
+        }
+      }
+      vm.exec(lualib.preamble(p, opts.rng, opts.legacyGroupRouting, this.limits), '=exec');
       for (const src of opts.sources) {
         if (opts.crypto !== 'real' && src.name === '@AzNet/Crypto.lua') {
           vm.exec(lualib.FAST_CRYPTO, '@AzNet/FastSimCrypto.lua');
@@ -441,11 +465,25 @@ class Partition {
     bump(m.byChanType, ct, 'deliveredBytes', bytes * nr);
   }
 
-  undelivered(a, reason, type, bytes) {
+  undelivered(a, reason, type, bytes, result) {
     const m = this.m;
     m.undelivered[reason] = (m.undelivered[reason] || 0) + 1;
     m.undeliveredBytes[reason] = (m.undeliveredBytes[reason] || 0) + bytes;
-    return a.retInt(9);
+    return a.retInt(result === undefined ? RESULT.General : result);
+  }
+
+  // The API refused the send: nothing goes on the wire, the addon gets the result code.
+  reject(a, resultName, chatType) {
+    const k = resultName + ':' + chatType;
+    this.m.rejected[k] = (this.m.rejected[k] || 0) + 1;
+    return a.retInt(RESULT[resultName]);
+  }
+
+  // Optional scenario (--lockdown F): a share F of the players spends one 60 s window in an encounter, during
+  // which the client is in chat-messaging lockdown (and counts as "in instanced content" for the throttle).
+  inLockdown(p) {
+    if (p.lockdownAt === undefined) return false;
+    return this.simTime >= p.lockdownAt && this.simTime < p.lockdownAt + LOCKDOWN_SEC;
   }
 
   enqueue(r, pkt) {
@@ -464,22 +502,45 @@ class Partition {
     const bytes = text.length;
     const si = Math.floor(this.simTime) - this.startSec;
 
-    // Server-side throttle model: by default observe (and count) only - the send still goes through.
-    // With enforceThrottle the send is refused with AddonMessageThrottle (3) like the live API does.
-    const now = this.simTime;
-    let tokens = Math.min(THROTTLE.burst, this.throttleTokens[p.idx] + (now - this.throttleAt[p.idx]) * THROTTLE.perSec);
-    this.throttleAt[p.idx] = now;
-    if (tokens >= 1) {
-      tokens -= 1;
-    } else {
-      m.throttlesHit++;
-      m.nodeThrottled[p.idx]++;
-      if (this.opts.enforceThrottle) {
-        this.throttleTokens[p.idx] = tokens;
-        return a.retInt(3);
+    const limits = this.limits;
+    const isWhisper = chatType === 'WHISPER';
+    const locked = this.inLockdown(p);
+    if (limits !== 'none') {
+      if (locked) {
+        m.lockdownSends++;
+        return this.reject(a, 'AddOnMessageLockdown', chatType);
       }
+      if (limits === 'retail' && (chatType === 'YELL' || chatType === 'SAY')) return this.reject(a, 'InvalidChatType', chatType);
     }
-    this.throttleTokens[p.idx] = tokens;
+    // Per-prefix throttle: every chat type except whispers outside instanced content.
+    if (!isWhisper || locked) {
+      const now = this.simTime;
+      let tokens = Math.min(THROTTLE.burst, this.throttleTokens[p.idx] + (now - this.throttleAt[p.idx]) * THROTTLE.perSec);
+      this.throttleAt[p.idx] = now;
+      if (tokens >= 1) {
+        tokens -= 1;
+      } else {
+        m.throttlesHit++;
+        m.nodeThrottled[p.idx]++;
+        m.throttleByChan[chatType] = (m.throttleByChan[chatType] || 0) + 1;
+        if (limits !== 'none') {
+          this.throttleTokens[p.idx] = tokens;
+          return this.reject(a, 'AddonMessageThrottle', chatType);
+        }
+      }
+      this.throttleTokens[p.idx] = tokens;
+    }
+    if (bytes > 255) m.framesOver255++;
+    const row = p.idx * this.secs + si;
+    if (isWhisper) {
+      m.nodeSecTxPktsWh[row]++;
+      const wk = p.idx + ':' + Math.floor(si / 60);
+      let set = this.whisperTargets.get(wk);
+      if (!set) { set = new Set(); this.whisperTargets.set(wk, set); }
+      set.add(target);
+    } else {
+      m.nodeSecTxPktsNW[row]++;
+    }
 
     const type = this.countTx(p, chatType, text, si);
     const fr = this.attribute(p, chatType, target, text, type, bytes);
@@ -499,9 +560,14 @@ class Partition {
       if (!dest) return this.undelivered(a, 'whisperUnknownTarget', type, bytes);
       if (!dest.online) {
         m.whisperOfflineByType[type] = (m.whisperOfflineByType[type] || 0) + 1;
+        if (limits !== 'none') {
+          // the game answers with a system message (delivered next step) and TargetOffline
+          p.rxQueue.push({ sys: `No player named '${dest.name}' is currently playing.`, ord: this.curOrd });
+          return this.undelivered(a, 'whisperOffline', type, bytes, RESULT.TargetOffline);
+        }
         return this.undelivered(a, 'whisperOffline', type, bytes);
       }
-      if (dest.faction !== p.faction) return this.undelivered(a, 'whisperCrossFaction', type, bytes);
+      if (dest.faction !== p.faction && !this.opts.crossFactionWhispers) return this.undelivered(a, 'whisperCrossFaction', type, bytes);
       recipients = [dest];
     } else {
       // a chat type the harness does not route (reported, so a fidelity gap is visible instead of silent)
@@ -612,6 +678,12 @@ class Partition {
       const vm = p.vm;
       for (let i = 0; i < batch.length; i++) {
         const pkt = batch[i];
+        if (pkt.sys) {
+          // CHAT_MSG_SYSTEM through the addon's message filters; unfiltered = the player sees an error line
+          this.ctx = TIMER_CTX;
+          if (vm.exec(`return __sysmsg(${JSON.stringify(pkt.sys)})`) !== '1') this.m.visibleErrors++;
+          continue;
+        }
         const sender = players[pkt.from];
         const m = this.m;
         m.rxByType[pkt.type] = (m.rxByType[pkt.type] || 0) + 1;
@@ -681,6 +753,11 @@ class Partition {
     // Final store of every owned client that ever logged in, read straight from the saved variables
     // (digest, envelope ids with kind / ts / author key, cert keys) + the addon's own counters.
     this.m.microServedByPeers = this.microServers.size;
+    const minutes = Math.ceil(this.secs / 60) + 1;
+    for (const [k, set] of this.whisperTargets) {
+      const [idx, minute] = k.split(':').map(Number);
+      this.m.nodeMinWhisperTargets[idx * minutes + minute] = set.size;
+    }
     const finalStates = [];
     const luaStats = {};
     for (const p of this.owned) {
