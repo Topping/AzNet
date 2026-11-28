@@ -166,7 +166,7 @@ function createMeshBus() {
       }
       // Protocol-logic tests run with the old generous Wire budget so their tick counts stay short; the real
       // budget (Wire.lua defaults) is exercised by its own test (opts.realBudget).
-      if (!opts.realBudget) exec('local W = AzNet.Wire; W.RATE_BYTES_PER_SEC = 600; W.BURST_BYTES = 1200; W.MSG_BURST = 10; W.MSG_PER_SEC = 10; W.WHISPER_TARGETS_PER_MIN = 50');
+      if (!opts.realBudget) exec('local W = AzNet.Wire; W.RATE_BYTES_PER_SEC = 600; W.BURST_BYTES = 1200; W.MSG_BURST = 10; W.MSG_PER_SEC = 10; W.WHISPER_TARGETS_PER_MIN = 50; W.PACK = false');
       exec(`__fire("PLAYER_LOGIN")`);
 
       node.deliverAddon = (prefix, text, chan, sender) => {
@@ -990,4 +990,25 @@ test('13. Wire budget: per-client limits hold however much is queued (real Wire.
   // ... and the queue still drains at the budgeted rate, with neither class starving the other.
   assert.ok(sends.filter(s => !isWh(s)).length >= 30, 'GUILD frames keep flowing');
   assert.ok(sends.filter(isWh).length >= 30, 'whispers keep flowing');
+});
+
+test('14. Wire packing: small payloads for one destination share an M frame and arrive one by one', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: null, realBudget: true });
+  const bob = bus.addNode('Bob', { guild: null, realBudget: true });
+  bob.exec(`__got = {}; AzNet.Wire.SetHandler(function(line, chan, sender) __got[#__got + 1] = line end)`);
+  const mark = bus.wireLog.length;
+  alice.exec(`
+    local W = AzNet.Wire
+    W.Enqueue("X\tone", "WHISPER", "Bob-Forever", W.PRI_LOW, "one")
+    W.Enqueue("X\ttwo:with:colons", "WHISPER", "Bob-Forever", W.PRI_LOW, "two")
+    W.Enqueue("X\t" .. string.rep("z", 120), "WHISPER", "Bob-Forever", W.PRI_NORMAL, "three")
+    W.Flush()
+  `);
+  const sent = bus.wireLog.slice(mark).filter(f => f.from === 'Alice-Forever');
+  assert.equal(sent.length, 1, 'one message on the wire');
+  assert.ok(sent[0].text.startsWith('M\t'), 'an M frame');
+  const got = bob.json(`__got`);
+  assert.deepEqual(got.sort(), ['X\tone', 'X\ttwo:with:colons', 'X\t' + 'z'.repeat(120)].sort(), 'every part delivered intact');
+  assert.equal(alice.json(`AzNet.Wire.QueueDepth()`), 0, 'all three entries left the queue');
 });

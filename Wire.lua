@@ -35,6 +35,7 @@ W.MSG_OVERHEAD = 40          -- ChatThrottleLib's per-message overhead, charged 
 W.MSG_BURST = 3              -- per message class (broadcast chat types / whispers)
 W.MSG_PER_SEC = 0.19         -- 3 + 0.19 * 60 < 15 messages in any minute, < 5 in any 10 s
 W.WHISPER_TARGETS_PER_MIN = 5
+W.PACK = true                -- pack small queued payloads for one destination into one M frame
 W.LOW_TTL_UNICAST = 30       -- an unsent LOW (sync) entry for WHISPER / BNET is stale after this many seconds
 W.LOW_TTL_BCAST = 60         -- ... and for a broadcast channel
 W.INBOUND_WINDOW = 10        -- seconds
@@ -327,6 +328,32 @@ function W.Flush(now)
         end
         if head then
         local frameText = head.frames[head.idx]
+        -- M \t <len>:<payload> \t <len>:<payload> ...: single-frame entries for the same destination ride in one
+        -- message (the message buckets bind long before the byte bucket for small votes and certs).
+        local packed = nil
+        if W.PACK and head.idx == 1 and #head.frames == 1 then
+            local total = 1 + #frameText + 5
+            for p = W.PRI_HIGH, maxPrio do
+                local qq = queues[p]
+                for k = 1, min(#qq, 32) do
+                    local it = qq[k]
+                    if it ~= head and it.idx == 1 and #it.frames == 1 and it.chatType == head.chatType and it.target == head.target
+                        and total + #it.frames[1] + 5 <= W.MAX_FRAME then
+                        total = total + #it.frames[1] + 5
+                        packed = packed or {}
+                        packed[#packed + 1] = it
+                    end
+                end
+            end
+            if packed then
+                local parts = { "M\t", #frameText, ":", frameText }
+                for _, it in ipairs(packed) do
+                    local f = it.frames[1]
+                    parts[#parts + 1] = "\t" .. #f .. ":" .. f
+                end
+                frameText = concat(parts)
+            end
+        end
         local cost = #frameText + W.MSG_OVERHEAD
         if bucket.tokens < cost then return end
         local ok, reason = rawSend(frameText, head.chatType, head.target)
@@ -350,6 +377,18 @@ function W.Flush(now)
             if head.idx > #head.frames then
                 if head.key then queuedByKey[head.key] = nil end
                 remove(q, i)
+            end
+            if packed then
+                for _, it in ipairs(packed) do
+                    for p = W.PRI_HIGH, W.PRI_LOW do
+                        local qq, found = queues[p], false
+                        for k = 1, #qq do
+                            if qq[k] == it then remove(qq, k); found = true; break end
+                        end
+                        if found then break end
+                    end
+                    if it.key then queuedByKey[it.key] = nil end
+                end
             end
         end
         end
@@ -467,5 +506,20 @@ function W.ReceiveFrame(prefix, text, chan, sender)
         return
     end
 
+    if sub(text, 1, 2) == "M\t" then
+        -- Packed frame: deliver every <len>:<payload> part on its own; stop at the first malformed part.
+        local pos, n = 2, #text
+        while pos <= n do
+            if sub(text, pos, pos) ~= "\t" then return end
+            local colon = find(text, ":", pos + 1, true)
+            local len = colon and tonumber(sub(text, pos + 1, colon - 1))
+            if not len or len < 1 then return end
+            local part = sub(text, colon + 1, colon + len)
+            if #part ~= len then return end
+            deliverBounded(part, chan, fullSender)
+            pos = colon + len + 1
+        end
+        return
+    end
     deliverBounded(text, chan, fullSender)
 end

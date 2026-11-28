@@ -372,6 +372,16 @@ class LuaEngine {
   // Recognise frames that carry an envelope or a cert, for transmissions-per-item accounting.
   _noteTx(text, copies) {
     const c0 = text.charCodeAt(0), m = this.m;
+    if (c0 === 77 && text[1] === '\t') {            // M: packed <len>:<payload> parts (Wire.PACK)
+      let pos = 1;
+      while (pos < text.length && text[pos] === '\t') {
+        const colon = text.indexOf(':', pos + 1), len = Number(text.slice(pos + 1, colon));
+        if (colon < 0 || !(len > 0)) break;
+        this._noteTx(text.slice(colon + 1, colon + 1 + len), copies);
+        pos = colon + 1 + len;
+      }
+      return;
+    }
     if (c0 === 69) { const it = this.lineToItem.get(text); if (it !== undefined) m.itemTx(m.itemCls[it], copies); }
     else if (c0 === 75) m.itemTx(3, copies);
     else if (c0 === 67) {

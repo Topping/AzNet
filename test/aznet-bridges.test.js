@@ -222,7 +222,7 @@ function createWorld() {
       }
       // Protocol-logic tests run with the old generous Wire budget so their tick counts stay short; the real
       // budget (Wire.lua defaults) is exercised by its own test.
-      exec('local W = AzNet.Wire; W.RATE_BYTES_PER_SEC = 600; W.BURST_BYTES = 1200; W.MSG_BURST = 10; W.MSG_PER_SEC = 10; W.WHISPER_TARGETS_PER_MIN = 50');
+      exec('local W = AzNet.Wire; W.RATE_BYTES_PER_SEC = 600; W.BURST_BYTES = 1200; W.MSG_BURST = 10; W.MSG_PER_SEC = 10; W.WHISPER_TARGETS_PER_MIN = 50; W.PACK = false');
       exec(`__fire("PLAYER_LOGIN")`);
 
       nodes.set(name, node);

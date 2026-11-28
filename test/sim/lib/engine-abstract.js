@@ -118,6 +118,7 @@ class AbstractEngine {
     this.BURST = P.burstBytes != null ? P.burstBytes : 600;
     this.MSG_OVERHEAD = 40; this.MSG_BURST = 3; this.MSG_PER_SEC = 0.19; this.WH_TARGETS = 5;
     this.LOW_TTL_UNICAST = 30; this.LOW_TTL_BCAST = 60;   // Wire.LOW_TTL_*
+    this.PACK = P.pack != null ? !!P.pack : true;           // Wire.PACK
     this._now = 0;
 
     const n = this.n = world.nAdopters;
@@ -165,7 +166,7 @@ class AbstractEngine {
     this.bucketOf = new Int32Array(n).fill(-1); this.bucketPos = new Int32Array(n);
     this.stepIdx = 0;
     this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, rejectedCached: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, sSkippedStale: 0, sFollowUpTried: 0, sFollowUpSent: 0, sDeferredTried: 0, sDeferredSent: 0, sShardWalkTried: 0, sShardWalkSent: 0, sServingRefused: 0, catchUps: 0, servingChosen: 0, beaconReplies: 0, guildRelayed: 0, guildRelayCancelled: 0, bloomFalsePositives: 0, dropped: 0, throttled: 0,
-      unreachableDropped: 0, expired: 0, superseded: 0, sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sResponseSent: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
+      unreachableDropped: 0, expired: 0, superseded: 0, packed: 0, sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sResponseSent: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
     this.warnedCap = false;
   }
 
@@ -349,10 +350,25 @@ class AbstractEngine {
       // Sync's whisperReachable, asked by Wire at send time (phase 3): an online character friend or a connected
       // member of our group; anything else is dropped unsent.
       if (e.c === CH.WHISPER && !this._reachable(s, p, e.to, now)) { q.splice(i, 1); this.qn[s]--; this._unkey(s, e); this.st.unreachableDropped++; continue; }
-      const flen = e.nf === 1 ? e.len : (e.sent < e.nf - 1 ? 215 : e.len - 215 * (e.nf - 1)) + this.cal.chunkHeader;
+      let flen = e.nf === 1 ? e.len : (e.sent < e.nf - 1 ? 215 : e.len - 215 * (e.nf - 1)) + this.cal.chunkHeader;
+      // Wire.PACK: single-frame entries for the same destination ride in one M frame (<len>:<payload> parts).
+      let extras = null;
+      if (this.PACK && e.nf === 1 && e.sent === 0) {
+        let tot = 1 + e.len + 5;
+        for (let pri = 0; pri <= maxPri; pri++) {
+          const qq = Q[pri], lim = Math.min(qq.length, 32);
+          for (let k = 0; k < lim; k++) {
+            const x = qq[k];
+            if (x === e || x.nf !== 1 || x.sent !== 0 || x.c !== e.c || x.to !== e.to || tot + x.len + 5 > 250) continue;
+            tot += x.len + 5;
+            (extras || (extras = [])).push(x);
+          }
+        }
+        if (extras) flen = tot;
+      }
       const cost = flen + this.MSG_OVERHEAD;
       if (this.tokens[s] < cost) return;
-      const res = this._rawSend(s, p, e, flen, now);
+      const res = this._rawSend(s, p, e, flen, now, extras);
       if (res === 2) { this.tokens[s] = 0; this.st.throttled++; return; }        // Wire: AddonMessageThrottle -> empty the bucket, retry later
       // Refused for good (offline target, no audience): drop it, but the attempt spends the budget like Wire.
       if (res === 1) { this.tokens[s] -= cost; this._msgSpend(s, e, inst, now); sent++; q.splice(i, 1); this.qn[s]--; this._unkey(s, e); this.st.dropped++; continue; }
@@ -361,6 +377,13 @@ class AbstractEngine {
       sent++;
       this.st.framesSent++;
       if (++e.sent >= e.nf) { q.splice(i, 1); this.qn[s]--; this._unkey(s, e); }
+      if (extras) {
+        this.st.packed += extras.length;
+        for (const x of extras) {
+          for (let pri = 0; pri <= PRI_LOW; pri++) { const k = Q[pri].indexOf(x); if (k >= 0) { Q[pri].splice(k, 1); break; } }
+          x.sent = 1; this.qn[s]--; this._unkey(s, x);
+        }
+      }
     }
   }
 
@@ -409,11 +432,15 @@ class AbstractEngine {
   }
 
   // Returns 0 = sent, 1 = refused for good (drop the entry), 2 = throttled (keep it, back off).
-  _rawSend(s, p, e, flen, now) {
+  // extras: entries packed into the same M frame (Wire.PACK); they are delivered and counted with e.
+  _rawSend(s, p, e, flen, now, extras = null) {
     const w = this.world, m = this.m, L = this.limits;
-    const tag = e.nf > 1 ? TAG.C : e.tag;
+    const tag = e.nf > 1 || extras ? TAG.C : e.tag;          // the Lua engine classifies M frames like C frames
     const last = e.sent === e.nf - 1;
-    const cls = e.kT === K_ENV ? m.itemCls[e.item] : (e.kT === K_CERT ? 3 : -1);
+    const all = extras ? [e, ...extras] : null;
+    const clsOf = (x) => (x.kT === K_ENV ? m.itemCls[x.item] : (x.kT === K_CERT ? 3 : -1));
+    const cls = clsOf(e);
+    const each = (fn) => { if (all) for (const x of all) fn(x, clsOf(x)); else fn(e, cls); };
     if (e.c === CH.WHISPER) {
       const code = L.check(p, CH.WHISPER, now);
       if (code) return code === 3 ? 2 : 1;
@@ -423,8 +450,8 @@ class AbstractEngine {
       else if (w.faction[dest] !== w.faction[p]) status = 3;
       else if (!w.adopter[dest]) status = 2;
       m.unicast(now, p, CH.WHISPER, tag, flen, dest, status);
-      if (status === 0) { if (last) { this.pend.push({ e, s, to: dest, aud: null, st: null }); if (cls >= 0) m.itemTx(cls, 1); } return 0; }
-      if (status === 2) { if (last && cls >= 0) m.itemTx(cls, 0); return 0; }
+      if (status === 0) { if (last) each((x, c) => { this.pend.push({ e: x, s, to: dest, aud: null, st: null }); if (c >= 0) m.itemTx(c, 1); }); return 0; }
+      if (status === 2) { if (last) each((x, c) => { if (c >= 0) m.itemTx(c, 0); }); return 0; }
       this.notFound.push(s, dest);
       return L.p.offlineWhisperFails ? 1 : 0;
     }
@@ -435,7 +462,7 @@ class AbstractEngine {
       if (code) return code === 3 ? 2 : 1;
       const status = w.adopter[dest] ? 0 : 2;
       m.unicast(now, p, CH.BNET, tag, flen, dest, status);
-      if (last) { if (status === 0) this.pend.push({ e, s, to: dest, aud: null, st: null }); if (cls >= 0) m.itemTx(cls, status === 0 ? 1 : 0); }
+      if (last) each((x, c) => { if (status === 0) this.pend.push({ e: x, s, to: dest, aud: null, st: null }); if (c >= 0) m.itemTx(c, status === 0 ? 1 : 0); });
       return 0;
     }
     const aud = w.audience(p, e.c);
@@ -443,7 +470,7 @@ class AbstractEngine {
     const code = L.check(p, e.c, now);
     if (code) return code === 3 ? 2 : 1;
     m.broadcast(now, p, e.c, tag, flen, aud);
-    if (last) { this.pend.push({ e, s, to: -1, aud: aud.slice(), st: this._chanStat(p, e.c) }); if (cls >= 0) m.itemTx(cls, aud.length - 1); }
+    if (last) { const a = aud.slice(), st = this._chanStat(p, e.c); each((x, c) => { this.pend.push({ e: x, s, to: -1, aud: a, st }); if (c >= 0) m.itemTx(c, aud.length - 1); }); }
     return 0;
   }
 
