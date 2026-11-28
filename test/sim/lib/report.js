@@ -67,6 +67,14 @@ function printRoles(r, log = console.log) {
   table(['  role', ...ROLE_COLS.map(c => c[0])], rows.map(x => ['  ' + x[0], ...x.slice(1)]), log);
 }
 
+// One row per run: how the bridge clients fare against the whole population.
+const ROLE_SWEEP_COLS = ['online', 'online.degree', 'bridge.share', 'tx.p99', 'bridge.tx.p99', 'max1s+40', 'bridge.max1s+40', 'nonwhisper60.p99', 'bridge.nonwh60.p99', 'whisper60.p99', 'bridge.wh60.p99', 'bridge.wtargets.p99', 'guild.reached.conn'];
+function printRoleSweep(points, log = console.log) {
+  if (!points.length) return;
+  log('\nGraph roles (bridge = AzNet client with an AzNet friend / BNet friend in another guild or faction; p99 over clients):');
+  table(['run', ...ROLE_SWEEP_COLS], points.map(p => [p.label, ...ROLE_SWEEP_COLS.map(c => metricValue(p.summary, c))]), log);
+}
+
 // Metrics shown in sweep tables / calibration: label -> path into the summary.
 const KEY_METRICS = {
   'adopters': 'adopters',
@@ -177,4 +185,4 @@ function markdownTable(headers, rows) {
   return out.join('\n');
 }
 
-module.exports = { printSummary, printRoles, KEY_METRICS, DEFAULT_SWEEP_COLS, metricValue, table, markdownTable, fmtCell, growthExponent };
+module.exports = { printSummary, printRoles, printRoleSweep, ROLE_SWEEP_COLS, KEY_METRICS, DEFAULT_SWEEP_COLS, metricValue, table, markdownTable, fmtCell, growthExponent };

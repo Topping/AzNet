@@ -52,6 +52,13 @@ Experiments (run as parallel worker processes)
   --fit                    with --calibrate: refit the abstract frame-size model from the Lua run and save it
   --jobs N                 worker processes (default: logical cores - 2, limited by free memory)
 
+Gate (machine-checkable pass/fail, same semantics as test/run-sims.js)
+  --check FILE             score a budget file (repeatable or comma-separated), e.g. test/budgets/targets.json;
+                           exit code 1 if any budget row FAILs. Per-run budgets apply to every run, micro: budgets
+                           to --probe points, scaling: budgets to a 1-D sweep over players or adoption.rate (>= 3 points)
+  --check-all              also list the budgets that could not be measured
+  --write-budgets FILE     write "no worse than this run" regression budgets (--margin 0.3)
+
 Info
   --list                   list presets
   --list-metrics           list metric names usable in --cols
@@ -89,6 +96,10 @@ function parseArgs(argv) {
       case '--fit': a.fit = true; break;
       case '--seeds': a.seeds = Number(next()); break;
       case '--jobs': a.jobs = Number(next()); break;
+      case '--check': a.check = (a.check || []).concat(next().split(',')); break;
+      case '--check-all': a.checkAll = true; break;
+      case '--write-budgets': a.writeBudgets = next(); break;
+      case '--margin': a.margin = Number(next()); break;
       case '--list': a.list = true; break;
       case '--list-metrics': a.listMetrics = true; break;
       case '--help': case '-h': a.help = true; break;
@@ -197,38 +208,76 @@ async function runSweep(args) {
     });
   }
 
-  if (args.json) console.log(JSON.stringify({ results: out, growth, pool }, null, 1));
+  const gate = require('./lib/gate');
+  const points = out.map(o => ({ label: Object.entries(o.params).map(([k, v]) => `${k}=${v}`).join(' '), summary: o.summary }));
+  const kind = dims.length === 1 ? gate.SWEEP_KIND[dims[0].key] : null;
+  const { GROWTH_EXPONENT } = require('./lib/budgets');
+  const scaling = kind && combos.length >= 3 ? gate.scalingFrom(kind, points, GROWTH_EXPONENT) : [];
+  if (args.json) console.log(JSON.stringify({ results: out, growth, scaling, pool }, null, 1));
   else {
     console.log('');
     report.table(headers, rows);
-    if (growth) {
-      console.log('\nGrowth of per-client load with AzNet clients online (exponent b in load ~ N^b; budget <= ' + growth[0].limit + '):');
-      for (const g of growth) console.log(`  ${g.metric.padEnd(16)} ${g.exponent == null ? 'n/a' : g.exponent.toFixed(3).padStart(7)}  ${g.exponent == null ? '' : g.superlinear ? 'SUPERLINEAR' : g.overBudget ? 'over budget' : 'ok'}`);
-    }
+    report.printRoleSweep(points);
+    gate.printScaling(scaling);
     console.log('\n  ' + poolLine(pool));
   }
   if (args.out) {
     fs.mkdirSync(args.out, { recursive: true });
     const name = `${loadScenario(args.scenario, args.set).name}.sweep.${dims.map(d => d.key.replace(/\W+/g, '_')).join('-x-')}`;
-    fs.writeFileSync(path.join(args.out, name + '.json'), JSON.stringify({ headers, rows, growth, pool, results: out }, null, 1));
+    fs.writeFileSync(path.join(args.out, name + '.json'), JSON.stringify({ headers, rows, growth, scaling, pool, results: out }, null, 1));
     fs.writeFileSync(path.join(args.out, name + '.md'), report.markdownTable(headers, rows) + (growth ? '\n\n' + report.markdownTable(['metric', 'growth exponent vs clients online'], growth.map(g => [g.metric, g.exponent])) : '') + '\n');
     if (!args.json) console.log(`  Wrote ${path.join(args.out, name)}.{json,md}`);
   }
+  gate.finish(args, { runs: points, scaling, micro: [] });
 }
 
+// A profile is a list of tasks (lib/suite.js). A task is one run, unless it carries
+//   scaling: 'adoption' | 'mesh'  - it is a point of a sweep group (task.group); the group's growth exponents
+//                                   feed scaling: budgets
+//   probe: { seeds, horizon }     - it is expanded into a lib/probe.js measurement; feeds micro: budgets
+// Everything goes through one worker pool, so the whole profile runs in parallel.
 async function runProfile(args) {
   const { PROFILES, COLS } = require('./lib/suite');
+  const gate = require('./lib/gate');
+  const probeLib = require('./lib/probe');
   const make = PROFILES[args.profile];
   if (!make) throw new Error(`Unknown profile "${args.profile}" (have: ${Object.keys(PROFILES).join(', ')})`);
-  const tasks = make().map(tk => ({ ...tk, set: { ...tk.set, ...args.set }, addonDir: args.addonDir }));
-  for (const tk of tasks) if (!tk.memMB) tk.memMB = memEstimateMB(loadScenario(tk.scenario, tk.set));
-  const { results, pool } = await runMany(tasks, { jobs: args.jobs, onDone: progress(args) });
+  const defs = make().map(tk => ({ ...tk, set: { ...tk.set, ...args.set }, addonDir: args.addonDir }));
+  const tasks = [], probes = [];
+  for (const tk of defs) {
+    if (tk.probe) {
+      const pi = probes.length;
+      probes.push(tk);
+      tasks.push(...probeLib.probeTasks(tk.scenario, tk.set, { ...tk.probe, addonDir: args.addonDir, pi, labelPrefix: tk.label + ' ' }));
+    } else {
+      if (!tk.memMB) tk.memMB = memEstimateMB(loadScenario(tk.scenario, tk.set));
+      tasks.push(tk);
+    }
+  }
+  const { results: all, pool } = await runMany(tasks, { jobs: args.jobs, onDone: progress(args) });
+  const results = all.filter(r => !r.task.probe);
+  const micro = probes.map((p, pi) => {
+    const rs = all.filter(r => r.task.probe && r.task.pi === pi);
+    if (rs.some(r => r.error)) return { label: p.label, error: rs.find(r => r.error).error, events: {} };
+    return { label: p.label, events: gate.microFromProbe(probeLib.summarise(rs.map(r => r.summary), (p.probe && p.probe.horizon) || 300)) };
+  });
+  const { GROWTH_EXPONENT } = require('./lib/budgets');
+  const scaling = [];
+  for (const g of [...new Set(results.filter(r => r.task.scaling).map(r => r.task.group))]) {
+    const pts = results.filter(r => r.task.group === g && r.summary).map(r => ({ label: r.task.label, summary: r.summary }));
+    if (pts.length >= 3) scaling.push(...gate.scalingFrom(results.find(r => r.task.group === g).task.scaling, pts, GROWTH_EXPONENT).map(s => ({ ...s, group: g })));
+  }
   const cols = args.cols || COLS;
   const rows = results.map(r => [r.task.label, ...(r.error ? cols.map(() => 'FAILED') : cols.map(c => report.metricValue(r.summary, c)))]);
-  if (args.json) console.log(JSON.stringify({ profile: args.profile, pool, results: results.map(r => ({ label: r.task.label, error: r.error, summary: r.summary })) }, null, 1));
+  const runs = results.map(r => ({ label: r.task.label, summary: r.summary }));
+  if (args.json) console.log(JSON.stringify({ profile: args.profile, pool, scaling, micro, results: results.map(r => ({ label: r.task.label, error: r.error, summary: r.summary })) }, null, 1));
   else {
     console.log(`\nProfile "${args.profile}"\n`);
     report.table(['run', ...cols], rows);
+    report.printRoleSweep(runs.filter(r => r.summary && r.summary.roles && r.summary.roles.groups.bridge));
+    gate.printScaling(scaling);
+    gate.printMicro(micro.filter(m => !m.error));
+    for (const m of micro) if (m.error) console.log(`  probe ${m.label} FAILED: ${m.error}`);
     const over = new Map();
     for (const r of results) if (r.summary) for (const b of r.summary.budgets) if (b.pass === false) over.set(b.name, (over.get(b.name) || 0) + 1);
     if (over.size) { console.log('\nBudgets exceeded (number of runs):'); for (const [k, v] of over) console.log(`  ${String(v).padStart(3)}  ${k}`); }
@@ -237,11 +286,12 @@ async function runProfile(args) {
   if (args.out) {
     fs.mkdirSync(args.out, { recursive: true });
     const f = path.join(args.out, `profile-${args.profile}`);
-    fs.writeFileSync(f + '.json', JSON.stringify({ profile: args.profile, pool, headers: ['run', ...cols], rows, results: results.map(r => ({ label: r.task.label, error: r.error, summary: r.summary })) }, null, 1));
+    fs.writeFileSync(f + '.json', JSON.stringify({ profile: args.profile, pool, headers: ['run', ...cols], rows, scaling, micro, results: results.map(r => ({ label: r.task.label, error: r.error, summary: r.summary })) }, null, 1));
     fs.writeFileSync(f + '.md', report.markdownTable(['run', ...cols], rows) + `\n\n${poolLine(pool)}\n`);
     if (!args.json) console.log(`  Wrote ${f}.{json,md}`);
   }
-  if (results.some(r => r.error)) process.exitCode = 1;
+  gate.finish(args, { runs: runs.filter(r => r.summary), scaling, micro: micro.filter(m => !m.error) });
+  if (all.some(r => r.error)) process.exitCode = 1;
 }
 
 async function main() {
@@ -266,6 +316,7 @@ async function main() {
   if (args.json) console.log(JSON.stringify(res.summary, null, 1));
   else report.printSummary(res.summary);
   writeOutputs(args, res, sc);
+  require('./lib/gate').finish(args, { runs: [{ label: `${sc.name} [${res.summary.engine}]`, summary: res.summary }], scaling: [], micro: [] });
 }
 
 module.exports = { parseArgs, sweepValues, avgSummaries, memEstimateMB };
