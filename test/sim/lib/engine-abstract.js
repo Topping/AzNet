@@ -122,6 +122,7 @@ class AbstractEngine {
     this.itemLen = [];              // wire payload length of envelope items
     this.itemRoot = [];             // for replies: root post item
     this.authorItems = new Map();   // author player -> item indexes (Store's per-author quota)
+    this.authorAll = new Map();     // author player -> every item it signed (Bloom author lookups)
     this.QUOTA_UNVERIFIED = 20; this.QUOTA_VERIFIED = 80;
     this.guildStat = new Array(world.guilds.length).fill(null);
     this.ticksEvery = Math.max(1, Math.round(2.0 / sc.step));
@@ -130,7 +131,6 @@ class AbstractEngine {
     this.stepIdx = 0;
     this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, bloomFalsePositives: 0, dropped: 0, throttled: 0,
       sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sReciprocalTried: 0, sReciprocalSent: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
-    for (let s = 0; s < n; s++) this._mixCert(s, world.adPlayer[s]);
     this.warnedCap = false;
   }
 
@@ -147,18 +147,32 @@ class AbstractEngine {
     x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35);
     return x ^ (x >>> 16);
   }
-  _mixItem(s, item) { this.h1[s] ^= AbstractEngine.mix(item * 2 + 1); this.h2[s] ^= AbstractEngine.mix(item * 2654435761 + 97); }
-  _mixCert(s, author) { this.h1[s] ^= AbstractEngine.mix(author * 2 + 0x40000000); this.h2[s] ^= AbstractEngine.mix(author * 40503 + 0x1234567); }
+  // Store digest (fb309e0): envelopes only, additive and order-independent, so one item is added or removed in O(1).
+  _mixItem(s, item, sign = 1) {
+    this.h1[s] = (this.h1[s] + sign * AbstractEngine.mix(item * 2 + 1)) | 0;
+    this.h2[s] = (this.h2[s] + sign * AbstractEngine.mix(item * 2654435761 + 97)) | 0;
+  }
 
   // --------------------------------------------------------------- contacts
   _rec(s, peer) {
     let m = this.contacts[s];
     if (!m) m = this.contacts[s] = new Map();
     let r = m.get(peer);
-    if (!r) { r = { t: -Infinity, d1: 0, d2: 0, hasD: false, ch: CH.WHISPER, off: 0, syncAt: -999, sd1: 0, sd2: 0, hasSd: false, certU: -1e9, certP: -1e9 }; m.set(peer, r); }
+    if (!r) { r = { t: -Infinity, d1: 0, d2: 0, hasD: false, ch: CH.WHISPER, off: 0, syncAt: -999, sd1: 0, sd2: 0, hasSd: false, certU: -1e9, kids: null }; m.set(peer, r); }
     return r;
   }
   _peek(s, peer) { const m = this.contacts[s]; return m ? m.get(peer) : undefined; }
+
+  // Sync's peerCerts (fb309e0): the certs a peer demonstrably holds (it relayed the cert or an envelope signed
+  // by it, its Bloom summary contains one, or we sent it), at most 256 per peer, per session.
+  _notePeerCert(rec, author) {
+    let k = rec.kids;
+    if (!k) k = rec.kids = new Set();
+    if (k.has(author)) return;
+    if (k.size >= 256) k.clear();
+    k.add(author);
+  }
+  _peerHasCert(rec, author) { return !!rec && !!rec.kids && rec.kids.has(author); }
 
   _guildStat(g) { return this.guildStat[g] || (this.guildStat[g] = new ChanStat()); }
   _chanStat(p, chan) {
@@ -322,7 +336,11 @@ class AbstractEngine {
     const w = this.world;
     const push = (chan, to, ttl) => {
       const rec = to >= 0 ? this._rec(s, to) : null;
-      if (this._certMemo(s, chan, rec, ttl, now)) { const k = this._certEntry(p); k.c = chan; k.to = to; this._enqueue(s, PRI_HIGH, k); }
+      // A unicast peer that demonstrably holds our cert gets none (fb309e0).
+      if (!(rec && this._peerHasCert(rec, p)) && this._certMemo(s, chan, rec, ttl, now)) {
+        const k = this._certEntry(p); k.c = chan; k.to = to; this._enqueue(s, PRI_HIGH, k);
+        if (rec) this._notePeerCert(rec, p);
+      }
       const e = this._envEntry(item); e.c = chan; e.to = to;
       this._enqueue(s, PRI_HIGH, e);
     };
@@ -402,13 +420,12 @@ class AbstractEngine {
     if (hasHint) { rec.sd1 = d1; rec.sd2 = d2; rec.hasSd = true; }
     const sl = this.slots[s];
     if (sl) sl.delete(peer);
-    if (now - rec.certP >= 1800) { rec.certP = now; this._toPeer(s, p, peer, this._certEntry(p), PRI_LOW); }
     const m = this.m, W = m.W, base = s * W;
     const snap = m.hold.slice(base, base + W);
     this.st.sSent++;
     return this._toPeer(s, p, peer, {
       tag: TAG.S, len: this.cal.S, kT: K_SYNC, kR: peer, snap,
-      d1: this.h1[s], d2: this.h2[s], cnt: this.envCount[s], n: this.envCount[s] + m.certs[s].size, at: now,
+      d1: this.h1[s], d2: this.h2[s], cnt: this.envCount[s], n: this.envCount[s], at: now,
     }, PRI_LOW);
   }
 
@@ -493,19 +510,19 @@ class AbstractEngine {
       }
       case TAG.W: {
         if (e.reqCert >= 0) {
-          if (this.m.hasCert(r, e.reqCert)) this._toPeer(rs, r, sp, this._certEntry(e.reqCert), PRI_LOW);
+          if (this.m.hasCert(r, e.reqCert)) { this._toPeer(rs, r, sp, this._certEntry(e.reqCert), PRI_LOW); this._notePeerCert(rec, e.reqCert); }
         } else if (this.m.has(r, e.reqItem)) {
-          this._toPeer(rs, r, sp, this._certEntry(this.m.items[e.reqItem].author), PRI_LOW);
-          this._toPeer(rs, r, sp, this._envEntry(e.reqItem), PRI_LOW);
+          this._sendEnvelopeTo(rs, r, sp, rec, e.reqItem, null, null);
         }
         return;
       }
       case TAG.K: {
         this._cancelEcho(rs, K_CERT, e.a, chan);
+        if (!rec) rec = this._peek(rs, sp);
+        if (rec) this._notePeerCert(rec, e.a);
         const newCert = this.m.gainCert(r, e.a, now);
         this.m.itemRx(3, newCert ? 1 : 0, e.len, chan);
         if (newCert) {
-          this._mixCert(rs, e.a);
           const pc = this.pendCert[rs];
           if (pc && pc.has(e.a)) {
             const list = pc.get(e.a);
@@ -519,6 +536,11 @@ class AbstractEngine {
         const item = e.item;
         this._cancelEcho(rs, K_ENV, item, chan);
         const author = this.m.items[item].author;
+        // Whoever relays an envelope holds the cert it was verified with. (A broadcast relayer is remembered
+        // only if we already have a unicast record for it: the abstract engine keeps no per-listener table of
+        // broadcast peers.)
+        if (!rec) rec = this._peek(rs, sp);
+        if (rec) this._notePeerCert(rec, author);
         if (!this.m.hasCert(r, author)) {
           let pc = this.pendCert[rs];
           if (!pc) pc = this.pendCert[rs] = new Map();
@@ -584,6 +606,7 @@ class AbstractEngine {
     const fp = Math.pow(1 - Math.exp(-3 * e.n / 1024), 3);   // k=3 hashes, 1024 bits
     const items = m.items;
     const cands = [];
+    let fpItems = null;
     for (let k = 0; k < W; k++) {
       let word = m.hold[base + k] & ~(k < snap.length ? snap[k] : 0);
       while (word) {
@@ -591,7 +614,7 @@ class AbstractEngine {
         word &= word - 1;
         const item = (k << 5) + b;
         if (m.itemCls[item] === 3) continue;                 // cert-tracking pseudo items
-        if (this._rnd(rs) < fp) { this.st.bloomFalsePositives++; continue; }
+        if (this._rnd(rs) < fp) { this.st.bloomFalsePositives++; (fpItems || (fpItems = [])).push(item); continue; }
         cands.push(item);
       }
     }
@@ -603,19 +626,35 @@ class AbstractEngine {
       cands.sort((a, b) => pr(b) - pr(a));
       cands.length = 24;
     }
-    const certsSeen = [];
-    const peerCerts = m.certs[ss];
-    for (const item of cands) {
-      const a = items[item].author;
-      if (!certsSeen.includes(a)) {
-        // The peer's Bloom was built when it queued the S: certs learned since are not in it.
-        const learned = peerCerts.get(a);
-        const peerHas = (learned !== undefined && learned <= e.at) || this._rnd(rs) < fp;
-        if (!peerHas) { certsSeen.push(a); this.st.sAnswerCerts++; this._toPeer(rs, r, sp, this._certEntry(a), PRI_LOW); }
-      }
-      this.st.sAnswerEnvs++;
-      this._toPeer(rs, r, sp, this._envEntry(item), PRI_LOW);
+    const rec = this._rec(rs, sp);
+    for (const item of cands) this._sendEnvelopeTo(rs, r, sp, rec, item, snap, fpItems);
+  }
+
+  // Sync's sendEnvelopeTo (fb309e0): the cert goes first only if the peer cannot be shown to hold it - it is
+  // the author, our memo says so, or its Bloom summary (`snap`, plus the items that hit as false positives)
+  // contains an envelope signed by that key.
+  _sendEnvelopeTo(rs, r, sp, rec, item, snap, fpItems) {
+    const a = this.m.items[item].author;
+    if (snap && !this._peerHasCert(rec, a) && this._bloomHasAuthor(rs, a, snap, fpItems)) this._notePeerCert(rec, a);
+    if (a !== sp && !this._peerHasCert(rec, a)) {
+      this.st.sAnswerCerts++;
+      this._toPeer(rs, r, sp, this._certEntry(a), PRI_LOW);
+      this._notePeerCert(rec, a);
     }
+    this.st.sAnswerEnvs++;
+    this._toPeer(rs, r, sp, this._envEntry(item), PRI_LOW);
+  }
+
+  _bloomHasAuthor(rs, author, snap, fpItems) {
+    const list = this.authorAll.get(author);
+    if (!list) return false;
+    const m = this.m, base = rs * m.W;
+    for (let k = 0; k < list.length; k++) {
+      const it = list[k], wi = it >>> 5, bit = 1 << (it & 31);
+      if ((m.hold[base + wi] & bit) && wi < snap.length && (snap[wi] & bit)) return true;
+    }
+    if (fpItems) for (const it of fpItems) if (this.m.items[it].author === author) return true;
+    return false;
   }
 
   // ------------------------------------------------------------------- tick
@@ -698,6 +737,9 @@ class AbstractEngine {
     this.itemRoot[item] = a.kind === 'R' ? target : -1;
     let list = this.authorItems.get(author);
     if (!list) { list = []; this.authorItems.set(author, list); }
+    let all = this.authorAll.get(author);
+    if (!all) { all = []; this.authorAll.set(author, all); }
+    all.push(item);
     list.push(item);
     if (!this.warnedCap && item > 1400) {
       this.warnedCap = true;
@@ -717,7 +759,7 @@ class AbstractEngine {
       for (let s = 0; s < this.n; s++) {
         const p = w.adPlayer[s];
         if (w.cold[p]) continue;
-        if (m.gainCert(p, author, -1)) this._mixCert(s, author);
+        m.gainCert(p, author, -1);
         if (p !== author && it.kind !== 'V') {
           const mine = this.authorItems.get(author);
           let held = 0;
@@ -753,7 +795,7 @@ class AbstractEngine {
     this.certGuild[s] = this.certGroup[s] = -1e9;
     this.dirtyAt[s] = NaN; this.lastDirtySent[s] = -999; this.lastProbe[s] = -999;
     const m = this.contacts[s];
-    if (m) for (const r of m.values()) { r.syncAt = -999; r.hasSd = false; r.certU = -1e9; r.certP = -1e9; }
+    if (m) for (const r of m.values()) { r.syncAt = -999; r.hasSd = false; r.certU = -1e9; r.kids = null; }
     this.nextGuild[s] = t + 4 + this._rnd(s) * 16;
     this.nextFriends[s] = t + 3 + this._rnd(s) * 10;
     this.nextGroup[s] = NaN;
