@@ -99,13 +99,32 @@ token bucket and retries, and every retry that is refused again counts as one
   else is the shipped Lua. The WoW shim is dynamic (guild / group / instance / combat / friend status
   from the world), each VM has its own seeded random stream, and stored / received items are observed
   by wrapping the addon's public tables, not by editing it.
-* **`--engine abstract`** re-implements the protocol state machine in
-  JavaScript: Trickle beacon timers and suppression, slotted sync election,
-  Bloom summary exchange (cooldowns, 24-item cap, false positives from filter
-  load, reciprocal summaries), cert memoisation, `W` requests, pending-cert
-  queue, dirty-bridge relay, friend/BNet beacons, per-author quota, and Wire's
-  queues, dedup keys, echo cancellation, chunking and token bucket. Frame sizes
-  come from `lib/calibration.json` (`--calibrate --fit`).
+* **`--engine abstract`** re-implements the protocol state machine of `Sync.lua`, `Store.lua` and
+  `Wire.lua` (ported up to 621840d) in JavaScript, struct-of-arrays so 10^5 clients fit in one process:
+  * Trickle beacon timers and suppression on GUILD and PARTY/RAID (no YELL transport); slotted
+    volunteer election with the crowd size taken from recent speakers or, if more, the known online
+    peers on the channel (600 s, at most 120); a lagging broadcast peer is answered by pulling the
+    next beacon forward instead of a sync.
+  * Store digest over envelopes only, additive (one item added or removed in O(1)); one version per
+    vote slot; per-author quota counting posts + replies; a negative cache (512 items, 1 h) that is
+    advertised in the Bloom summary.
+  * `S` as request (`Q`) or response (`A`): a `Q` is answered with what the requester lacks plus at
+    most one `A`, skipped when the requester's store is provably a subset of ours; an `A` is never
+    answered. At most 10 items / 14 wire frames per answered summary; Bloom false positives from the
+    filter load; Bloom sharding past 180 keys (up to 16 shards, per-peer shard cursor and walk).
+  * Per-peer request interval (25 s if the peer's digest moved, 90 s if not), requester-driven
+    follow-up when the responder hit its batch cap, deferred requests, stale-pair memo (2 tries per
+    shard per 300 s).
+  * Newcomer catch-up from at most 2 serving peers (120 s latch, 90 s lease, 6 s head start); a
+    unicast beacon from a newcomer is answered with a beacon; fresh unicast items are relayed once onto
+    GUILD with echo cancellation.
+  * Certs travel only where needed: per-peer memo of the certs a peer holds (256), a K with an
+    envelope only if the peer cannot be shown to hold the key, per-channel cert memo that hearing a K
+    or a pinning beacon also sets; no K at the S handshake.
+  * `W` requests, pending-cert queue, dirty-bridge relay, friend/BNet beacons, lonely-node probe, and
+    Wire's queues, dedup keys, echo cancellation, chunking and token bucket.
+
+  Frame sizes come from `lib/calibration.json` (`--calibrate --fit`).
 * **`--engine auto`** (default): `lua` up to `luaMaxAdopters` (400) clients, else `abstract`.
 
 ## CLI
@@ -122,6 +141,7 @@ node test/sim/run.js --profile quick|standard|full
   --cols a,b,c            table columns (--list-metrics)
   --calibrate [--fit]     lua vs abstract on the same scenario and seeds
   --calibrate-all         the whole standing calibration set in one command
+  --no-gate               with --calibrate(-all): report the calibration gate, exit 0 anyway
   --runtime R             Lua runtime for the lua engine: wasmoon (default) | fengari
   --probe                 idle traffic and cost of single events (--probe-gap S = horizon)
   --seeds N               repeat over seeds (calibrate, sweep, probe)
@@ -287,36 +307,59 @@ per-interval flows and the epidemic state becomes per-cluster coverage.
 `--calibrate-all` re-runs the whole standing set (seven scenarios) in one command and rewrites
 `test/sim/results/*.calibration.{md,json}` and `calibration-summary.md`; run it after every protocol change.
 
-Error of the abstract model relative to the real addon (negative = abstract is lower), all under the
-`forever` rules except `capital-rush` (`classic-yell`). Columns are `--list-metrics` names.
+**The gate.** `lib/calibration-gate.json` lists the gated metrics and their tolerance. A gated metric passes
+when `|abstract - lua| <= max(rel * |lua|, k * sd, abs)`, where `sd` is the addon's own standard deviation
+across the seeds of that run (so a metric the addon itself cannot reproduce is not held to a tighter bound
+than its noise). Gated: convergence of posts, replies, votes and certs; cold catch-up p50; client TX and RX
+mean and p99; the frame rates `B/s`, `S/s`, `W/s`, `K/s` and `E/s` (every envelope frame: P + R + V + D);
+redundancy (`amp.deliv/needed`); throttle results. Per-scenario overrides go under `scenarios`. Both commands
+print a `tolerance` and `gate` column, a pass summary naming every metric that is out, and exit with code 1
+if any is; `--no-gate` reports without failing. Re-run with more seeds before tightening a tolerance.
 
-| scenario | AzNet clients | sim s | seeds | rules | Lua wall s | abstract wall s | srv.deliv/s | tx.avg | tx.p99 | msg60.p99 | wtargets.p99 | WHISPER/s | GUILD/s | S/s | amp.deliv/needed | amp.dup | bytes/content | conv.posts | conv.votes | post.t90.p50 | cold.p50 | throttled |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| tiny-friends | 8 | 600 | 3 | forever | 0.2 | 0.01 | -1.7% | -2.1% | -4.7% | +4.1% | +0.0% | -1.2% | – | -3.5% | -0.8% | -3.1% | -1.7% | +0.0% | +0.0% | +121.4% | – | n/a |
-| single-guild | 60 | 600 | 3 | forever | 4.6 | 0.05 | -0.3% | +1.0% | +6.7% | -7.9% | +13.6% | -0.4% | -0.4% | +1.5% | -0.7% | -1.6% | +0.4% | +0.0% | +0.0% | +0.0% | -15.8% | +117.0% |
-| bnet-bridge | 120 | 900 | 3 | forever | 13.6 | 0.08 | +0.1% | +4.7% | +41.6% | +7.5% | +16.3% | +4.3% | -1.3% | +4.1% | +2.8% | +12.8% | +3.4% | +0.2% | +0.1% | -2.3% | – | +1.2% |
-| backlog-catchup | 150 | 900 | 3 | forever | 52.1 | 0.19 | +4.3% | +6.7% | +1.4% | +13.5% | -2.4% | +9.8% | -1.6% | +0.4% | +11.7% | +10.0% | +8.2% | +0.0% | +0.0% | -2.6% | +39.1% | +11.9% |
-| capital-rush | 180 | 600 | 2 | classic-yell | 28.8 | 0.15 | +6.5% | +9.0% | +33.1% | +6.6% | -18.5% | +9.8% | +5.8% | +15.1% | -1.2% | +0.7% | +8.1% | +1.3% | +2.3% | -21.9% | +22.1% | -74.9% |
-| raid-night | 192 | 900 | 2 | forever | 51.8 | 0.26 | -0.6% | -0.4% | -1.1% | -0.4% | +3.3% | +0.3% | -0.7% | +4.1% | -1.6% | -0.5% | -0.9% | -0.0% | -0.3% | +19.4% | – | -3.8% |
-| launch-day-390 | 390 | 600 | 2 | forever | 57.7 | 0.21 | -16.9% | -24.6% | -32.8% | -20.8% | -20.9% | -28.7% | -11.6% | -21.4% | -17.7% | -27.0% | -22.0% | +0.0% | -0.5% | -0.9% | +33.9% | -10.2% |
+Frame sizes were refitted against the current addon (`--calibrate --fit` on launch-day-390: S is 200 B).
 
-How to read this:
+Result at the current addon (621840d, `forever` rules except `capital-rush` = `classic-yell`; error of the
+abstract model relative to the real addon, negative = abstract lower):
 
-* **Server deliveries and mean client TX** are within 9% for the six scenarios up to 192 clients; the
-  other traffic and amplification figures there are mostly within 15%. Tails are looser: p99 client TX
-  and p99 whisper targets are off by up to 42%.
-* **The 390-client cold start is 17-29% low** on traffic (deliveries -17%, mean client TX -25%, whispers
-  -29%, Bloom summaries -21%). Most `S` frames are reciprocal replies to another `S`, so that loop
-  amplifies any small bias. Expect the abstract model to *under*-state whisper-driven load in dense,
-  churning meshes and treat its large-scale traffic numbers as a floor, not a ceiling.
-* **Convergence**: final coverage is within 3 percentage points everywhere.
-* **Latency**: use for trends only. Sub-second medians make some relative errors meaningless
-  (the +121% for tiny-friends is on a sub-second value); cold-join catch-up is off by up to 39%.
-* **Throttle results** agree within about 12% in bnet-bridge, backlog-catchup, raid-night and launch-day;
-  in single-guild and capital-rush the count is dominated by seed-to-seed noise in the real addon (see
-  the per-scenario files), so treat it as an order of magnitude.
-* `lua sd across seeds` in the per-scenario files is the addon's own run-to-run spread, which for
-  several metrics is as large as the model error.
+| scenario | gate | passed | conv.posts | conv.replies | conv.votes | conv.certs | tx.avg | tx.p99 | rx.avg | rx.p99 | B/s | S/s | W/s | K/s | E/s | amp.deliv/needed | throttled | cold.p50 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| tiny-friends | PASS | 15/15 | +0.0% | +0.0% | +0.0% | +0.0% | +2.7% | +7.1% | +3.4% | +14.1% | +4.3% | +4.2% | +0.0% | +2.6% | +3.1% | +3.4% | n/a | – |
+| single-guild | PASS | 16/16 | +0.0% | +0.0% | +0.0% | +0.0% | -1.2% | +21.3% | +0.0% | +6.0% | +3.2% | -4.4% | +0.0% | -1.0% | -0.1% | -0.8% | +53.7% | +3.8% |
+| bnet-bridge | PASS | 14/14 | +0.0% | +0.0% | +0.0% | +0.0% | -7.3% | -0.9% | -12.3% | -13.7% | -4.3% | -7.9% | +3.1% | -2.4% | -11.8% | -9.0% | – | – |
+| backlog-catchup | PASS | 16/16 | +0.0% | +0.0% | -0.0% | -0.0% | -4.8% | +4.1% | -8.8% | -4.2% | -12.2% | -8.7% | -19.9% | +3.2% | -11.3% | -6.5% | +16.6% | +1.8% |
+| capital-rush | FAIL | 14/16 | -1.6% | **-5.1% FAIL** | -2.5% | -2.5% | -10.5% | -11.6% | -14.8% | -14.7% | **-15.8% FAIL** | -15.0% | +32.5% | -10.9% | -13.7% | -4.9% | -15.4% | -33.0% |
+| raid-night | FAIL | 14/15 | +0.0% | +0.0% | +0.0% | +0.0% | -0.6% | -4.6% | -17.0% | -10.2% | -14.4% | -1.7% | -93.2% | +2.0% | -16.5% | **-13.2% FAIL** | -20.6% | – |
+| launch-day-390 | FAIL | 14/16 | -1.0% | -1.7% | **-2.8% FAIL** | **-2.6% FAIL** | -7.9% | -7.0% | -8.7% | -8.1% | -2.0% | -9.9% | -52.1% | -5.5% | -12.7% | -5.3% | -2.3% | -35.0% |
+
+103 of 108 checks pass. What the five misses are:
+
+* **raid-night redundancy (and most of the GUILD / envelope deficit everywhere) is a Lua 5.3/5.4 artefact of
+  the reference engine, not a model error.** `Wire.DecodeEnvelope` returns `ts` as a float
+  (`A.DecodeInt` accumulates in `0.0`), and Sync's E handler hashes it into `Store.MakeEnvId` unfloored. On
+  Lua 5.1 (the game) `tostring(1234.0)` is `"1234"`; on wasmoon (5.4) and fengari (5.3) it is `"1234.0"`, so
+  for posts, replies and deletes neither `Wire.CancelEcho` nor the guild-relay cancel ever matches: in
+  raid-night every post and reply went out about twice on GUILD (107 duplicate same-guild relays against 4).
+  The abstract engine models the game. With a scratch copy of the addon that floors that one `ts`
+  (`--addon-dir`), raid-night passes 15/15 (redundancy -1.1%, GUILD/s -4.7%) and the set passes 104/108.
+* **launch-day-390 vote / cert convergence (-3 to -4%) and capital-rush reply convergence (-5%)** stay out
+  with the fixed reference too, as does launch-day's `W/s` (-51%, a small absolute rate). In the dense
+  cold-start scenarios the model also sends about 10% less overall while catching cold joiners up faster
+  (cold p50 -35 to -44%, inside the addon's seed noise). No cause is confirmed yet; candidates are the
+  shared per-channel view of broadcast peers and the missing per-listener peer table (see the
+  simplifications), and the Lua engine keeping a VM's session state across a relog. Treat abstract
+  convergence in cold-start crowds as a few points optimistic-to-low and its traffic there as a floor.
+* **capital-rush B/s (-16%)**: same cold-start traffic deficit; the addon's seed spread there is tiny
+  (sd 0.19), so the 15% bound decides.
+
+Other things to know when reading the per-scenario files:
+
+* Mean client TX is within 11% everywhere; p99 tails are looser (up to +21% in single-guild, where the p99
+  is one or two clients).
+* **Latency**: use for trends only; sub-second medians make relative errors meaningless (tiny-friends
+  `post.t90.p50` +104% is on a sub-second value).
+* **Throttle results** are dominated by the addon's own seed-to-seed noise in the small scenarios.
+* `lua sd across seeds` is the addon's own run-to-run spread, which for several metrics is as large as the
+  model error.
 
 ## Measured results under the `forever` rules
 
@@ -462,6 +505,12 @@ Real-Lua cost grows with traffic as well as VM count (every delivered frame is a
 
 **Largest run made**: `large-realm --players 100000 --adoption 1 --duration 600` (abstract engine, `forever` rules): 100,000 protocol nodes, 55,105 online on average, 59.3 million frames sent, **574.11 s wall**, 9,673 MB RSS (needs `node --max-old-space-size=24000`). Nothing larger was attempted.
 
+**Abstract engine before / after the port to the current protocol** (`large-realm --engine abstract
+--players 100000`, 20,000 clients, 900 s; the two versions run alternately three times on the same, busy
+machine): 43.1 / 47.5 / 44.9 s run wall (CPU ~46 s, RSS ~1,020 MB) before, 28.1 / 26.7 / 33.0 s (CPU ~29 s,
+RSS ~885 MB) after. The extra per-peer state costs less than the traffic the current protocol no longer
+sends (about half the deliveries). The figures in the table above predate the port.
+
 Abstract-engine cost grows faster than linearly in clients because guild broadcasts fan out; memory is
 the limit at 100% adoption, where every client's low-priority queue backs up behind the token bucket.
 
@@ -495,18 +544,35 @@ Full-fidelity engine
 
 Abstract engine
 * A listener's view of who spoke on a broadcast channel is kept per channel and
-  corrected for the listener's login or arrival time, not kept per listener.
-* Bloom false positives are drawn from the analytic rate for the filter load.
-* Retention priority (which 24 items go first) ignores trust and vote score.
-* A vote change is modelled as a new vote item rather than an in-place replace.
-* `MAX_ENVS` eviction / GC / TTL, the inbound flood limit and mute lists are
-  not modelled (a warning is printed past 1,400 items in play).
+  corrected for the listener's login time, not kept per listener. The same
+  shared tracker stands in for Sync's peer table when counting known online
+  peers on a channel (crowd size) and for "heard this cert / pinning beacon on
+  this channel" (the per-channel cert memo).
+* Per-peer state (digest, count, cert memo, follow-ups, shard cursor) exists
+  only for peers this node has had unicast contact with, or that it syncs
+  with; a relay heard only on a broadcast channel is not remembered as holding
+  the cert it used. Without such a record the last digest / count the peer
+  announced anywhere is used.
+* The peer table is not capped at `MAX_PEERS` (120) rows and peers are not
+  evicted; only the known-peer crowd count is capped at 120.
+* Bloom false positives are drawn from the analytic rate for the filter load;
+  the shard of an item comes from a fixed hash, not SHA-256(id:ts).
+* Retention priority (which items go first in a batch) ignores trust and vote score.
+* A vote change is a new metrics item (the new version), so `conv.votes` counts
+  it separately; the store keeps one version per slot as the addon does. (The
+  Lua engine reports a changed vote under the old item.)
+* Mutes are not modelled (since 2ee446c the addon serves muted authors anyway,
+  so nothing on the wire depends on them).
+* `MAX_ENVS` eviction / GC / TTL, the inbound flood limit, cert eviction
+  (`MAX_CERTS`), refused / shadowed certs (`REJECT_KEYS`) and timestamp-window
+  refusals are not modelled (a warning is printed past 1,400 items in play).
+* `/aznet sync` (`SyncNow`, forced requests) is not modelled.
 * Frame sizes come from a fitted linear model, not real text.
 
 ## Regenerating the checked-in results and demo traces
 
 ```
-node test/sim/run.js --calibrate-all --out test/sim/results          # every calibration scenario, ~4 min
+node test/sim/run.js --calibrate-all --out test/sim/results          # every calibration scenario + gate, ~3 min
 node test/sim/run.js --profile quick --out test/sim/results
 node test/sim/run.js --profile standard --out test/sim/results
 node test/sim/run.js -s large-realm --sweep players=1000,3000,10000,30000,100000 --out test/sim/results
