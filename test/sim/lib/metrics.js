@@ -285,7 +285,8 @@ class Metrics {
     this.chanFrames[chan]++; this.chanBytes[chan] += bytes;
     this.tagFrames[tag]++; this.tagBytes[tag] += bytes;
     this.ivTxBytes += bytes; this.ivTxFrames++;
-    if (bytes > 255) this.framesOver255++;
+    // H4 is SendAddonMessage's limit; Battle.net game data is bound by the addon's own cap instead
+    if (chan !== CH.BNET && bytes > 255) this.framesOver255++;
     if (s % this.winEvery === 0) {
       const k = s / this.winEvery;
       this.winMsgs[k]++; this.winBytes[k] += bytes;
