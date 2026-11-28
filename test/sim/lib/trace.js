@@ -167,6 +167,8 @@ class Trace {
     this.nextCov += this.sampleEvery;
     this.covT.push(r2(t));
     for (const f of this.featured) {
+      // Posts published after earlier samples: pad with empty rows so every post has one row per covT entry.
+      while (f.cov.length < this.covT.length - 1) f.cov.push(new Uint8Array(this.clusters.length));
       const row = new Uint8Array(this.clusters.length);
       for (let c = 0; c < row.length; c++) row[c] = Math.min(255, Math.round(255 * f.held[c] / Math.max(1, this.clusters[c].size)));
       f.cov.push(row);

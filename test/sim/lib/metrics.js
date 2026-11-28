@@ -310,6 +310,9 @@ class Metrics {
     } else wh.unreachable++;
   }
 
+  // BNSendGameData to a friend who just went offline fails at the API: nothing leaves the client.
+  bnetRefused() { this.whispers.bnetToOffline++; }
+
   // Call once per engine step.
   clock(t, engine) {
     const sec = Math.floor(t);

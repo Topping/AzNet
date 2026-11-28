@@ -48,6 +48,7 @@ const DEFAULTS = {
     hubShare: 0.45,                              // probability that a move ends in a capital hub
     dwellHubSec: 300, dwellWorldSec: 120,
     transitShare: 0.25, transitDwellSec: [3, 15], // passers-by: in range for seconds
+    cellCap: 150,                                // players per yell-range cell before the realm "layers" it
     yellCrossFaction: false,
   },
 

@@ -19,5 +19,10 @@ window.AZNET_DEMOS = [
     "name": "medium-realm-5k",
     "file": "medium-realm-5k.trace.js",
     "label": "Medium · 5,000 players, 2,000 AzNet clients (abstract)"
+  },
+  {
+    "name": "large-realm-100k",
+    "file": "large-realm-100k.trace.js",
+    "label": "Large · 100,000 players, aggregated by guild (abstract)"
   }
 ];

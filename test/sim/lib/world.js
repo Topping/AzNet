@@ -163,15 +163,28 @@ class World {
     this.hubSamplers = []; // [r][f] -> { ids, sampler }
     this.worldSamplers = [];
     let zoneId = 0;
+    // Layering: WoW shards crowded areas, and yell range only ever covers a bounded crowd. If the
+    // busiest cell would hold more than cellCap players, the cell set is replicated into layers.
+    const hubTime = W.hubShare * W.dwellHubSec / Math.max(1e-9, W.hubShare * W.dwellHubSec + (1 - W.hubShare) * W.dwellWorldSec);
+    let hubW = 0, hubTop = 0;
+    for (let h = 0; h < W.hubsPerFaction; h++) for (let c = 0; c < W.hubCells; c++) { const v = Math.pow(h + 1, -1.5) * Math.pow(c + 1, -1.2); hubW += v; hubTop = Math.max(hubTop, v); }
+    let zoneW = 0;
+    for (let z = 0; z < W.zones; z++) zoneW += Math.pow(z + 1, -1.0) * W.cellsPerZone;
+    const cap = W.cellCap > 0 ? W.cellCap : Infinity;
+    this.layers = [];
     for (let r = 0; r < R; r++) {
       const hs = [];
+      const realmOnline = (pools[r][0].length + pools[r][1].length) * sc.sessions.initialOnline;
+      const worldLayers = Math.max(1, Math.ceil(realmOnline * (1 - hubTime) / Math.max(1e-9, zoneW) / cap));
       for (let f = 0; f < 2; f++) {
         const ids = [], w = [];
+        const hubLayers = Math.max(1, Math.ceil(pools[r][f].length * sc.sessions.initialOnline * hubTime * hubTop / Math.max(1e-9, hubW) / cap));
+        this.layers.push(hubLayers);
         for (let h = 0; h < W.hubsPerFaction; h++) {
-          for (let c = 0; c < W.hubCells; c++) {
+          for (let c = 0; c < W.hubCells * hubLayers; c++) {
             ids.push(this.cells.length);
             // First capital dominates; inside a capital the first cell (AH) dominates.
-            w.push(Math.pow(h + 1, -1.5) * Math.pow(c + 1, -1.2));
+            w.push(Math.pow(h + 1, -1.5) * Math.pow((c % W.hubCells) + 1, -1.2));
             this.cells.push({ realm: r, faction: f, zone: zoneId, hub: 1 });
           }
           zoneId++;
@@ -181,7 +194,7 @@ class World {
       this.hubSamplers.push(hs);
       const ids = [], w = [];
       for (let z = 0; z < W.zones; z++) {
-        for (let c = 0; c < W.cellsPerZone; c++) {
+        for (let c = 0; c < W.cellsPerZone * worldLayers; c++) {
           ids.push(this.cells.length);
           w.push(Math.pow(z + 1, -1.0));
           this.cells.push({ realm: r, faction: -1, zone: zoneId, hub: 0 });
@@ -328,6 +341,16 @@ class World {
       this.nextSess[i] = at;
       this.heap.push(at, EV_SESS, i);
     }
+    // History cannot have been written by someone who has not installed yet: hand a cold joiner's
+    // seeded post to the next candidate author and drop their seeded votes.
+    this.preseed = this.preseed.filter((p) => {
+      if (!this.cold[p.author]) return true;
+      if (p.kind !== 'P') return false;
+      const alt = Array.from(p.cands).find(c => !this.cold[c]);
+      if (alt === undefined) return false;
+      p.author = alt;
+      return true;
+    });
     for (const p of this.preseed) p.item = -1;
     if (this.hooks.preseed) this.hooks.preseed(this.preseed);
     const f0 = this._onlineTarget(0);

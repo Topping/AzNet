@@ -352,21 +352,23 @@ function drawGraph(now, t) {
       }
       x[i] += (tx - x[i]) * ease; y[i] += (ty - y[i]) * ease;
     }
+    // In the world layout, players inside a dungeon or raid instance are not on the map.
+    const world = mix > 0.5;
+    const shown = (i) => !world || T.cell[i] >= 0;
     // party / raid hulls
     for (const g of T.groups.values()) {
       let cx = 0, cy = 0, k = 0;
-      for (const p of g.members) { cx += x[p]; cy += y[p]; k++; }
+      for (const p of g.members) if (shown(p)) { cx += x[p]; cy += y[p]; k++; }
       if (k < 2) continue;
       cx /= k; cy /= k;
       ctx.strokeStyle = rgba(SERIES[g.raid ? 2 : 1], T.n > 600 ? 0.13 : 0.32); ctx.lineWidth = 1;
       ctx.beginPath();
-      for (const p of g.members) { ctx.moveTo(cx, cy); ctx.lineTo(x[p], y[p]); }
+      for (const p of g.members) if (shown(p)) { ctx.moveTo(cx, cy); ctx.lineTo(x[p], y[p]); }
       ctx.stroke();
     }
-    const world = mix > 0.5;
     const pass = (color, test, rad, glow) => {
       ctx.fillStyle = color; ctx.beginPath();
-      for (let i = 0; i < n; i++) if (test(i)) {
+      for (let i = 0; i < n; i++) if (test(i) && shown(i)) {
         if (rad < 2.2) ctx.rect(x[i] - rad, y[i] - rad, rad * 2, rad * 2);
         else { ctx.moveTo(x[i] + rad, y[i]); ctx.arc(x[i], y[i], rad, 0, 6.2832); }
       }
@@ -379,16 +381,16 @@ function drawGraph(now, t) {
     pass(COL.online, i => T.adopter[i] && T.online[i] && !(arr[i] <= t), R);
     pass(COL.has, i => T.online[i] && arr[i] <= t, R, n < 1500 ? 6 : 0);
     // arrival flash
-    const win = Math.max(1.2, view.speed * 0.5);
+    const win = Math.max(1.2, view.speed * 0.22);
     ctx.fillStyle = COL.flash; ctx.beginPath();
-    for (let i = 0; i < n; i++) { const a = t - arr[i]; if (a >= 0 && a < win) { const rr = R * (1.2 + 1.6 * (1 - a / win)); ctx.moveTo(x[i] + rr, y[i]); ctx.arc(x[i], y[i], rr, 0, 6.2832); } }
-    ctx.globalAlpha = 0.85; ctx.fill(); ctx.globalAlpha = 1;
+    for (let i = 0; i < n; i++) { const a = t - arr[i]; if (a >= 0 && a < win && shown(i)) { const rr = R * (1.05 + 0.9 * (1 - a / win)); ctx.moveTo(x[i] + rr, y[i]); ctx.arc(x[i], y[i], rr, 0, 6.2832); } }
+    ctx.globalAlpha = 0.8; ctx.fill(); ctx.globalAlpha = 1;
     // combat / group ring for grouped players
     ctx.strokeStyle = rgba(SERIES[1], 0.7); ctx.lineWidth = 1; ctx.beginPath();
-    for (const g of T.groups.values()) if (!g.raid) for (const p of g.members) { ctx.moveTo(x[p] + R + 1.5, y[p]); ctx.arc(x[p], y[p], R + 1.5, 0, 6.2832); }
+    for (const g of T.groups.values()) if (!g.raid) for (const p of g.members) if (shown(p)) { ctx.moveTo(x[p] + R + 1.5, y[p]); ctx.arc(x[p], y[p], R + 1.5, 0, 6.2832); }
     ctx.stroke();
     ctx.strokeStyle = rgba(SERIES[2], 0.8); ctx.beginPath();
-    for (const g of T.groups.values()) if (g.raid) for (const p of g.members) { ctx.moveTo(x[p] + R + 1.5, y[p]); ctx.arc(x[p], y[p], R + 1.5, 0, 6.2832); }
+    for (const g of T.groups.values()) if (g.raid) for (const p of g.members) if (shown(p)) { ctx.moveTo(x[p] + R + 1.5, y[p]); ctx.arc(x[p], y[p], R + 1.5, 0, 6.2832); }
     ctx.stroke();
   } else {
     // cluster mode: coverage of the followed post per cluster, interpolated between samples
@@ -433,7 +435,7 @@ function drawGraph(now, t) {
   }
   for (let i = rings.length - 1; i >= 0; i--) {
     const r = rings[i], a = (now - r.born) / r.life;
-    if (a >= 1) { rings.splice(i, 1); continue; }
+    if (a >= 1 || a < 0) { rings.splice(i, 1); continue; }
     ctx.strokeStyle = rgba(SERIES[r.col], 0.6 * (1 - a)); ctx.lineWidth = 1.5;
     ctx.beginPath(); ctx.arc(r.x, r.y, (r.r0 || 2) + (r.r1 - (r.r0 || 2)) * a, 0, 6.2832); ctx.stroke();
   }
@@ -644,9 +646,13 @@ function drawEmpty() {
 
 // -------------------------------------------------------------------- loop
 let lastNow = performance.now(), lastT = 0, fpsAcc = 0, fpsN = 0;
-function frame(now) {
+// One monotonic animation clock shared by the browser's frames and window.__step.
+let vnow = 0, lastReal = performance.now();
+function frame(real) {
   requestAnimationFrame(frame);
-  render(now, Math.min(0.1, (now - lastNow) / 1000));
+  const d = Math.max(0, Math.min(100, real - lastReal)); lastReal = real;
+  vnow += d;
+  render(vnow, d / 1000);
 }
 function render(now, dt) {
   lastNow = now;
@@ -771,8 +777,7 @@ if (first >= 0) {
 }
 window.__view = view;
 // Deterministic stepping for tests and frame-by-frame export: advance wall time by ms and draw once.
-let fakeNow = 0;
-window.__step = (ms) => { const t0 = performance.now(); fakeNow = Math.max(fakeNow, lastNow) + ms; render(fakeNow, ms / 1000); return performance.now() - t0; };
+window.__step = (ms) => { const t0 = performance.now(); vnow += ms; render(vnow, ms / 1000); return performance.now() - t0; };
 requestAnimationFrame(frame);
 })();
 </script>

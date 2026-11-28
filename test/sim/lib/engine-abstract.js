@@ -116,13 +116,16 @@ class AbstractEngine {
     for (let i = 0; i < world.N; i++) this.nameLen[i] = `P${i}-Realm${world.realm[i]}`.length;
     this.itemLen = [];              // wire payload length of envelope items
     this.itemRoot = [];             // for replies: root post item
+    this.authorItems = new Map();   // author player -> item indexes (Store's per-author quota)
+    this.QUOTA_UNVERIFIED = 20; this.QUOTA_VERIFIED = 80;
     this.guildStat = new Array(world.guilds.length).fill(null);
     this.cellStat = new Map();
     this.ticksEvery = Math.max(1, Math.round(2.0 / sc.step));
     this.buckets = Array.from({ length: this.ticksEvery }, () => []);
     this.bucketOf = new Int32Array(n).fill(-1); this.bucketPos = new Int32Array(n);
     this.stepIdx = 0;
-    this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, bloomFalsePositives: 0, dropped: 0 };
+    this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, bloomFalsePositives: 0, dropped: 0,
+      sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sReciprocalTried: 0, sReciprocalSent: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
     for (let s = 0; s < n; s++) this._mixCert(s, world.adPlayer[s]);
     this.warnedCap = false;
   }
@@ -164,7 +167,7 @@ class AbstractEngine {
   _crowd(s, p, chan, now) {
     const st = this._chanStat(p, chan);
     if (!st) return 1;
-    const since = chan === CH.YELL ? now - 300 : Math.max(now - 300, this.world.loginAt[p]);
+    const since = Math.max(now - 300, chan === CH.YELL ? this.world.cellAt[p] : this.world.loginAt[p]);
     let c = st.count(since, now);
     if (st.heard(s, since, now)) c--;
     return Math.max(1, c);
@@ -274,7 +277,7 @@ class AbstractEngine {
     }
     if (e.c === CH.BNET) {
       const dest = e.to;
-      if (!w.online[dest]) { m.unicast(now, p, CH.BNET, tag, flen, dest, 1); return false; }
+      if (!w.online[dest]) { m.bnetRefused(); return false; }
       const status = w.adopter[dest] ? 0 : 2;
       m.unicast(now, p, CH.BNET, tag, flen, dest, status);
       if (status === 0 && last) this.pend.push({ e, s, to: dest, aud: null, st: null });
@@ -371,7 +374,14 @@ class AbstractEngine {
     return out;
   }
 
-  _sendSyncSummary(s, p, peer, d1, d2, hasHint, now) {
+  _sendSyncSummary(s, p, peer, d1, d2, hasHint, now, cause) {
+    const ok = this._sendSyncSummary0(s, p, peer, d1, d2, hasHint, now);
+    this.st[cause + 'Tried']++;
+    if (ok) this.st[cause + 'Sent']++;
+    return ok;
+  }
+
+  _sendSyncSummary0(s, p, peer, d1, d2, hasHint, now) {
     const rec = this._rec(s, peer);
     const differs = hasHint && !(rec.hasSd && rec.sd1 === d1 && rec.sd2 === d2);
     if (now - rec.syncAt < (differs ? 6.0 : this.COOL)) { this.st.sSkippedCooldown++; return false; }
@@ -444,10 +454,12 @@ class AbstractEngine {
           this._suppress(rs, chan, now);
           return;
         }
-        if (unicast) { this._sendSyncSummary(rs, r, sp, e.d1, e.d2, true, now); return; }
+        if (unicast) { this._sendSyncSummary(rs, r, sp, e.d1, e.d2, true, now, 'sBeacon'); return; }
         this._suppress(rs, chan, now - this.BY * 0.5);
         let crowd = crowdBase;
-        if (chan !== CH.YELL && this.world.loginAt[r] > now - 300) crowd = f.st.count(this.world.loginAt[r], now);
+        // A listener only knows the senders it has heard itself: since login, or since it walked into range.
+        const since = chan === CH.YELL ? this.world.cellAt[r] : this.world.loginAt[r];
+        if (since > now - 300) crowd = f.st.count(since, now);
         if (f.st.heard(rs, now - 300, now)) crowd--;
         if (crowd < 1) crowd = 1;
         const target = this.envCount[rs] >= e.cnt ? 2.2 : 1.2;
@@ -465,7 +477,7 @@ class AbstractEngine {
         if (sl) sl.delete(sp);
         if (e.d1 === this.h1[rs] && e.d2 === this.h2[rs]) return;
         this._answerSummary(rs, r, sp, ss, e, now);
-        this._sendSyncSummary(rs, r, sp, e.d1, e.d2, true, now);
+        this._sendSyncSummary(rs, r, sp, e.d1, e.d2, true, now, 'sReciprocal');
         return;
       }
       case TAG.W: {
@@ -485,7 +497,7 @@ class AbstractEngine {
           if (pc && pc.has(e.a)) {
             const list = pc.get(e.a);
             pc.delete(e.a);
-            for (const item of list) this._store(rs, r, item, chan, now);
+            for (const item of list) this._store(rs, r, item, chan, now, sp);
           }
         }
         return;
@@ -505,7 +517,7 @@ class AbstractEngine {
           return;
         }
         if (this.m.has(r, item)) { this.st.duplicate++; return; }
-        this._store(rs, r, item, chan, now);
+        this._store(rs, r, item, chan, now, sp);
         const root = this.itemRoot[item];
         if (root >= 0 && !this.m.has(r, root)) {
           this._toPeer(rs, r, sp, { tag: TAG.W, len: this.cal.W + 2, reqCert: -1, reqItem: root }, PRI_NORMAL);
@@ -514,8 +526,30 @@ class AbstractEngine {
     }
   }
 
+  // Store's per-author quota: a node keeps at most 20 envelopes' worth of posts/replies from an author
+  // it has never heard directly (80 once the key is direct-verified). Votes are always accepted.
+  _overQuota(r, rs, item, sp) {
+    const it = this.m.items[item];
+    if (it.kind === 'V') return false;
+    const list = this.authorItems.get(it.author);
+    if (!list || list.length <= this.QUOTA_UNVERIFIED) return false;
+    let held = 0;
+    for (let k = 0; k < list.length; k++) if (this.m.has(r, list[k])) held++;
+    if (held < this.QUOTA_UNVERIFIED) return false;
+    return held >= (this._direct(r, rs, it.author, sp) ? this.QUOTA_VERIFIED : this.QUOTA_UNVERIFIED);
+  }
+  _direct(r, rs, author, sp) {
+    if (author === r || author === sp) return true;
+    const rec = this._peek(rs, author);
+    if (rec && rec.t > -Infinity) return true;
+    const w = this.world, g = w.guild[r];
+    if (g >= 0 && w.guild[author] === g && this.guildStat[g] && this.guildStat[g].map.has(w.slot[author])) return true;
+    return false;
+  }
+
   // Store.IngestEnvelope success path + the dirty-bridge relay arming in Sync's E handler.
-  _store(rs, r, item, chan, now) {
+  _store(rs, r, item, chan, now, sp) {
+    if (this._overQuota(r, rs, item, sp)) { this.st.rejectedQuota++; return; }
     if (!this.m.gain(r, item, now)) { this.st.duplicate++; return; }
     this._mixItem(rs, item);
     this.envCount[rs]++;
@@ -546,6 +580,7 @@ class AbstractEngine {
         cands.push(item);
       }
     }
+    this.st.sAnswered++;
     if (!cands.length) return;
     if (cands.length > 24) {
       // retentionPriority without trust/score terms: kind bonus + timestamp, newest first.
@@ -561,8 +596,9 @@ class AbstractEngine {
         // The peer's Bloom was built when it queued the S: certs learned since are not in it.
         const learned = peerCerts.get(a);
         const peerHas = (learned !== undefined && learned <= e.at) || rng() < fp;
-        if (!peerHas) { certsSeen.push(a); this._toPeer(rs, r, sp, this._certEntry(a), PRI_LOW); }
+        if (!peerHas) { certsSeen.push(a); this.st.sAnswerCerts++; this._toPeer(rs, r, sp, this._certEntry(a), PRI_LOW); }
       }
+      this.st.sAnswerEnvs++;
       this._toPeer(rs, r, sp, this._envEntry(item), PRI_LOW);
     }
   }
@@ -584,7 +620,7 @@ class AbstractEngine {
         sl.delete(peer);
         const ps = w.slot[peer];
         if ((this.annD1[ps] !== this.h1[s] || this.annD2[ps] !== this.h2[s]) && fired < 2) {
-          if (this._sendSyncSummary(s, p, peer, slot.d1, slot.d2, true, now)) fired++;
+          if (this._sendSyncSummary(s, p, peer, slot.d1, slot.d2, true, now, 'sSlot')) fired++;
         }
       }
     }
@@ -651,6 +687,9 @@ class AbstractEngine {
     const item = this.m.newItem(a.kind, author, t);
     this.itemLen[item] = this._payloadLen(a, author);
     this.itemRoot[item] = a.kind === 'R' ? target : -1;
+    let list = this.authorItems.get(author);
+    if (!list) { list = []; this.authorItems.set(author, list); }
+    list.push(item);
     if (!this.warnedCap && item > 1400) {
       this.warnedCap = true;
       process.stderr.write('\n[abstract] warning: >1400 items in play; Store GC/eviction (MAX_ENVS=1500) is not modelled.\n');
@@ -670,6 +709,12 @@ class AbstractEngine {
         const p = w.adPlayer[s];
         if (w.cold[p]) continue;
         if (m.gainCert(p, author, -1)) this._mixCert(s, author);
+        if (p !== author && it.kind !== 'V') {
+          const mine = this.authorItems.get(author);
+          let held = 0;
+          for (let k = 0; k < mine.length; k++) if (m.has(p, mine[k])) held++;
+          if (held >= this.QUOTA_UNVERIFIED) continue;
+        }
         m.gain(p, item, -1);
         this._mixItem(s, item);
         this.envCount[s]++;

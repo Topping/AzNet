@@ -182,10 +182,44 @@ function __seed(kline, eline)
   A.Store.IngestEnvelope(A.Wire.DecodeEnvelope(eline), nil)
 end
 function __net(on) A.DB().cfg.enabled = on end
+-- Count Bloom-summary attempts by trigger (wraps public entry points only; addon code is untouched).
+__sc = { beacon = { 0, 0 }, slot = { 0, 0 }, reciprocal = { 0, 0 }, other = { 0, 0 } }
+do
+  local Y, W = A.Sync, A.Wire
+  local ctx = "other"
+  local origTick, origRecv, origSend = Y.Tick, W.ReceiveFrame, Y.SendSyncSummary
+  Y.Tick = function(...) local prev = ctx; ctx = "slot"; origTick(...); ctx = prev end
+  W.ReceiveFrame = function(prefix, text, chan, sender)
+    local prev = ctx
+    local c = type(text) == "string" and text:sub(1, 1) or ""
+    ctx = (c == "B" and "beacon") or (c == "S" and "reciprocal") or "other"
+    origRecv(prefix, text, chan, sender)
+    ctx = prev
+  end
+  Y.SendSyncSummary = function(target, hint)
+    local ok = origSend(target, hint)
+    local rec = __sc[ctx]
+    rec[1] = rec[1] + 1
+    if ok then rec[2] = rec[2] + 1 end
+    return ok
+  end
+end
+__ans = { 0, 0, 0 }   -- summaries answered, envelopes offered, certs offered
+do
+  local S = A.Store
+  local orig = S.MissingForBloom
+  S.MissingForBloom = function(bf, maxItems)
+    local out = orig(bf, maxItems)
+    __ans[1] = __ans[1] + 1
+    for i = 1, #out do if out[i].kind == "K" then __ans[3] = __ans[3] + 1 else __ans[2] = __ans[2] + 1 end end
+    return out
+  end
+end
 function __stats()
   local w, s = A.Wire.stats, A.Store.stats
   return table.concat({ w.framesSent, w.suppressedEcho, w.throttledOut, w.sendErrors, w.droppedInFlood,
-    s.accepted, s.duplicate, s.rejectedSig, A.Wire.QueueDepth() }, ",")
+    s.accepted, s.duplicate, s.rejectedSig, s.rejectedQuota, A.Wire.QueueDepth(),
+    __sc.beacon[1], __sc.beacon[2], __sc.slot[1], __sc.slot[2], __sc.reciprocal[1], __sc.reciprocal[2], __ans[1], __ans[2], __ans[3] }, ",")
 end
 `;
 
@@ -411,9 +445,9 @@ class LuaEngine {
     if (!w.online[i] || !(dest >= 0 && dest < w.N) || !w.bnetFriends[i].includes(dest)) return false;
     const bytes = Buffer.byteLength(text, 'utf8');
     const tag = LuaEngine.tagOf(text);
-    const status = !w.online[dest] ? 1 : (!w.adopter[dest] ? 2 : 0);
+    if (!w.online[dest]) { this.m.bnetRefused(); return false; }
+    const status = w.adopter[dest] ? 0 : 2;
     this.m.unicast(this.t, i, CH.BNET, tag, bytes, dest, status);
-    if (status === 1) return false;
     if (status === 0) this.pending.push({ dest, bnet: true, text, gid: 1000 + i });
     return true;
   }
@@ -514,7 +548,8 @@ class LuaEngine {
   }
 
   stats() {
-    const keys = ['framesSent', 'suppressedEcho', 'throttledOut', 'sendErrors', 'droppedInFlood', 'accepted', 'duplicate', 'rejectedSig', 'queueDepthAtEnd'];
+    const keys = ['framesSent', 'suppressedEcho', 'throttledOut', 'sendErrors', 'droppedInFlood', 'accepted', 'duplicate', 'rejectedSig', 'rejectedQuota', 'queueDepthAtEnd',
+      'sBeaconTried', 'sBeaconSent', 'sSlotTried', 'sSlotSent', 'sReciprocalTried', 'sReciprocalSent', 'sAnswered', 'sAnswerEnvs', 'sAnswerCerts'];
     const out = Object.fromEntries(keys.map(k => [k, 0]));
     for (const vm of this.vms) {
       if (!vm) continue;
