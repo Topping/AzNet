@@ -1,22 +1,30 @@
 'use strict';
 // Abstract engine: a compact JavaScript model of the AzNet protocol state
-// machine (Sync.lua + Wire.lua) with no Lua VMs, no strings and no crypto.
-// It keeps the mechanisms that decide traffic and convergence:
+// machine (Sync.lua + Store.lua + Wire.lua, ported up to 621840d) with no Lua
+// VMs, no strings and no crypto. It keeps the mechanisms that decide traffic
+// and convergence:
 //
-//   * per-channel Trickle beacon timers, suppression on matching digests
-//   * slotted probabilistic sync election on digest mismatch
-//   * S (Bloom summary) exchange incl. per-peer cooldowns, the 24-item cap,
-//     Bloom false positives as a function of filter load, reciprocal S
-//   * no YELL transport (the addon removed it: InvalidChatType on the target client)
-//   * envelope/cert push on publish, cert memoisation, W requests,
-//     pending-cert queue, dirty-bridge relay beacons, friend/BNet beacons
+//   * per-channel Trickle beacon timers on GUILD and PARTY/RAID, suppression on
+//     matching digests (no YELL transport: InvalidChatType on the target client)
+//   * slotted probabilistic sync election on digest mismatch, crowd size from
+//     recent speakers or known online peers; a lagging broadcast peer gets a
+//     beacon pulled forward instead
+//   * additive envelope-only digest, one version per vote slot, quota on posts +
+//     replies, negative cache advertised in the Bloom summary
+//   * S (Bloom summary) as request Q / response A, 10-item / 14-frame batches,
+//     Bloom false positives from the filter load, sharding past 180 keys,
+//     per-peer 25 s / 90 s interval, follow-ups, deferred requests, stale pairs
+//   * newcomer catch-up from at most 2 serving peers, beacon reply to a newcomer,
+//     echo-cancelled guild relay of fresh unicast items
+//   * certs only where needed (per-peer memo, Bloom proof, per-channel memo),
+//     W requests, pending-cert queue, dirty-bridge relay, friend/BNet beacons
 //   * Wire: 3 priority queues, dedup keys, echo cancellation, chunking,
 //     600 B/s token bucket, combat pause
 //
 // What it abstracts away (see README "Modelling simplifications"): frame bytes
 // come from a calibrated size model, a listener's view of broadcast peers is
 // kept per channel instead of per listener, retention priority ignores trust
-// and vote score, per-author quotas / GC / TTL are not modelled.
+// and vote score, GC / TTL / cert eviction are not modelled.
 //
 // State is struct-of-arrays indexed by adopter slot so 10^5 nodes fit in RAM.
 
