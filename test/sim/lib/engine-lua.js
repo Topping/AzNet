@@ -159,27 +159,35 @@ function __seed(kline, eline)
   A.Store.IngestEnvelope(A.Wire.DecodeEnvelope(eline), nil)
 end
 function __net(on) A.DB().cfg.enabled = on end
--- Count Bloom-summary attempts by trigger (wraps public entry points only; addon code is untouched).
-__sc = { beacon = { 0, 0 }, slot = { 0, 0 }, reciprocal = { 0, 0 }, other = { 0, 0 } }
+-- Count Bloom-summary attempts by trigger (wraps public entry points only; addon code is untouched). The trigger
+-- is the Sync.lua line that called Y.SendSyncSummary, mapped to a category by the engine (__SC_LINE, built by
+-- summaryCallers below), so the counts line up with the abstract engine's sBeacon / sSlot / ... counters.
+__SC_CATS = { "Beacon", "Slot", "FollowUp", "ShardWalk", "Deferred", "SyncNow", "Other" }
+__SC_LINE = __SC_LINE or {}
+__sc = {}
+for _, c in ipairs(__SC_CATS) do __sc[c] = { 0, 0 } end
+__sq = { QG = 0, QU = 0, AG = 0, AU = 0 }   -- new S summaries queued, by kind (Q / A) and GUILD / unicast
 do
   local Y, W = A.Sync, A.Wire
-  local ctx = "other"
-  local origTick, origRecv, origSend = Y.Tick, W.ReceiveFrame, Y.SendSyncSummary
-  Y.Tick = function(...) local prev = ctx; ctx = "slot"; origTick(...); ctx = prev end
-  W.ReceiveFrame = function(prefix, text, chan, sender)
-    local prev = ctx
-    local c = type(text) == "string" and text:sub(1, 1) or ""
-    ctx = (c == "B" and "beacon") or (c == "S" and "reciprocal") or "other"
-    origRecv(prefix, text, chan, sender)
-    ctx = prev
-  end
+  local origSend, origEnq = Y.SendSyncSummary, W.Enqueue
+  local getinfo = debug and debug.getinfo
   -- Pass every argument through and return every result: Sync.lua calls this with an opts table
   -- (followUp, force, shard walking), and dropping it changes the protocol under test.
   Y.SendSyncSummary = function(...)
+    local info = getinfo and getinfo(2, "Sl")
+    local cat = info and info.source == "@AzNet/Sync.lua" and __SC_LINE[info.currentline] or "Other"
     local r = table.pack(origSend(...))
-    local rec = __sc[ctx]
+    local rec = __sc[cat] or __sc.Other
     rec[1] = rec[1] + 1
     if r[1] then rec[2] = rec[2] + 1 end
+    return table.unpack(r, 1, r.n)
+  end
+  W.Enqueue = function(payload, chatType, ...)
+    local r = table.pack(origEnq(payload, chatType, ...))
+    if r[1] and r[2] ~= "already queued" and type(payload) == "string" and payload:sub(1, 2) == "S\\t" then
+      local k = payload:sub(3, 3) .. (chatType == "GUILD" and "G" or "U")
+      if __sq[k] then __sq[k] = __sq[k] + 1 end
+    end
     return table.unpack(r, 1, r.n)
   end
 end
@@ -200,7 +208,12 @@ function __stats()
   local w, s = A.Wire.stats, A.Store.stats
   return table.concat({ w.framesSent, w.suppressedEcho, w.throttledOut, w.sendErrors, w.droppedInFlood,
     s.accepted, s.duplicate, s.rejectedSig, s.rejectedQuota, A.Wire.QueueDepth(),
-    __sc.beacon[1], __sc.beacon[2], __sc.slot[1], __sc.slot[2], __sc.reciprocal[1], __sc.reciprocal[2], __ans[1], __ans[2], __ans[3] }, ",")
+    __ans[1], __ans[2], __ans[3], __sq.QG, __sq.QU, __sq.AG, __sq.AU }, ",") .. "," .. __scStats()
+end
+function __scStats()
+  local o = {}
+  for _, c in ipairs(__SC_CATS) do o[#o + 1] = __sc[c][1]; o[#o + 1] = __sc[c][2] end
+  return table.concat(o, ",")
 end
 `;
 
@@ -212,6 +225,30 @@ function filler(rng, len) {
   let s = '';
   while (s.length < len) s += (s ? ' ' : '') + WORDS[Math.floor(rng() * WORDS.length)];
   return s.slice(0, len).replace(/\s+$/, 'x');
+}
+
+// Which trigger each Y.SendSyncSummary call in Sync.lua is (the glue counts attempts per calling line), named like
+// the abstract engine's counters: Beacon (unicast beacon mismatch), Slot (slotted election), FollowUp (batch-cap
+// pagination), ShardWalk (next shard), Deferred (deferred request), SyncNow, Other.
+const SC_CATS = ['Beacon', 'Slot', 'FollowUp', 'ShardWalk', 'Deferred', 'SyncNow', 'Other'];
+function summaryCallers(code) {
+  const lines = code.split('\n'), out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const at = lines[i].indexOf('Y.SendSyncSummary(');
+    if (at < 0 || /function Y\.SendSyncSummary/.test(lines[i])) continue;
+    let call = '', depth = 0;
+    for (let j = i; j < lines.length; j++) {
+      const l = j === i ? lines[j].slice(at) : lines[j];
+      call += l + '\n';
+      for (const ch of l) { if (ch === '(') depth++; else if (ch === ')') depth--; }
+      if (depth <= 0) break;
+    }
+    const cat = /sameShard/.test(call) ? 'FollowUp' : /followUp\s*=\s*true/.test(call) ? 'ShardWalk'
+      : /slot\.digest/.test(call) ? 'Slot' : /fu\.peerDigest\)/.test(call) ? 'Deferred'
+      : /force\s*=\s*true/.test(call) ? 'SyncNow' : /\(sender,\s*digest\)/.test(call) ? 'Beacon' : 'Other';
+    out.push(`[${i + 1}] = "${cat}"`);
+  }
+  return '{ ' + out.join(', ') + ' }';
 }
 
 class LuaEngine {
@@ -227,6 +264,7 @@ class LuaEngine {
     this.sources = ['Base.lua', 'Crypto.lua', 'Store.lua', 'Wire.lua', 'Sync.lua'].map(f => ({
       file: f, name: '@AzNet/' + f, code: fs.readFileSync(path.join(this.addonDir, f), 'utf8'),
     }));
+    this.scLines = '__SC_LINE = ' + summaryCallers(this.sources.find(x => x.file === 'Sync.lua').code);
     this.t = 0;
     this.vms = new Array(world.N).fill(null);
     this.pending = [];           // frames sent this step, delivered next step
@@ -333,6 +371,7 @@ class LuaEngine {
       if (src.file === 'Crypto.lua') vm.exec(FAST_CRYPTO, '@sim/FastSimCrypto.lua');
       else vm.exec(src.code, src.name);
     }
+    vm.exec(this.scLines, '@sim/sc-lines.lua');
     vm.exec(GLUE, '@sim/glue.lua');
     const P = this.sc.protocol || {};
     const set = [];
@@ -559,7 +598,8 @@ class LuaEngine {
 
   stats() {
     const keys = ['framesSent', 'suppressedEcho', 'throttledOut', 'sendErrors', 'droppedInFlood', 'accepted', 'duplicate', 'rejectedSig', 'rejectedQuota', 'queueDepthAtEnd',
-      'sBeaconTried', 'sBeaconSent', 'sSlotTried', 'sSlotSent', 'sReciprocalTried', 'sReciprocalSent', 'sAnswered', 'sAnswerEnvs', 'sAnswerCerts'];
+      'sAnswered', 'sAnswerEnvs', 'sAnswerCerts', 'sQueuedQG', 'sQueuedQU', 'sQueuedAG', 'sQueuedAU',
+      ...SC_CATS.flatMap(c => ['s' + c + 'Tried', 's' + c + 'Sent'])];
     const out = Object.fromEntries(keys.map(k => [k, 0]));
     for (const vm of this.vms) {
       if (!vm) continue;

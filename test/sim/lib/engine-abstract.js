@@ -166,7 +166,7 @@ class AbstractEngine {
     this.bucketOf = new Int32Array(n).fill(-1); this.bucketPos = new Int32Array(n);
     this.stepIdx = 0;
     this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, rejectedCached: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, sSkippedStale: 0, sFollowUpTried: 0, sFollowUpSent: 0, sDeferredTried: 0, sDeferredSent: 0, sShardWalkTried: 0, sShardWalkSent: 0, sServingRefused: 0, catchUps: 0, servingChosen: 0, beaconReplies: 0, guildRelayed: 0, guildRelayCancelled: 0, bloomFalsePositives: 0, dropped: 0, throttled: 0,
-      unreachableDropped: 0, expired: 0, superseded: 0, packed: 0, sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sResponseSent: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
+      unreachableDropped: 0, expired: 0, superseded: 0, packed: 0, sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sResponseSent: 0, sQueuedQG: 0, sQueuedQU: 0, sQueuedAG: 0, sQueuedAU: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
     this.warnedCap = false;
   }
 
@@ -276,6 +276,7 @@ class AbstractEngine {
       const k2 = this.qk2[s];
       k2.set(ck, (k2.get(ck) || 0) + 1);
     }
+    if (e.tag === TAG.S) this.st[(e.kind === 'A' ? 'sQueuedA' : 'sQueuedQ') + (e.c === CH.GUILD ? 'G' : 'U')]++;
     const limit = 250;                       // Wire.MAX_FRAME (Battle.net frames too)
     e.nf = e.len <= limit ? 1 : Math.ceil(e.len / 215);
     e.sent = 0;
