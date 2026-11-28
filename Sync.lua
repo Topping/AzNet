@@ -44,6 +44,7 @@ Y.SYNC_PEER_COOLDOWN = 90
 Y.SYNC_STALE_COOLDOWN = 300
 Y.PEER_ONLINE_TTL = 600
 Y.MAX_PEERS = 120
+Y.GUILD_RELAY_MAX_AGE = 300    -- an item that came in by unicast is relayed to GUILD up to this age (was 90 s)
 
 local state = {
     nextGuildBeacon = nil,
@@ -1124,7 +1125,7 @@ local function handlePayload(line, chan, sender)
             -- Echo-cancelled guild relay for fresh unicast items (when we are NOT in newcomer backlog catch-up):
             -- one broadcast frame on GUILD replaces N unicast Bloom syncs across guildmates.
             if (chan == "WHISPER" or chan == "BNET") and not state.catchUpUntil and isInGuild()
-                and (A.Now() - (stored.ts or 0) <= 90)
+                and (A.Now() - (stored.ts or 0) <= Y.GUILD_RELAY_MAX_AGE)
                 and state.pendingGuildRelayCount < 24 and not state.pendingGuildRelay[stored.id] then
                 state.pendingGuildRelay[stored.id] = {
                     env = stored,

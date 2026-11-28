@@ -114,11 +114,12 @@ class AbstractEngine {
     this.MAX_STALE_TRIES = 2;            // requests per (my digest, peer digest) pair per 300 s
     // Wire's fixed outbound budget: byte bucket (incl. 40 B per message), broadcast / whisper message buckets,
     // at most 5 distinct whisper targets per rolling minute.
-    this.RATE = P.rateBytesPerSec != null ? P.rateBytesPerSec : 160;
+    this.RATE = P.rateBytesPerSec != null ? P.rateBytesPerSec : 140;
     this.BURST = P.burstBytes != null ? P.burstBytes : 600;
     this.MSG_OVERHEAD = 40; this.MSG_BURST = 3; this.MSG_PER_SEC = 0.19; this.WH_TARGETS = 5;
     this.LOW_TTL_UNICAST = 30; this.LOW_TTL_BCAST = 60;   // Wire.LOW_TTL_*
     this.PACK = P.pack != null ? !!P.pack : true;           // Wire.PACK
+    this.RELAY_MAX_AGE = 300;                                // Sync.GUILD_RELAY_MAX_AGE (was 90 s)
     this._now = 0;
 
     const n = this.n = world.nAdopters;
@@ -1032,7 +1033,7 @@ class AbstractEngine {
         if (unicast) {
           // Echo-cancelled guild relay of a fresh unicast item (not during our own catch-up): one GUILD frame
           // instead of every guildmate pulling it by whisper (621840d).
-          if (this.catchUpUntil[rs] !== this.catchUpUntil[rs] && this.world.guild[r] >= 0 && now - this.m.items[item].t <= 90) {
+          if (this.world.guild[r] >= 0 && now - this.m.items[item].t <= this.RELAY_MAX_AGE) {
             let q = this.relay[rs];
             if (!q) q = this.relay[rs] = new Map();
             if (q.size < 24 && !q.has(item)) q.set(item, now + 0.5 + this._rnd(rs) * 3.5);

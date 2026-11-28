@@ -7,7 +7,7 @@
 --    * Tab-delimited printable ASCII: ZERO NUL bytes, ZERO raw `|` pipe chars
 --      (so WoW never rejects invalid chat escape sequences).
 --    * Fixed outbound budget, independent of how many peers run AzNet: one byte
---      bucket (160 B/s, 600 B burst, counting ChatThrottleLib's 40 B per
+--      bucket (140 B/s, 600 B burst, counting ChatThrottleLib's 40 B per
 --      message, so no second ever exceeds 800 B), message buckets for broadcast
 --      chat types and for whispers (3 burst, 0.19/s each; a whisper inside an
 --      instance also spends a broadcast token, as the prefix throttle counts it
@@ -29,7 +29,7 @@ W.MAX_FRAME = 250            -- strict margin below WoW's 255-byte ceiling
 W.MAX_BNET_FRAME = 250       -- Battle.net frames obey the same byte budget, so they are framed like chat
 W.CHUNK_SLICE = 215          -- slice payload per C-frame
 W.MAX_CHUNKS = 8             -- max ~1,720 bytes reassembled
-W.RATE_BYTES_PER_SEC = 160   -- sustained budget, incl. MSG_OVERHEAD per frame
+W.RATE_BYTES_PER_SEC = 140   -- sustained budget, incl. MSG_OVERHEAD per frame (keeps the mean client under R4)
 W.BURST_BYTES = 600          -- burst + 1 s of refill stays below ChatThrottleLib's 800 B/s
 W.MSG_OVERHEAD = 40          -- ChatThrottleLib's per-message overhead, charged to the byte bucket
 W.MSG_BURST = 3              -- per message class (broadcast chat types / whispers)
