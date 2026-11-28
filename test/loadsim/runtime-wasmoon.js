@@ -208,7 +208,19 @@ async function create() {
     luaVersion: 'Lua 5.4 (PUC-Rio C via wasmoon, WebAssembly)',
     // One wasm instance per VM, instantiated ahead of time.
     async prepare(count) {
-      const fresh = await Promise.all(Array.from({ length: count }, () => new LuaWasm(wasmPath).getLuaModule()));
+      // Emscripten copies process.argv[1] (thisProgram) into the instance's C environment before
+      // lua_newstate, so its LENGTH moves the lua_State address and with it Lua 5.4's string-hash seed and
+      // pairs() order: results then depend on where the checkout lives. The glue reads it after an await
+      // inside module start-up (and wasmoon offers no thisProgram option), so pin it to a fixed name until
+      // every instance is up.
+      const argv1 = process.argv[1];
+      process.argv[1] = '/aznet/sim.js';
+      let fresh;
+      try {
+        fresh = await Promise.all(Array.from({ length: count }, () => new LuaWasm(wasmPath).getLuaModule()));
+      } finally {
+        process.argv[1] = argv1;
+      }
       for (const lw of fresh) pool.push(lw.module);
     },
     newVM(user, hostFns) {

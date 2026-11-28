@@ -152,10 +152,10 @@ backlog-catchup were checked at 1, 2, 4 and 8). How:
 * Workers do not keep metrics. They record the calls the engine makes into `Metrics` and the
   coordinator replays them (`Metrics.replay`) into one `Metrics` at the same point of its own World:
   phase-A records at their activation, phase-B records after the world step.
-* Workers adopt the main script's `process.argv[1]`: wasmoon writes it into each instance's C
-  environment before `lua_newstate`, which moves the `lua_State`, and Lua 5.4 mixes that address into
-  its string-hash seed, i.e. into `pairs()` order. (The same effect makes results depend on the
-  length of the path of the script that started the run; see the simplifications below.)
+* `pairs()` order is identical in every worker: wasmoon writes `process.argv[1]` into each instance's
+  C environment before `lua_newstate`, which moves the `lua_State`, and Lua 5.4 mixes that address
+  into its string-hash seed. The runtime pins that name while creating instances (see the
+  simplifications below), so neither the worker's script nor the checkout path changes results.
 
 `luaWorkers: "auto"` (the default) uses one worker per `luaMinPerWorker` (48) clients, at most the
 core budget minus one for the coordinator. The core budget is `AZNET_SIM_CORES` if set, else the
@@ -781,11 +781,11 @@ Full-fidelity engine
   tables are not reset as a real relog would).
 * The default runtime is Lua 5.4 (wasmoon); the game client runs Lua 5.1. Table iteration order and
   number formatting can differ between Lua versions; `--runtime fengari` (5.3) gives a cross-check.
-* On wasmoon, `pairs()` order (and so which peers a client beacons or syncs with first) depends on
-  the length of the path of the script that started the run: emscripten stores `process.argv[1]` on
-  each instance's heap before the `lua_State` is allocated, and Lua 5.4 seeds its string hash with
-  that address. Same checkout, same command => same result; two checkouts at paths of different length
-  can differ for the same seed. Compare baselines made from the same path.
+* On wasmoon, `pairs()` order (and so which peers a client beacons or syncs with first) follows
+  Lua 5.4's string-hash seed, which mixes in the `lua_State` address. Emscripten stores
+  `process.argv[1]` on each instance's heap before the state is allocated, so the runtime
+  (`test/loadsim/runtime-wasmoon.js`) pins it to a fixed name while it creates instances: results no
+  longer depend on where the checkout lives. They still differ from Lua 5.1's order in the game.
 
 Abstract engine
 * A listener's view of who spoke on a broadcast channel is kept per channel and

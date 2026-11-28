@@ -419,10 +419,9 @@ class PartLuaEngine extends LuaEngine {
 
 // ------------------------------------------------------------------------------- worker side
 async function workerMain(parentPort, d) {
-  // Each wasmoon instance builds its C environment (`_` = Module.thisProgram = process.argv[1]) on
-  // the wasm heap before the lua_State is allocated, and Lua 5.4 mixes the state's address into its
-  // string-hash seed, which decides pairs() order. A worker's argv[1] is not the main script's, so
-  // adopt the parent's: otherwise every VM hashes differently from the in-process engine.
+  // The wasmoon runtime pins thisProgram (process.argv[1]) while it creates instances, so the
+  // lua_State address and pairs() order no longer depend on the script path. Adopting the parent's
+  // argv[1] is kept anyway so anything else that reads it sees the same value as the main thread.
   process.argv[1] = d.argv1;
   const { World } = require('./world');
   const { ClientLimits } = require('./limits');
