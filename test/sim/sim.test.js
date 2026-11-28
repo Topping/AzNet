@@ -118,3 +118,19 @@ test('real addon Lua runs on the shared wasmoon runtime and converges a friend g
   assert.ok(s.convergence.settled.P >= 0.99, `posts ${s.convergence.settled.P}`);
   assert.ok(s.amplification.byKind.V.neededDeliveries > 0);
 });
+
+test('multi-threaded Lua engine: 4 workers give the same summary as the in-process engine', async (t) => {
+  const { hasWasmoon } = require('./lib/lua-host');
+  if (!hasWasmoon()) return t.skip('wasmoon not installed (npm install)');
+  const { runSimAsync } = require('./lib/sim');
+  const strip = (s) => { const c = JSON.parse(JSON.stringify(s)); delete c.wallSec; delete c.timing; delete c.engineStats.bootMs; return JSON.stringify(c); };
+  // Preseeded history, cold joiners, churn and a party: exercises publish / preseed sync and every channel.
+  const set = { engine: 'lua', luaRuntime: 'wasmoon', duration: 240, players: 90, 'sessions.meanSessionMin': 4, 'activity.preseed': { posts: 6, votesPerPost: 2 } };
+  const one = await runSimAsync(loadScenario('backlog-catchup', { ...set, luaWorkers: 1 }));
+  const four = await runSimAsync(loadScenario('backlog-catchup', { ...set, luaWorkers: 4 }));
+  assert.equal(one.summary.timing.luaWorkers, 1);
+  assert.equal(four.summary.timing.luaWorkers, 4);
+  assert.ok(one.summary.items.posts > 0 && one.summary.world.logouts > 0, 'scenario exercises publishes and churn');
+  assert.equal(strip(four.summary), strip(one.summary));
+  assert.deepEqual(four.engine.sizeSamples, one.engine.sizeSamples);
+});
