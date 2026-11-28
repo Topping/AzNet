@@ -1,7 +1,7 @@
 {
   "name": "target budgets",
   "kind": "target",
-  "description": "Where the protocol has to get to, derived from Blizzard's enforced limits, the community norm (ChatThrottleLib) and self-imposed shape rules. Hard gates must be zero-violation in every seed; headroom budgets are 25% of the enforced or normative limit; shape budgets bound amplification. MANY OF THESE FAIL TODAY - the pass/fail table is the work list. See test/README.md for the rationale and source of every line. Limits derived from a client limit (R1, R2, H4) are computed from the active --client-limits profile. Evaluate with: node test/run-sims.js --profile full --check test/budgets/targets.json",
+  "description": "Where the protocol has to get to, derived from Blizzard's enforced limits, the community norm (ChatThrottleLib) and self-imposed shape rules. Hard gates must be zero-violation in every seed; headroom budgets are 25% of the enforced or normative limit; shape budgets bound amplification. MANY OF THESE FAIL TODAY - the pass/fail table is the work list. See test/README.md for the rationale and source of every line. Limits derived from a client limit (R1, R2, H4) are computed from the active --client-limits profile. Evaluate with: node test/run-sims.js --profile full --check test/budgets/targets.json (load-sim tiers) and node test/sim/run.js --profile standard --check test/budgets/targets.json (realm simulator; roles.*, boundary.* and scaling:adoption: budgets are measured there only).",
   "budgets": [
     {
       "id": "H1 no AddonMessageThrottle results",
@@ -263,6 +263,66 @@
       "metric": "micro:idle.after10MinTrend",
       "max": 1,
       "rationale": "Idle chatter must decay or stay flat, never grow.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "H7b no bridge client above 800 B in any second (incl. 40 B/msg)",
+      "metric": "roles.bridge.clientLimits.maxClient1sBytesInclOverhead",
+      "max": 800,
+      "hard": true,
+      "rationale": "H7 restricted to bridge clients (an AzNet friend or Battle.net friend in another guild or faction). Bridges carry the cross-guild traffic of an entangled realm; the per-client limit must hold for them too, not only on average. Realm simulator only (test/sim, summary.roles).",
+      "source": "as H7"
+    },
+    {
+      "id": "R1b bridge clients: non-whisper messages, 60 s window, p99",
+      "metric": "roles.bridge.clientLimits.nonWhisperMsgsPerSecOver60s.p99",
+      "rationale": "R1 for the p99 bridge client. Realm simulator only.",
+      "source": "as R1",
+      "maxFromProfile": {
+        "value": "throttlePerSec",
+        "factor": 0.25
+      }
+    },
+    {
+      "id": "R5b bridge clients: whispers, 60 s window, p99",
+      "metric": "roles.bridge.clientLimits.whisperMsgsPerSecOver60s.p99",
+      "max": 0.25,
+      "rationale": "R5 for the p99 bridge client: bridges are where friend / BNet whisper fan-out concentrates. Realm simulator only.",
+      "source": "as R5"
+    },
+    {
+      "id": "R6b bridge clients: distinct whisper targets per minute, p99",
+      "metric": "roles.bridge.clientLimits.distinctWhisperTargetsPerMinute.p99",
+      "max": 6,
+      "rationale": "R6 for the p99 bridge client. Realm simulator only.",
+      "source": "as R6"
+    },
+    {
+      "id": "S8 per-client bytes do not grow with adoption",
+      "metric": "scaling:adoption: avg TX B/s per client",
+      "max": 0.15,
+      "rationale": "Exponent of mean per-client TX against AzNet clients online when adoption.rate rises at a fixed realm population and fixed content (the adoption ladder 1% -> 100%). Launch adoption is tiny; the protocol must still be within the per-client limits months later at high adoption. Realm simulator: run.js --profile standard, or --sweep adoption.rate=... on entangled-realm.",
+      "source": "self-imposed (as S1)"
+    },
+    {
+      "id": "S8b per-client messages do not grow with adoption",
+      "metric": "scaling:adoption: avg TX msg/s per client",
+      "max": 0.15,
+      "rationale": "As S8, messages.",
+      "source": "self-imposed (as S1b)"
+    },
+    {
+      "id": "S8c bridge clients do not pay more as adoption grows",
+      "metric": "scaling:adoption: bridge p99 TX B/s per client",
+      "max": 0.15,
+      "rationale": "As S8 for the p99 bridge client.",
+      "source": "self-imposed"
+    },
+    {
+      "id": "C1 cross-guild reach floor",
+      "metric": "boundary.guildReachedOfConnectedPct",
+      "min": 90,
+      "rationale": "Share of (tracked post, other guild with AzNet members statically connected to the author) pairs in which the post reached at least one member of that guild by the end of the run. Guilds the friend / BNet graph does not connect at all are not counted, so this measures the protocol, not the topology. Realm simulator only.",
       "source": "self-imposed"
     }
   ]

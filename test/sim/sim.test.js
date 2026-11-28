@@ -135,3 +135,106 @@ test('real addon Lua runs on the shared wasmoon runtime and converges a friend g
   assert.ok(s.convergence.settled.P >= 0.99, `posts ${s.convergence.settled.P}`);
   assert.ok(s.amplification.byKind.V.neededDeliveries > 0);
 });
+
+test('entangled-realm presets: one realm, guilds of 10-200, friends mostly cross-guild, 5 / 14 / 25 friends online', () => {
+  const want = { 'entangled-realm-low': 5, 'entangled-realm': 14, 'entangled-realm-high': 25 };
+  for (const [name, online] of Object.entries(want)) {
+    const sc = loadScenario(name, { players: 6000 });
+    assert.equal(sc.realms.count, 1);
+    const w = new World(sc);
+    let edges = 0, inGuild = 0;
+    for (let i = 0; i < w.N; i++) for (const j of [...w.charFriends[i], ...w.bnetFriends[i]]) { edges++; if (w.guild[i] >= 0 && w.guild[i] === w.guild[j]) inGuild++; }
+    const onlineFriends = edges / w.N * sc.sessions.initialOnline;
+    assert.ok(Math.abs(onlineFriends - online) / online < 0.15, `${name}: ${onlineFriends.toFixed(1)} friends online, want ~${online}`);
+    assert.ok(inGuild / edges > 0.15 && inGuild / edges < 0.35, `${name}: in-guild share ${(inGuild / edges).toFixed(2)}`);
+    for (const g of w.guilds) assert.ok(g.members.length <= 200);
+    assert.ok(w.guilds.filter(g => g.members.length >= 10).length >= 0.95 * w.guilds.length, 'guilds of at least 10');
+    // bnet.offRealm: crossRealmShare is the share of the BNet list on rulesets that are not simulated
+    let bnet = 0;
+    for (let i = 0; i < w.N; i++) bnet += w.bnetFriends[i].length;
+    const off = w.offRealmEdges.bnet / (w.offRealmEdges.bnet + bnet);
+    assert.ok(Math.abs(off - sc.bnet.crossRealmShare) < 0.05, `off-realm share ${off.toFixed(3)} vs ${sc.bnet.crossRealmShare}`);
+  }
+  // off by default: a single-realm preset draws the same graph as before
+  assert.equal(new World(loadScenario('large-realm', { players: 2000 })).offRealmEdges.bnet, 0);
+});
+
+test('per-role metrics: roles partition the clients, quantiles are ordered, bridges are scored', () => {
+  const s = runSim(loadScenario('entangled-realm', { engine: 'abstract', players: 2000, duration: 300 })).summary;
+  const r = s.roles, G = r.groups;
+  assert.equal(G.all.n, r.clients);
+  assert.equal((G.bridge ? G.bridge.n : 0) + (G.nonBridge ? G.nonBridge.n : 0), r.clients);
+  const sum = (prefix) => Object.entries(G).filter(([k]) => k.startsWith(prefix)).reduce((a, [, g]) => a + g.n, 0);
+  assert.equal(sum('degree:'), r.clients);
+  assert.equal(sum('channels:'), r.clients);
+  assert.equal(sum('span:'), G.bridge.n);
+  assert.equal(Object.values(r.byKey).reduce((a, g) => a + g.n, 0), r.clients);
+  assert.ok(r.bridgeShare > 0.5, 'an entangled realm is mostly bridges');
+  for (const g of Object.values(G)) {
+    for (const k of ['txBytesPerSec', 'rxBytesPerSec', 'txMsgsPerSec', 'peak1sBytesInclOverhead', 'distinctWhisperTargetsPerMinute']) {
+      const q = g[k];
+      assert.ok(q.p50 <= q.p95 && q.p95 <= q.p99 && q.p99 <= q.max, `${k} ${JSON.stringify(q)}`);
+    }
+    assert.ok(g.peak1sBytesInclOverhead.max <= s.clientLimits.maxClient1sBytesInclOverhead + 1e-9);
+  }
+  assert.ok(G.all.txBytesPerSec.max <= s.client.txBytesPerSec.max + 0.01);
+  const sh = s.shared.roles.bridge;
+  assert.equal(sh.clientLimits.maxClient1sBytesInclOverhead, G.bridge.peak1sBytesInclOverhead.max);
+  assert.equal(sh.clientLimits.whisperMsgsPerSecOver60s.p99, G.bridge.whisperMsgsPerSecOver60s.p99);
+  assert.ok(s.budgets.some(b => b.metric === 'roles.bridge.clientLimits.maxClient1sBytesInclOverhead' && b.pass !== null), 'bridge budget scored per run');
+  const b = s.boundary.guild;
+  assert.ok(b.connectedPairs <= b.pairs && b.reachedOfConnected >= 0 && b.reachedOfConnected <= 1);
+  assert.equal(s.shared.boundary.guildReachedOfConnectedPct, Math.round(b.reachedOfConnected * 10000) / 100);
+});
+
+test('gate: scaling exponents, budget verdicts, micro and tier budgets', () => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const gate = require('./lib/gate');
+  const mk = (n, tx) => ({ population: { avgAdoptersOnline: n }, client: { txBytesPerSec: { avg: tx, p99: tx }, txMsgsPerSec: { avg: 1 }, rxBytesPerSec: { avg: 1 } },
+    server: { deliveriesPerAdopterOnlinePerSec: 1 }, roles: { groups: { bridge: { txBytesPerSec: { p99: tx }, distinctWhisperTargetsPerMinute: { p99: 3 } } } } });
+  const pts = [100, 1000, 10000].map(n => ({ label: String(n), summary: mk(n, n / 10) }));
+  const sc = gate.scalingFrom('adoption', pts);
+  assert.equal(sc.find(x => x.name === 'adoption: avg TX B/s per client').exponent, 1);
+  assert.equal(sc.find(x => x.name === 'adoption: avg TX msg/s per client').exponent, 0);
+  assert.ok(gate.scalingFrom('mesh', pts).some(x => x.name === 'avg TX B/s per client'), 'mesh names match run-sims S1');
+  const file = path.join(os.tmpdir(), `aznet-gate-${process.pid}.json`);
+  fs.writeFileSync(file, JSON.stringify({ budgets: [
+    { id: 'tx', metric: 'avgClientTxBps', max: 50 },
+    { id: 'floor', metric: 'convergence.postsPct', min: 99 },
+    { id: 'missing', metric: 'no.such.metric', max: 1 },
+    { id: 'exp', metric: 'scaling:adoption: avg TX B/s per client', max: 0.15 },
+    { id: 'micro', metric: 'micro:post.framesPerOnlineNode', max: 2 },
+    { id: 'tier', metric: 'avgClientTxBps', tiers: [20], max: 1 },
+  ] }));
+  const run = (tx, posts) => ({ label: `r${tx}`, summary: { shared: { avgClientTxBps: tx, convergence: { postsPct: posts } } } });
+  const chk = gate.checkBudgets(file, { runs: [run(10, 100), run(80, 50)], scaling: sc, micro: [{ label: 'p', events: { post: { framesPerOnlineNode: 1.5 } } }] });
+  fs.unlinkSync(file);
+  const v = (id, tier) => chk.rows.find(r => r.id === id && r.tier === tier).verdict;
+  assert.equal(v('tx', 'r10'), 'pass'); assert.equal(v('tx', 'r80'), 'FAIL');
+  assert.equal(v('floor', 'r10'), 'pass'); assert.equal(v('floor', 'r80'), 'FAIL');
+  assert.equal(v('missing', 'r10'), 'SKIP');
+  assert.equal(v('exp', 'sweep'), 'FAIL');
+  assert.equal(v('micro', 'p'), 'pass');
+  assert.equal(chk.ignored, 1);
+  assert.equal(chk.failed, 3);
+});
+
+test('run.js --check exits 1 on a failing budget, 0 when all pass; --write-budgets output passes', () => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const { spawnSync } = require('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aznet-check-'));
+  const failing = path.join(dir, 'fail.json'), passing = path.join(dir, 'pass.json'), guard = path.join(dir, 'guard.json');
+  fs.writeFileSync(failing, JSON.stringify({ budgets: [{ id: 'impossible', metric: 'avgClientTxBps', max: -1 }] }));
+  fs.writeFileSync(passing, JSON.stringify({ budgets: [{ id: 'easy', metric: 'avgClientTxBps', max: 1e9 }, { id: 'roles', metric: 'roles.all.clients', min: 1 }] }));
+  const run = (...extra) => spawnSync(process.execPath, [path.join(__dirname, 'run.js'), '-s', 'single-guild', '--engine', 'abstract', '--duration', '120', '--quiet', ...extra], { encoding: 'utf8' });
+  const bad = run('--check', failing);
+  assert.equal(bad.status, 1, bad.stdout + bad.stderr);
+  assert.match(bad.stdout, /BUDGET CHECK FAILED/);
+  const good = run('--check', passing, '--write-budgets', guard);
+  assert.equal(good.status, 0, good.stdout + good.stderr);
+  const spec = JSON.parse(fs.readFileSync(guard, 'utf8'));
+  assert.ok(spec.budgets.length > 5 && spec.budgets.every(b => b.runs && b.runs.length === 1));
+  const again = run('--check', guard);
+  assert.equal(again.status, 0, again.stdout);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

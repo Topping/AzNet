@@ -1,0 +1,23 @@
+{
+  "name": "entangled-realm",
+  "description": "One realm (= one ruleset), 20,000 characters with about 10,000 online: guilds of 10-200 linked into one mesh by character friends, Battle.net friends and cross-guild parties (3/4 of friend links leave the guild, 40% of party seats are strangers). Mid friend degree (about 14 friends online). Churn, a diurnal curve and cold joiners throughout. The launch gate: run the adoption ladder (--sweep adoption.rate=0.01,0.05,0.2,0.5,1) and the -low / -high degree variants.",
+  "players": 20000,
+  "duration": 900,
+  "engine": "abstract",
+  "realms": { "count": 1, "allianceShare": 0.5 },
+  "adoption": { "rate": 0.2, "guildCorrelation": 0.6 },
+  "guilds": { "guildedShare": 0.85, "sizeAlpha": 1.5, "minSize": 10, "maxSize": 200 },
+  "friends": { "meanDegree": 15, "degreeSigma": 0.7, "inGuildShare": 0.25, "closure": 0.3 },
+  "bnet": { "meanDegree": 25, "degreeSigma": 0.8, "inGuildShare": 0.25, "closure": 0.3,
+            "crossFactionShare": 0.2, "crossRealmShare": 0.2, "offRealm": true },
+  "groups": { "partyRatePerPlayerHour": 0.6, "raidRatePerPlayerHour": 0.02,
+              "fromGuild": 0.3, "fromFriends": 0.3, "crossRealm": false, "crossFaction": false },
+  "sessions": {
+    "initialOnline": 0.5,
+    "meanSessionMin": 60,
+    "diurnal": { "amplitude": 0.3, "startHour": 19, "peakHour": 21 },
+    "coldJoin": { "share": 0.04, "window": [0.05, 0.95] }
+  },
+  "activity": { "posts": 40, "repliesPerPost": 2, "votesPerPost": 8 },
+  "trace": { "featured": 4 }
+}

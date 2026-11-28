@@ -28,7 +28,7 @@ function printSummary(s, log = console.log) {
   const cj = s.coldJoin, rj = s.rejoin;
   log(`  Cold join  : ${cj.converged}/${cj.joins} caught up (95% of backlog) p50 ${num(cj.p50)}s p95 ${num(cj.p95)}s max ${num(cj.max)}s | returning: ${rj.converged}/${rj.joins} p50 ${num(rj.p50)}s`);
   const b = s.boundary;
-  log(`  Boundaries : first copy into another guild p50 ${num(b.guild.p50)}s p95 ${num(b.guild.p95)}s (${pct(b.guild.reached)} of ${b.guild.pairs}) | other faction p50 ${num(b.faction.p50)}s (${pct(b.faction.reached)}) | other realm p50 ${num(b.realm.p50)}s (${pct(b.realm.reached)})`);
+  log(`  Boundaries : first copy into another guild p50 ${num(b.guild.p50)}s p95 ${num(b.guild.p95)}s (${pct(b.guild.reached)} of ${b.guild.pairs}${b.guild.reachedOfConnected != null ? `; ${pct(b.guild.reachedOfConnected).trim()} of ${b.guild.connectedPairs} statically connected` : ''}) | other faction p50 ${num(b.faction.p50)}s (${pct(b.faction.reached)}) | other realm p50 ${num(b.realm.p50)}s (${pct(b.realm.reached)})`);
   const a = s.amplification;
   if (a) {
     const k = (n) => { const v = a.byKind[n]; return v.neededDeliveries ? `${n} ${num(v.deliveriesPerNeeded, 2)}x (${pct(v.duplicateRatio).trim()} dup)` : null; };
@@ -42,6 +42,7 @@ function printSummary(s, log = console.log) {
     log(`  Client rule: ${l.profile} - ${l.throttled} throttle results, ${l.invalidChatType} sends on an invalid chat type (YELL), ${l.lockdownBlocked} blocked by encounter lockdown, ${l.receiveOnlyBlocked} from receive-only accounts`);
     if (l.unverified && l.unverified.length) log(`    unverified assumptions in this profile: ${l.unverified.join('; ')}`);
   }
+  if (s.roles) printRoles(s.roles, log);
   if (s.reachability) log(`  Reachable  : largest connected component (guild + friends + same-realm BNet) holds ${pct(s.reachability.largestComponentShare).trim()} of AzNet clients; ${s.reachability.components} components, ${s.reachability.isolatedClients} isolated`);
   if (s.budgets) {
     const failed = s.budgets.filter(b => b.pass === false);
@@ -49,6 +50,29 @@ function printSummary(s, log = console.log) {
     for (const b of failed) log(`    ${b.hard ? 'HARD' : 'over'}  ${b.name}: ${fmtCell(b.value)} (${b.limit})`);
   }
   if (s.timing) log(`  Runtime    : setup ${s.timing.setupSec}s + run ${s.timing.runSec}s wall (${s.timing.simSecPerWallSec}x real time), CPU ${s.timing.cpuSec}s (${num(s.timing.cpuSec / Math.max(0.01, s.wallSec), 2)} cores), RSS ${s.timing.peakRssMB} MB`);
+}
+
+// Per-role table: who pays. Window columns (busiest 60 s, whisper targets) cover the sampled clients.
+const ROLE_COLS = [
+  ['clients', g => g.n], ['TX B/s p50', g => g.txBytesPerSec.p50], ['p99', g => g.txBytesPerSec.p99], ['max', g => g.txBytesPerSec.max],
+  ['RX B/s p99', g => g.rxBytesPerSec.p99], ['TX msg/s p99', g => g.txMsgsPerSec.p99], ['RX msg/s p99', g => g.rxMsgsPerSec.p99],
+  ['1s+40B p99', g => g.peak1sBytesInclOverhead.p99], ['max', g => g.peak1sBytesInclOverhead.max],
+  ['nonwh60 p99', g => (g.sampled ? g.nonWhisperMsgsPerSecOver60s.p99 : null)], ['wh60 p99', g => (g.sampled ? g.whisperMsgsPerSecOver60s.p99 : null)],
+  ['wtargets p99', g => (g.sampled ? g.distinctWhisperTargetsPerMinute.p99 : null)], ['max', g => (g.sampled ? g.distinctWhisperTargetsPerMinute.max : null)],
+];
+function printRoles(r, log = console.log) {
+  log(`  Roles      : ${r.clients} clients, ${pct(r.bridgeShare).trim()} bridges, ${num(r.meanOnlineAdopterDegree, 1)} online AzNet friends + BNet friends on average`);
+  log(`    (${r.definition})`);
+  const rows = Object.entries(r.groups).map(([name, g]) => [name, ...ROLE_COLS.map(([, f]) => f(g))]);
+  table(['  role', ...ROLE_COLS.map(c => c[0])], rows.map(x => ['  ' + x[0], ...x.slice(1)]), log);
+}
+
+// One row per run: how the bridge clients fare against the whole population.
+const ROLE_SWEEP_COLS = ['online', 'online.degree', 'bridge.share', 'tx.p99', 'bridge.tx.p99', 'max1s+40', 'bridge.max1s+40', 'nonwhisper60.p99', 'bridge.nonwh60.p99', 'whisper60.p99', 'bridge.wh60.p99', 'bridge.wtargets.p99', 'guild.reached.conn'];
+function printRoleSweep(points, log = console.log) {
+  if (!points.length) return;
+  log('\nGraph roles (bridge = AzNet client with an AzNet friend / BNet friend in another guild or faction; p99 over clients):');
+  table(['run', ...ROLE_SWEEP_COLS], points.map(p => [p.label, ...ROLE_SWEEP_COLS.map(c => metricValue(p.summary, c))]), log);
 }
 
 // Metrics shown in sweep tables / calibration: label -> path into the summary.
@@ -112,6 +136,14 @@ const KEY_METRICS = {
   'guild.hop.p95': 'boundary.guild.p95',
   'online': 'population.avgAdoptersOnline',
   'budgets.failed': 'budgetsFailed',
+  'guild.reached.conn': 'boundary.guild.reachedOfConnected',
+  'bridge.share': 'roles.bridgeShare',
+  'online.degree': 'roles.meanOnlineAdopterDegree',
+  'bridge.tx.p99': 'roles.groups.bridge.txBytesPerSec.p99',
+  'bridge.max1s+40': 'roles.groups.bridge.peak1sBytesInclOverhead.max',
+  'bridge.nonwh60.p99': 'roles.groups.bridge.nonWhisperMsgsPerSecOver60s.p99',
+  'bridge.wh60.p99': 'roles.groups.bridge.whisperMsgsPerSecOver60s.p99',
+  'bridge.wtargets.p99': 'roles.groups.bridge.distinctWhisperTargetsPerMinute.p99',
 };
 
 const DEFAULT_SWEEP_COLS = ['adopters', 'conv.posts', 'conv.votes', 'post.t90.p50', 'tx.avg', 'msg60.p99', 'wtargets.p99', 'srv.deliv/s', 'srv.per-adopter', 'amp.deliv/needed', 'reach.share', 'guild.reached', 'wall.s'];
@@ -153,4 +185,4 @@ function markdownTable(headers, rows) {
   return out.join('\n');
 }
 
-module.exports = { printSummary, KEY_METRICS, DEFAULT_SWEEP_COLS, metricValue, table, markdownTable, fmtCell, growthExponent };
+module.exports = { printSummary, printRoles, printRoleSweep, ROLE_SWEEP_COLS, KEY_METRICS, DEFAULT_SWEEP_COLS, metricValue, table, markdownTable, fmtCell, growthExponent };

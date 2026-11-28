@@ -71,6 +71,8 @@ class Metrics {
     this.curTxM = new Float32Array(nAd); this.curRxM = new Float32Array(nAd);
     this.peakTx = new Float32Array(nAd); this.peakRx = new Float32Array(nAd);
     this.peakTxM = new Float32Array(nAd); this.peakRxM = new Float32Array(nAd);
+    this.peakOH = new Float32Array(nAd);          // busiest second incl. 40 B per message (ChatThrottleLib accounting)
+    this.chanMask = new Uint8Array(nAd);          // one bit per channel (CH) the client sent or received on
     this.touched = []; this.isTouched = new Uint8Array(nAd);
     this.curSec = 0; this.curSecDeliv = 0; this.peakDeliv = 0;
     const nc = CH_NAMES.length, nt = TAGS.length;
@@ -282,6 +284,7 @@ class Metrics {
     this.txBytes[s] += bytes; this.txMsgs[s]++;
     this.curTx[s] += bytes; this.curTxM[s]++;
     this._touch(s);
+    this.chanMask[s] |= 1 << chan;
     this.chanFrames[chan]++; this.chanBytes[chan] += bytes;
     this.tagFrames[tag]++; this.tagBytes[tag] += bytes;
     this.ivTxBytes += bytes; this.ivTxFrames++;
@@ -305,9 +308,10 @@ class Metrics {
   }
   content(bytes) { this.contentBytes += bytes; }
 
-  _rx(player, bytes) {
+  _rx(player, bytes, chan) {
     const s = this.world.slot[player];
     this.rxBytes[s] += bytes; this.rxMsgs[s]++;
+    if (chan !== undefined) this.chanMask[s] |= 1 << chan;
     this.curRx[s] += bytes; this.curRxM[s]++;
     this._touch(s);
   }
@@ -316,7 +320,7 @@ class Metrics {
   broadcast(t, sender, chan, tag, bytes, audience) {
     this._tx(sender, chan, tag, bytes);
     const n = audience.length;
-    for (let k = 0; k < n; k++) { const r = audience[k]; if (r !== sender) this._rx(r, bytes); }
+    for (let k = 0; k < n; k++) { const r = audience[k]; if (r !== sender) this._rx(r, bytes, chan); }
     // The server also echoes the frame back to the sender: n deliveries.
     this.chanDeliv[chan] += n; this.chanDelivBytes[chan] += n * bytes;
     this.tagDeliv[tag] += n;
@@ -337,7 +341,7 @@ class Metrics {
       if (s % this.winEvery === 0) { const k = s / this.winEvery; (this.winTargets[k] || (this.winTargets[k] = new Set())).add(dest); }
     }
     if (status === 0) {
-      this._rx(dest, bytes);
+      this._rx(dest, bytes, chan);
       this.chanDeliv[chan]++; this.chanDelivBytes[chan] += bytes;
       this.tagDeliv[tag]++;
       this.ivChanDeliv[chan]++; this.ivTagDeliv[tag]++;
@@ -366,6 +370,7 @@ class Metrics {
         const s = T[k];
         const withOverhead = this.curTx[s] + 40 * this.curTxM[s];       // ChatThrottleLib accounting
         if (withOverhead > this.max1sInclOverhead) this.max1sInclOverhead = withOverhead;
+        if (withOverhead > this.peakOH[s]) this.peakOH[s] = withOverhead;
         if (this.curTx[s] > this.peakTx[s]) this.peakTx[s] = this.curTx[s];
         if (this.curRx[s] > this.peakRx[s]) this.peakRx[s] = this.curRx[s];
         if (this.curTxM[s] > this.peakTxM[s]) this.peakTxM[s] = this.curTxM[s];
@@ -429,6 +434,79 @@ class Metrics {
     if (this.trace) this.trace.onSample(t);
   }
 
+  // ------------------------------------------------------------------- roles
+  // Who pays: every AzNet client gets a role key from its place in the graph, and the per-client
+  // figures (traffic and the client-limit windows) are reported per role. The budgets that hold for
+  // "the p99 client" must also hold for the p99 client of every role, bridges in particular.
+  //   degree   expected number of ONLINE AzNet neighbours (character friends + same-realm Battle.net
+  //            friends, each weighted by the share of the run it was online), bucketed
+  //   bridge   at least one AzNet friend / BNet neighbour in another guild or the other faction
+  //            (for an unguilded player every neighbour counts as "another guild")
+  //   span     for bridges: how many distinct other clusters its AzNet neighbours sit in (1, 2-3, 4-9, 10+)
+  //   channels number of channels (GUILD PARTY RAID YELL WHISPER BNET) the client sent or received on
+  // Window figures (busiest 60 s, distinct whisper targets) exist for the sampled clients only
+  // (every winEvery-th slot), as for clientLimits.
+  _roles(D) {
+    const w = this.world, nAd = this.nAd, E = this.winEvery;
+    const seen = new Int32Array(w.N).fill(-1);
+    const degBucket = (v) => (v < 0.5 ? '0' : v < 2.5 ? '1-2' : v < 5.5 ? '3-5' : v < 10.5 ? '6-10' : v < 20.5 ? '11-20' : '21+');
+    const groups = new Map();       // name -> slots
+    const add = (name, s) => { let g = groups.get(name); if (!g) groups.set(name, g = []); g.push(s); };
+    let bridges = 0, clients = 0, degSum = 0;
+    const span = new Set();         // distinct foreign clusters (other guilds; each unguilded neighbour is its own)
+    for (let s = 0; s < nAd; s++) {
+      const p = w.adPlayer[s];
+      if (w.onlineSec[p] < 5) continue;
+      clients++;
+      const gi = w.guild[p], fi = w.faction[p];
+      let deg = 0, bridge = false;
+      span.clear();
+      const visit = (j) => {
+        if (seen[j] === s || !w.adopter[j]) return;
+        seen[j] = s;
+        deg += Math.min(1, w.onlineSec[j] / Math.max(1e-9, D));
+        if (gi < 0 || w.guild[j] !== gi || w.faction[j] !== fi) { bridge = true; span.add(w.guild[j] >= 0 ? w.guild[j] : -2 - j); }
+      };
+      const cf = w.charFriends[p], bf = w.bnetFriends[p];
+      for (let k = 0; k < cf.length; k++) visit(cf[k]);
+      for (let k = 0; k < bf.length; k++) if (w.realm[bf[k]] === w.realm[p]) visit(bf[k]);
+      let ch = 0;
+      for (let m = this.chanMask[s]; m; m &= m - 1) ch++;
+      degSum += deg;
+      if (bridge) bridges++;
+      const db = degBucket(deg);
+      add('all', s); add(bridge ? 'bridge' : 'nonBridge', s); add('degree:' + db, s); add('channels:' + ch, s);
+      if (bridge) add('span:' + (span.size === 1 ? '1' : span.size <= 3 ? '2-3' : span.size <= 9 ? '4-9' : '10+'), s);
+      add('key:deg' + db + '/' + (bridge ? 'bridge' : 'local') + '/ch' + ch, s);
+    }
+    const q = (arr, d) => { const v = quantiles(arr); return { p50: round(v.p50, d), p95: round(v.p95, d), p99: round(v.p99, d), max: round(v.max, d) }; };
+    const stats = (slots) => {
+      const tx = [], rx = [], txm = [], rxm = [], pk = [], pkOH = [], nw = [], wh = [], tg = [];
+      for (const s of slots) {
+        const sec = w.onlineSec[w.adPlayer[s]];
+        tx.push(this.txBytes[s] / sec); rx.push(this.rxBytes[s] / sec);
+        txm.push(this.txMsgs[s] / sec); rxm.push(this.rxMsgs[s] / sec);
+        pk.push(this.peakTx[s]); pkOH.push(this.peakOH[s]);
+        if (s % E === 0 && sec >= 60) { const k = s / E; nw.push(this.maxNW60[k] / 60); wh.push(this.maxWh60[k] / 60); tg.push(this.maxTargets[k]); }
+      }
+      return {
+        n: slots.length, sampled: nw.length,
+        txBytesPerSec: q(tx, 2), rxBytesPerSec: q(rx, 2), txMsgsPerSec: q(txm, 4), rxMsgsPerSec: q(rxm, 4),
+        peak1sTxBytes: q(pk, 0), peak1sBytesInclOverhead: q(pkOH, 0),
+        nonWhisperMsgsPerSecOver60s: q(nw, 4), whisperMsgsPerSecOver60s: q(wh, 4), distinctWhisperTargetsPerMinute: q(tg, 1),
+      };
+    };
+    const out = {
+      definition: 'degree = expected online AzNet friends + same-realm BNet friends; bridge = an AzNet neighbour in another guild or faction; channels = channels sent or received on',
+      clients, bridgeShare: clients ? round(bridges / clients, 4) : null, meanOnlineAdopterDegree: clients ? round(degSum / clients, 2) : null,
+      groups: {}, byKey: {},
+    };
+    const order = ['all', 'bridge', 'nonBridge', 'span:1', 'span:2-3', 'span:4-9', 'span:10+', ...['0', '1-2', '3-5', '6-10', '11-20', '21+'].map(b => 'degree:' + b), ...[0, 1, 2, 3, 4, 5, 6].map(c => 'channels:' + c)];
+    for (const name of order) if (groups.has(name)) out.groups[name] = stats(groups.get(name));
+    for (const [name, slots] of groups) if (name.startsWith('key:')) out.byKey[name.slice(4)] = stats(slots);
+    return out;
+  }
+
   // ----------------------------------------------------------------- summary
   finalize(t, engine, extra = {}) {
     const w = this.world, sc = this.sc, D = t;
@@ -488,20 +566,39 @@ class Metrics {
       if (S.t[k] >= lastPub && S.covP[k] >= 0.99 && S.covR[k] >= 0.99 && S.covV[k] >= 0.99) { timeToConverge = round(S.t[k] - lastPub, 1); break; }
     }
 
-    // Cross-cluster propagation latency for tracked posts.
+    // Static reachability: can gossip get from any client to any other at all (guild, same-faction
+    // friends, same-realm Battle.net friends)? Groups and proximity can only add to this.
+    const parent = new Int32Array(nAd);
+    for (let s = 0; s < nAd; s++) parent[s] = s;
+    const find = (x) => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
+    const union = (a, b) => { a = find(a); b = find(b); if (a !== b) parent[a] = b; };
+    for (const g of w.guilds) { let first = -1; for (let k = 0; k < g.members.length; k++) { const s = w.slot[g.members[k]]; if (s < 0) continue; if (first < 0) first = s; else union(first, s); } }
+    for (let s = 0; s < nAd; s++) {
+      const p = w.adPlayer[s];
+      for (const f of w.charFriends[p]) if (w.slot[f] >= 0) union(s, w.slot[f]);
+      for (const f of w.bnetFriends[p]) if (w.slot[f] >= 0 && w.realm[f] === w.realm[p]) union(s, w.slot[f]);
+    }
+
+    // Cross-cluster propagation latency for tracked posts. reachedOfConnected only counts the guilds
+    // whose AzNet members sit in the author's static component (reachable without groups), so that a
+    // guild cut off by the topology is not held against the protocol.
     const gLat = [], fLat = [], rLat = [];
-    let gPairs = 0, fPairs = 0, rPairs = 0;
+    let gPairs = 0, fPairs = 0, rPairs = 0, gConnPairs = 0, gConnReached = 0;
+    const guildRoot = new Map();
+    for (const g of w.guilds) for (let k = 0; k < g.members.length; k++) { const s = w.slot[g.members[k]]; if (s >= 0) { guildRoot.set(g.id, find(s)); break; } }
     const guildsWithAd = [];
     for (const g of w.guilds) if (g.adopters > 0) guildsWithAd.push(g.id);
     const facHasAd = [0, 0], realmHasAd = new Uint8Array(w.R);
     for (let s = 0; s < nAd; s++) { const p = w.adPlayer[s]; facHasAd[w.faction[p]] = 1; realmHasAd[w.realm[p]] = 1; }
     for (const tr of this.tracked) {
       const it = this.items[tr.item], og = w.guild[it.author];
+      const aRoot = w.slot[it.author] >= 0 ? find(w.slot[it.author]) : -1;
       for (const g of guildsWithAd) {
         if (g === og) continue;
         gPairs++;
         const ft = tr.firstGuild.get(g);
         if (ft !== undefined) gLat.push(ft - it.t);
+        if (guildRoot.get(g) === aRoot) { gConnPairs++; if (ft !== undefined) gConnReached++; }
       }
       const of = w.faction[it.author];
       if (facHasAd[1 - of]) { fPairs++; if (tr.firstFaction[1 - of] === tr.firstFaction[1 - of]) fLat.push(tr.firstFaction[1 - of] - it.t); }
@@ -576,18 +673,6 @@ class Metrics {
       whisperMsgsPerSecOver60s: across(this.maxWh60, 60), distinctWhisperTargetsPerMinute: across(this.maxTargets, 1),
     };
 
-    // Static reachability: can gossip get from any client to any other at all (guild, same-faction
-    // friends, same-realm Battle.net friends)? Groups and proximity can only add to this.
-    const parent = new Int32Array(nAd);
-    for (let s = 0; s < nAd; s++) parent[s] = s;
-    const find = (x) => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
-    const union = (a, b) => { a = find(a); b = find(b); if (a !== b) parent[a] = b; };
-    for (const g of w.guilds) { let first = -1; for (let k = 0; k < g.members.length; k++) { const s = w.slot[g.members[k]]; if (s < 0) continue; if (first < 0) first = s; else union(first, s); } }
-    for (let s = 0; s < nAd; s++) {
-      const p = w.adPlayer[s];
-      for (const f of w.charFriends[p]) if (w.slot[f] >= 0) union(s, w.slot[f]);
-      for (const f of w.bnetFriends[p]) if (w.slot[f] >= 0 && w.realm[f] === w.realm[p]) union(s, w.slot[f]);
-    }
     const compSize = new Map();
     for (let s = 0; s < nAd; s++) { const r = find(s); compSize.set(r, (compSize.get(r) || 0) + 1); }
     let largest = 0, singles = 0;
@@ -604,6 +689,7 @@ class Metrics {
       population: {
         realms: w.R, guilds: w.guilds.length, largestGuild: guildMax, guildedShare: round(guilded / w.N, 3),
         charFriendMeanDegree: round(cf / w.N, 2), bnetFriendMeanDegree: round(bf / w.N, 2),
+        bnetOffRealmMeanDegree: w.offRealmEdges ? round(w.offRealmEdges.bnet / w.N, 2) : 0,
         avgAdoptersOnline: round(avgOnline, 1), cells: w.cells.length, posters: w.nPosters,
       },
       items: { posts: this.classCount[0], replies: this.classCount[1], votes: this.classCount[2], trackedCerts: this.classCount[3] },
@@ -627,7 +713,11 @@ class Metrics {
       whispers: this.whispers,
       amplification, window60s, limits, clientLimits, reachability,
       coldJoin: catchup('cold'), rejoin: catchup('rejoin'),
-      boundary: { guild: lat(gLat, gPairs), faction: lat(fLat, fPairs), realm: lat(rLat, rPairs) },
+      boundary: {
+        guild: { ...lat(gLat, gPairs), connectedPairs: gConnPairs, reachedOfConnected: gConnPairs ? round(gConnReached / gConnPairs, 3) : null },
+        faction: lat(fLat, fPairs), realm: lat(rLat, rPairs),
+      },
+      roles: this._roles(D),
       world: w.stats,
       engineStats: extra.engineStats || {},
     };

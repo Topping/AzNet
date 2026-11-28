@@ -1,0 +1,7 @@
+{
+  "extends": "entangled-realm",
+  "name": "entangled-realm-low",
+  "description": "entangled-realm with sparse friend lists: about 5 friends online per player (character + same-realm Battle.net).",
+  "friends": { "meanDegree": 6 },
+  "bnet": { "meanDegree": 9 }
+}

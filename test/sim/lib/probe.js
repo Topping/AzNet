@@ -60,8 +60,11 @@ async function runVariant(args) {
   const tot = (v, a, b) => windowSum(S, v, a, b);
   const clients = res.summary.population.avgAdoptersOnline;
   let k = 0; while (k < S.t.length - 1 && S.t[k] < WARM) k++;
+  const it = res.summary.items, half = T_EVENT + horizon / 2;
   return {
     variant, seed: sc.seed, engine: res.summary.engine, players: sc.players, clients, wallSec: res.summary.wallSec, timing: res.summary.timing,
+    items: it.posts + it.replies + it.votes,
+    afterHalves: { head: tot(S.frames, T_EVENT, half), tail: tot(S.frames, half, T_EVENT + horizon) },
     happened: variant === 'base' || res.world.scriptLog.some(e => e.kind === variant && e.t >= T_EVENT - 1),
     after: { frames: tot(S.frames, T_EVENT, T_EVENT + horizon), bytes: tot(S.bytes, T_EVENT, T_EVENT + horizon), deliveries: tot(deliv, T_EVENT, T_EVENT + horizon) },
     idle: { framesPerSec: tot(S.frames, WARM, T_EVENT + horizon) / (IDLE + horizon), bytesPerSec: tot(S.bytes, WARM, T_EVENT + horizon) / (IDLE + horizon), deliveriesPerSec: tot(deliv, WARM, T_EVENT + horizon) / (IDLE + horizon) },
@@ -91,6 +94,13 @@ function summarise(runs, horizon) {
       deliveriesPerClientPerSec: m(r => r.idle.deliveriesPerSec) / Math.max(1, clients),
     },
     settledBeforeIdle: { posts: m(r => r.settled.posts), votes: m(r => r.settled.votes), certs: m(r => r.settled.certs), digestAgreement: m(r => r.settled.digestAgreement) },
+    // Items a cold joiner is missing (everything published before the event) and the idle network
+    // from T_EVENT (11 min) on, under load-sim's micro names (lib/gate.js microFromProbe).
+    itemsBeforeEvent: m(r => r.items),
+    idleAfter10Min: {
+      after10MinFramesPerClientPer5Min: m(r => r.after.frames) / Math.max(1, clients) * (300 / horizon),
+      after10MinTrend: m(r => (r.afterHalves.head > 0 ? r.afterHalves.tail / r.afterHalves.head : (r.afterHalves.tail > 0 ? 10 : 0))),
+    },
     events: {},
   };
   for (const [kind, label] of EVENTS) {
@@ -117,6 +127,27 @@ function printPoint(r) {
     EVENTS.map(([kind, label]) => { const e = r.events[kind]; return [label, pm(e.frames), pm(e.bytes), pm(e.deliveries), e.bytes.mean == null ? 'n/a' : (e.bytes.mean / Math.max(1, r.clients)).toFixed(1), e.bytes.n]; }));
 }
 
+// Worker-pool tasks for one probe point (every variant x every seed). Shared with --profile.
+function probeTasks(scenario, set, { seeds = 8, horizon = 300, addonDir, pi = 0, labelPrefix = 'probe ' } = {}) {
+  const base = loadScenario(scenario, set);
+  const tasks = [];
+  for (let k = 0; k < seeds; k++) {
+    const s = { ...set, seed: base.seed + k };
+    const sc = loadScenario(scenario, s);
+    const adopters = sc.players * sc.adoption.rate;
+    const lua = sc.engine === 'lua' || (sc.engine === 'auto' && adopters <= sc.luaMaxAdopters);
+    for (const variant of ['base', ...EVENTS.map(e => e[0])]) {
+      tasks.push({
+        scenario, set: s, addonDir, pi, probe: true,
+        extraArgs: ['--probe', '--probe-child', variant, '--probe-gap', String(horizon)],
+        label: `${labelPrefix}seed=${s.seed} ${variant}`,
+        memMB: Math.round(lua ? 300 + adopters * 2.5 : 150 + adopters * 0.25),
+      });
+    }
+  }
+  return tasks;
+}
+
 async function probe(args) {
   if (args.probeChild) { const r = await runVariant(args); r.scenarioName = loadScenario(args.scenario, args.set).name; console.log(JSON.stringify(r)); return; }
   const horizon = args.probeGap || 300;
@@ -125,24 +156,11 @@ async function probe(args) {
   const points = dim ? dim.values : [null];
   const base = loadScenario(args.scenario, args.set);
   const seeds = args.seeds || 8;
-  const variants = ['base', ...EVENTS.map(e => e[0])];
   const tasks = [];
   points.forEach((v, pi) => {
-    for (let k = 0; k < seeds; k++) {
-      const set = { ...args.set, seed: base.seed + k };
-      if (dim) set[dim.key] = v;
-      const sc = loadScenario(args.scenario, set);
-      const adopters = sc.players * sc.adoption.rate;
-      const lua = sc.engine === 'lua' || (sc.engine === 'auto' && adopters <= sc.luaMaxAdopters);
-      for (const variant of variants) {
-        tasks.push({
-          scenario: args.scenario, set, addonDir: args.addonDir, pi,
-          extraArgs: ['--probe', '--probe-child', variant, '--probe-gap', String(horizon)],
-          label: `probe ${dim ? dim.key + '=' + v + ' ' : ''}seed=${set.seed} ${variant}`,
-          memMB: Math.round(lua ? 300 + adopters * 2.5 : 150 + adopters * 0.25),
-        });
-      }
-    }
+    const set = { ...args.set };
+    if (dim) set[dim.key] = v;
+    tasks.push(...probeTasks(args.scenario, set, { seeds, horizon, addonDir: args.addonDir, pi, labelPrefix: `probe ${dim ? dim.key + '=' + v + ' ' : ''}` }));
   });
   let lastPct = -1;
   const onDone = args.quiet || args.json ? undefined : (r, d, n) => {
@@ -165,10 +183,13 @@ async function probe(args) {
         return { name, exponent: e == null ? null : Math.round(e * 100) / 100, flag: e == null ? 'n/a (non-positive or missing values)' : e > 1.05 ? 'SUPERLINEAR' : (limit < 1 && e > limit ? 'over budget' : 'ok') };
       });
   }
-  const out = { points: perPoint, growth, pool };
+  const gate = require('./gate');
+  const micro = perPoint.map((r, pi) => ({ label: `${base.name}${dim ? ' ' + dim.key + '=' + points[pi] : ''} [${r.engine}]`, events: gate.microFromProbe(r) }));
+  const out = { points: perPoint, growth, micro, pool };
   if (args.json) console.log(JSON.stringify(out, null, 1));
   else {
     for (const r of perPoint) printPoint(r);
+    gate.printMicro(micro);
     if (growth) {
       console.log(`\nGrowth with network size (exponent b in quantity ~ clients^b). Per-client idle load should stay flat (budget b <= ${BUDGETS.growthExponent});`);
       console.log('a network-wide per-event cost with b > 1 means every client pays more per event as the network grows.\n');
@@ -182,6 +203,7 @@ async function probe(args) {
     fs.writeFileSync(f, JSON.stringify(out, null, 1));
     if (!args.json) console.log(`  Wrote ${f}`);
   }
+  gate.finish(args, { runs: [], scaling: [], micro });
 }
 
-module.exports = { probe, probeScenario, EVENTS };
+module.exports = { probe, probeScenario, probeTasks, summarise, EVENTS };
