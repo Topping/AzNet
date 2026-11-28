@@ -319,7 +319,8 @@ class AbstractEngine {
     this.tokLast[s] = now;
     const wt = this.whTargets[s];
     if (wt) for (const [t, at] of wt) if (now - at >= 60) wt.delete(t);
-    const maxPri = this.world.combat[p] ? PRI_HIGH : PRI_LOW;
+    if (this.world.combat[p]) return;            // Wire: nothing goes out in lockdown, own posts included (phase 3)
+    const maxPri = PRI_LOW;
     const inst = !!this.world.instance[p];
     let sent = 0;
     // Wire.Flush: highest priority first; in a queue the first of its 32 oldest entries whose message class has

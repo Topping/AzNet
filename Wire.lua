@@ -14,7 +14,7 @@
 --      there), and at most 5 distinct whisper targets per minute. 3 priority
 --      queues (HIGH = own actions, NORMAL = beacons/certs, LOW = sync), with
 --      echo-cancellation when another peer broadcasts the same item first.
---    * Pauses background queues during InCombatLockdown() (0.0 ms combat cost).
+--    * Sends nothing during lockdown (InCombatLockdown / encounter): every queue waits.
 --    * Inbound per-sender sliding rate cap defeats packet-flood attacks.
 -------------------------------------------------------------------------------
 local A = AzNet
@@ -262,8 +262,10 @@ function W.Flush(now)
     W.DrainDeferred()
     now = now or A.MonoTime()
     refillBucket(now)
-    local lockdown = A.InLockdown()
-    local maxPrio = lockdown and W.PRI_HIGH or W.PRI_LOW
+    -- Nothing at all goes out in lockdown (12.0 refuses addon comms during an encounter, result 11): our own
+    -- posts wait in the HIGH queue too and leave first once it ends.
+    if A.InLockdown() then return end
+    local maxPrio = W.PRI_LOW
     local instanced = inInstance()
     local sentThisTick = 0
 
