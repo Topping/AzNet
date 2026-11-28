@@ -6,9 +6,9 @@
 //   full      large-scale confidence: adds seeds, the 390-client Lua cold start and 100k clients
 // Tasks run as parallel worker processes (lib/pool.js).
 //
-// Every profile also carries the entangled-realm gate (see ENTANGLED below): the adoption ladder at a fixed
+// Every profile also carries the entangled-realm gate (see entangled() below): the adoption ladder at a fixed
 // realm (scaling: 'adoption'), a mesh-size sweep at fixed local degree (scaling: 'mesh'), one probe for the
-// micro: budgets and one real-Lua run of the preset. run.js turns the groups into growth exponents.
+// micro: budgets and real-Lua runs of the preset. run.js turns the groups into growth exponents.
 
 const A = { engine: 'abstract' }, L = { engine: 'lua' };
 const t = (scenario, set, extra) => ({ scenario, set, label: `${scenario}${set.players ? ' ' + set.players : ''} [${set.engine}]`, ...extra });
