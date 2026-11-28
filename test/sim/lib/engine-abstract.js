@@ -65,7 +65,7 @@ class ChanStat {
   note(slot, now) {
     const old = this.map.get(slot);
     if (old !== undefined) {
-      const ob = Math.floor(old / 10), oi = ob & 31;
+      const ob = Math.floor(old / 10), oi = ob & 63;
       if (this.epoch[oi] === ob && this.ring[oi] > 0) this.ring[oi]--;
     }
     const nb = Math.floor(now / 10), ni = nb & 63;
