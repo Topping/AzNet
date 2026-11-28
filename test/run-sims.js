@@ -3,13 +3,19 @@
 // available cores, collects each child's JSON and prints one table (mean and min..max across seeds).
 //
 //   node test/run-sims.js                                   tiers 20,80,200,500 x seed 42
+//   node test/run-sims.js --profile quick                   dev-loop smoke: tiers 20,80,200 x 3 seeds   (~15 s)
+//   node test/run-sims.js --profile standard                tiers 20,80,200,500 x 5 seeds                (~1.5 min)
+//   node test/run-sims.js --profile full                    tiers 20,80,200,500 x 10 seeds               (~3 min)
+//                                                           (explicit --tiers/--seeds/--duration override a profile)
 //   node test/run-sims.js --tiers 20,80 --seeds 42,1-4      seed lists and ranges
-//   node test/run-sims.js --concurrency 12                  default: logical cores - 2, also capped by memory
+//   node test/run-sims.js --concurrency 12                  THREAD budget; default: logical cores - 2, also capped by memory
+//   node test/run-sims.js --workers 4                       worker threads per run (default: by tier, see workersForTier)
 //   node test/run-sims.js --duration 120                    forwarded to load-sim.js
 //   node test/run-sims.js --out matrix.json                 write the collected results (+ summary) as JSON
 //   node test/run-sims.js -- --some-load-sim-flag           everything after `--` is forwarded to every child
 //
-// Scheduling: biggest tiers first; a job starts when a slot is free AND its estimated memory fits in the
+// Scheduling: biggest tiers first; every run uses `workers` threads (big tiers are partitioned across worker
+// threads inside the run, see load-sim.js --workers); a job starts when enough threads are free AND its estimated memory fits in the
 // budget (free RAM at start x 0.85 unless --mem-budget-mb is given). Estimates per tier are refined from
 // the peak RSS that finished children report.
 
@@ -20,6 +26,19 @@ const { spawn } = require('node:child_process');
 
 const LOAD_SIM = path.join(__dirname, 'load-sim.js');
 const DEFAULT_TIERS = [20, 80, 200, 500];
+
+// Wall-time targets on a 24-logical-core machine with the wasmoon runtime; all use the full 240 s scenario so
+// their numbers are directly comparable with each other and with test/baselines/.
+const PROFILES = {
+  quick: { tiers: [20, 80, 200], seeds: [42, 1, 2] },
+  standard: { tiers: [20, 80, 200, 500], seeds: [42, 1, 2, 3, 4] },
+  full: { tiers: [20, 80, 200, 500], seeds: [42, 1, 2, 3, 4, 5, 6, 7, 8, 9] },
+};
+
+// Worker threads used inside one run. Results do not depend on this (see load-sim.js), only wall time does.
+function workersForTier(tier, threadBudget) {
+  return Math.max(1, Math.min(8, threadBudget, Math.ceil(tier / 50)));
+}
 
 // Rough peak RSS per child (MB) before any child has reported a real figure.
 function defaultMemEstimateMb(tier) {
@@ -45,7 +64,7 @@ function parseList(str, what) {
 
 function parseArgs(argv) {
   const opts = {
-    tiers: DEFAULT_TIERS.slice(), seeds: [42], concurrency: null, duration: null, out: null,
+    tiers: null, seeds: null, profile: null, workers: null, concurrency: null, duration: null, out: null,
     memBudgetMb: null, quiet: false, passthrough: [], help: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -61,6 +80,8 @@ function parseArgs(argv) {
     if (a === '--tiers' || a === '--tier') opts.tiers = parseList(val(), 'tier');
     else if (a === '--seeds' || a === '--seed') opts.seeds = parseList(val(), 'seed');
     else if (a === '--concurrency' || a === '-j') opts.concurrency = Number(val());
+    else if (a === '--profile') opts.profile = val();
+    else if (a === '--workers') opts.workers = Number(val());
     else if (a === '--duration') opts.duration = Number(val());
     else if (a === '--out') opts.out = val();
     else if (a === '--mem-budget-mb') opts.memBudgetMb = Number(val());
@@ -69,6 +90,11 @@ function parseArgs(argv) {
     else throw new Error(`unknown argument: ${a}`);
   }
   if (opts.concurrency !== null && !(opts.concurrency >= 1)) throw new Error('--concurrency must be >= 1');
+  if (opts.profile && !PROFILES[opts.profile]) throw new Error(`unknown profile ${opts.profile}; available: ${Object.keys(PROFILES).join(', ')}`);
+  if (opts.workers !== null && !(Number.isInteger(opts.workers) && opts.workers >= 1)) throw new Error('--workers must be an integer >= 1');
+  const prof = opts.profile ? PROFILES[opts.profile] : { tiers: DEFAULT_TIERS, seeds: [42] };
+  if (!opts.tiers) opts.tiers = prof.tiers.slice();
+  if (!opts.seeds) opts.seeds = prof.seeds.slice();
   if (opts.seeds.some(s => s <= 0)) throw new Error('seeds must be positive integers');
   return opts;
 }
@@ -106,7 +132,7 @@ function cpuSampler(intervalMs = 500) {
 
 function runJob(job, opts) {
   return new Promise((resolve) => {
-    const args = [LOAD_SIM, '--tier', String(job.tier), '--seed', String(job.seed), '--json'];
+    const args = [LOAD_SIM, '--tier', String(job.tier), '--seed', String(job.seed), '--workers', String(job.workers), '--json'];
     if (opts.duration) args.push('--duration', String(opts.duration));
     args.push(...opts.passthrough);
     const t0 = Date.now();
@@ -135,34 +161,40 @@ async function runMatrix(opts, log = () => {}) {
   const est = (tier) => memEst.get(tier) || defaultMemEstimateMb(tier);
 
   const jobs = [];
-  for (const tier of opts.tiers) for (const seed of opts.seeds) jobs.push({ tier, seed });
+  for (const tier of opts.tiers) {
+    for (const seed of opts.seeds) jobs.push({ tier, seed, workers: opts.workers || workersForTier(tier, concurrency) });
+  }
   jobs.sort((a, b) => b.tier - a.tier || a.seed - b.seed);
 
   const pending = jobs.slice();
   const running = new Set();
   const done = [];
-  let memInUse = 0, peakParallel = 0;
+  let memInUse = 0, threadsInUse = 0, peakParallel = 0, peakThreads = 0;
   const sampler = cpuSampler();
   const t0 = Date.now();
 
   log(`run-sims: ${jobs.length} job(s) = tiers [${opts.tiers.join(',')}] x seeds [${opts.seeds.join(',')}] | ` +
-      `concurrency ${concurrency} of ${cores} logical cores | memory budget ${memBudgetMb} MB`);
+      `thread budget ${concurrency} of ${cores} logical cores | memory budget ${memBudgetMb} MB`);
 
   await new Promise((resolveAll) => {
     const pump = () => {
-      while (pending.length && running.size < concurrency) {
-        // First pending job (largest first) that fits the memory budget; always allow one job to run.
+      while (pending.length && threadsInUse < concurrency) {
+        // First pending job (largest first) that fits the thread and memory budgets; always allow one job to run.
         let pick = -1;
         for (let i = 0; i < pending.length; i++) {
-          if (running.size === 0 || memInUse + est(pending[i].tier) <= memBudgetMb) { pick = i; break; }
+          const fits = threadsInUse + pending[i].workers <= concurrency && memInUse + est(pending[i].tier) <= memBudgetMb;
+          if (running.size === 0 || fits) { pick = i; break; }
         }
         if (pick < 0) break;
         const job = pending.splice(pick, 1)[0];
         const reserved = est(job.tier);
         memInUse += reserved;
+        threadsInUse += job.workers;
+        peakThreads = Math.max(peakThreads, threadsInUse);
         const p = runJob(job, opts).then((res) => {
           running.delete(p);
           memInUse -= reserved;
+          threadsInUse -= job.workers;
           if (res.ok && res.result.peakRssMb) {
             memEst.set(job.tier, Math.max(memEst.get(job.tier) || 0, Math.round(res.result.peakRssMb * 1.1)));
           }
@@ -186,7 +218,7 @@ async function runMatrix(opts, log = () => {}) {
   return {
     meta: {
       tiers: opts.tiers, seeds: opts.seeds, durationSec: opts.duration || null, passthrough: opts.passthrough,
-      cores, concurrency, peakParallel, memBudgetMb, wallSec: Number(wallSec.toFixed(1)),
+      profile: opts.profile || null, cores, concurrency, peakParallel, peakThreads, memBudgetMb, wallSec: Number(wallSec.toFixed(1)),
       cpuUtilMean: Number(cpu.mean.toFixed(3)), cpuUtilPeak: Number(cpu.peak.toFixed(3)),
       childCpuSec: Number(childCpuSec.toFixed(1)),
       childCpuCoresAvg: Number((childCpuSec / Math.max(wallSec, 0.001)).toFixed(2)),
@@ -246,7 +278,7 @@ function renderTable(rows, columns = COLUMNS) {
 function renderFooter(meta) {
   return `wall ${meta.wallSec}s | system CPU mean ${(meta.cpuUtilMean * 100).toFixed(0)}% peak ${(meta.cpuUtilPeak * 100).toFixed(0)}% ` +
          `of ${meta.cores} logical cores | children used ${meta.childCpuSec}s CPU = ${meta.childCpuCoresAvg} cores avg | ` +
-         `peak parallel jobs ${meta.peakParallel}`;
+         `peak parallel jobs ${meta.peakParallel} (${meta.peakThreads} threads)`;
 }
 
 async function main(argv) {
@@ -258,7 +290,7 @@ async function main(argv) {
     process.exit(2);
   }
   if (opts.help) {
-    console.log('usage: node test/run-sims.js [--tiers 20,80,200,500] [--seeds 42,1-4] [--concurrency N] [--duration S]\n' +
+    console.log('usage: node test/run-sims.js [--profile quick|standard|full] [--tiers 20,80,200,500] [--seeds 42,1-4] [--concurrency N] [--workers N] [--duration S]\n' +
                 '                             [--out file] [--mem-budget-mb N] [--quiet] [-- <load-sim flags>]');
     return;
   }
@@ -272,6 +304,6 @@ async function main(argv) {
   if (matrix.failures.length) process.exit(1);
 }
 
-module.exports = { runMatrix, summarize, renderTable, renderFooter, parseArgs, parseList, COLUMNS };
+module.exports = { PROFILES, workersForTier, runMatrix, summarize, renderTable, renderFooter, parseArgs, parseList, COLUMNS };
 
 if (require.main === module) main(process.argv.slice(2));
