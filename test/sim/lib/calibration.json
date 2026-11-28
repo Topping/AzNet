@@ -1,24 +1,24 @@
 {
  "fittedFrom": {
-  "scenario": "unnamed",
-  "players": 150,
+  "scenario": "launch-day-390",
+  "players": 1300,
   "seed": 1
  },
  "sizes": {
   "B": 71,
-  "S": 194,
+  "S": 200,
   "W": 13,
   "K_base": 95,
   "V_base": 81,
-  "P_base": 93,
-  "P_ratio": 0.729,
-  "R_base": 101,
-  "R_ratio": 0.799,
+  "P_base": 83,
+  "P_ratio": 0.788,
+  "R_base": 105,
+  "R_ratio": 0.696,
   "chunkHeader": 10
  },
  "samples": {
-  "P": 9,
-  "R": 24,
-  "meanNameLen": 10.3
+  "P": 14,
+  "R": 20,
+  "meanNameLen": 11.2
  }
 }
