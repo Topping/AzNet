@@ -545,3 +545,72 @@ test('6. Mute is a display filter: a muted author is hidden locally but still co
   assert.ok(carol.json(`AzNet.GetPost(${JSON.stringify(postId)})`), 'Carol received the post through the muting relay');
   assert.equal(digest(carol), digest(bob), 'muter and non-muter agree on the digest');
 });
+
+test('7. Quota accounting and negative cache: votes do not use up the quota; refused envelopes are not offered again', () => {
+  const bus = createMeshBus();
+  const xena = bus.addNode('Xena', { guild: 'Vanguard' });
+  const relay = bus.addNode('Relay', { guild: 'Vanguard' });
+  const bob = bus.addNode('Bob', { guild: null });   // never hears Xena: her key stays multi-hop (trust 0) for him
+
+  // Xena authors 23 posts and votes on 12 of them: 3 posts more than an unverified author may store (20).
+  xena.exec(`
+    for i = 1, 23 do
+      local p = assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "Post " .. i, body = "body " .. i }))
+      if i <= 12 then AzNet.Vote(p.id, 1) end
+    end
+  `);
+  bus.tickAll(400, 0.25);
+  assert.equal(relay.json(`select(2, AzNet.Store.Digest())`), 35, 'the relay (direct peer, quota 80) holds all 23 posts + 12 votes');
+
+  // One anti-entropy round Relay -> Bob at store level; votes are handed over FIRST (the worst case for the old
+  // accounting, where every stored vote used up one unit of the author's quota).
+  const round = () => {
+    const bloom = bob.exec(`return AzNet.Crypto.BloomEncode(AzNet.Store.BuildBloom("t7"))`);
+    const lines = relay.json(`(function()
+      local out = {}
+      local missing = AzNet.Store.MissingForBloom(AzNet.Crypto.BloomDecode(${JSON.stringify(bloom)}), 200)
+      table.sort(missing, function(a, b) if a.kind ~= b.kind then return a.kind > b.kind end return a.id < b.id end)
+      for _, e in ipairs(missing) do
+        out[#out + 1] = AzNet.Wire.EncodeCert(AzNet.Store.GetCert(e.author, e.kid))
+        out[#out + 1] = AzNet.Wire.EncodeEnvelope(e)
+      end
+      return out
+    end)()`);
+    for (const line of lines) {
+      bob.exec(`
+        local line = ${JSON.stringify(line)}
+        if line:sub(1, 1) == "K" then AzNet.Store.IngestCert(AzNet.Wire.DecodeCert(line), "Relay-Forever")
+        else AzNet.Store.IngestEnvelope(AzNet.Wire.DecodeEnvelope(line), "Relay-Forever") end
+      `);
+    }
+    return lines.length / 2;
+  };
+
+  assert.equal(round(), 35, 'first round offers everything');
+  const held = bob.json(`(function()
+    local n = { P = 0, V = 0 }
+    for _, e in pairs(AzNet.RealmDB().envs) do n[e.kind] = n[e.kind] + 1 end
+    return { P = n.P, V = n.V, quota = AzNet.Store.stats.rejectedQuota, cached = AzNet.Store.RejectedCount() }
+  end)()`);
+  assert.equal(held.V, 12, 'all votes stored');
+  assert.equal(held.P, 20, 'the full quota of 20 posts stored - votes did not count against it');
+  assert.equal(held.quota, 3, 'three posts refused by the quota');
+  assert.equal(held.cached, 3, 'and remembered');
+
+  assert.equal(round(), 0, 'second round: the refused posts are advertised in the summary and not offered again');
+
+  // A refused envelope that arrives anyway (live broadcast, another relay) is dropped from the cache, unverified.
+  const bobIds = new Set(bob.json(`(function() local o = {} for id in pairs(AzNet.RealmDB().envs) do o[#o + 1] = id end return o end)()`));
+  const refused = relay.json(`(function()
+    local o = {}
+    for id, e in pairs(AzNet.RealmDB().envs) do o[#o + 1] = { id = id, line = AzNet.Wire.EncodeEnvelope(e) } end
+    return o
+  end)()`).filter(x => !bobIds.has(x.id));
+  assert.equal(refused.length, 3);
+  for (const x of refused) {
+    bob.exec(`AzNet.Store.IngestEnvelope(AzNet.Wire.DecodeEnvelope(${JSON.stringify(x.line)}), "Relay-Forever")`);
+  }
+  const after = bob.json(`{ quota = AzNet.Store.stats.rejectedQuota, cached = AzNet.Store.stats.rejectedCached }`);
+  assert.equal(after.quota, 3, 'no second quota evaluation');
+  assert.equal(after.cached, 3, 'answered from the negative cache');
+});

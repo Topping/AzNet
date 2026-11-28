@@ -640,8 +640,14 @@ local function handlePayload(line, chan, sender)
         Y.TouchPeer(sender, sender == cert.author and cert.kid or nil, chan, nil, nil)
         Wire.CancelEcho("K_" .. cert.kid, chan)
         notePeerCert(sender, cert.kid)
-        local ok = Store.IngestCert(cert, sender)
-        if ok then flushPendingForCert(cert.author, cert.kid) end
+        local ok, why = Store.IngestCert(cert, sender)
+        if ok then
+            flushPendingForCert(cert.author, cert.kid)
+        elseif why == "shadowed by direct key" then
+            -- The key is refused for good: let the store put the parked envelopes into its negative cache
+            -- (it now answers "rejected key" instead of "missing cert") instead of asking for the cert again.
+            flushPendingForCert(cert.author, cert.kid)
+        end
         return
     end
 

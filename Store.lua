@@ -14,8 +14,15 @@
 --    * Every envelope requires a valid Schnorr signature from a known CERT.
 --    * Posts/Replies require a 6-bit Hashcash PoW stamp (0-bit for votes/certs).
 --    * Unverified multi-hop keys (trust == 0) have capped vote weight (+2 max
---      net boost per post) and strict per-author storage quotas (20 vs 80),
---      and are evicted FIRST when SavedVariables reaches capacity.
+--      net boost per post) and strict per-author storage quotas (20 vs 80
+--      posts + replies; votes and deletes are not counted - a vote is one
+--      slot per voter and target), and are evicted FIRST when SavedVariables
+--      reaches capacity. TRUST_WITNESSED is reserved: nothing assigns it,
+--      because a relay vouching for a key is exactly what a Sybil can fake.
+--    * Negative cache: an envelope refused for a reason that is a property of
+--      its content and our state (quota, age, unauthorized delete, malformed,
+--      refused key, superseded vote) is remembered for a while and advertised
+--      in our Bloom summary, so no peer keeps offering it.
 --
 --  Store Digest (what peers compare to decide whether to reconcile):
 --    * Covers ENVELOPES ONLY: four 16-bit words, each the sum mod 65521 of a
@@ -50,7 +57,7 @@ S.TRUST_DIRECT = 2
 
 S.stats = {
     accepted = 0, duplicate = 0, rejectedSig = 0, rejectedPoW = 0,
-    rejectedSkew = 0, rejectedSchema = 0, rejectedQuota = 0, evicted = 0,
+    rejectedSkew = 0, rejectedSchema = 0, rejectedQuota = 0, evicted = 0, rejectedCached = 0,
 }
 
 -- Runtime indexes rebuilt cleanly on load / updated incrementally
@@ -62,7 +69,11 @@ local idx = {
     repliesByRoot = {},-- rootId -> { id, ... }
     votesByTarget = {},-- targetId -> { [voterKey] = env }
     tombstones = {},   -- targetId -> deleteEnv
-    authorCount = {},  -- authorKey -> count
+    authorCount = {},  -- authorKey -> number of stored posts + replies (what the per-author quota limits)
+    rej = {},          -- negative cache: item key (id:ts) -> monotonic expiry; survives RebuildIndex
+    rejCount = 0,
+    rejKeys = {},      -- author:kid of certs we refused -> monotonic expiry
+    rejKeyCount = 0,
     hk = {},           -- id -> first 9 bytes of SHA-256(id:ts) of the indexed version (digest words + shard byte)
     dg = { 0, 0, 0, 0 },-- running digest words (sums mod 65521)
     envCount = 0,
@@ -101,6 +112,62 @@ local function itemKey(id, ts)
     return id .. ":" .. string.format("%.0f", ts or 0)
 end
 S.ItemKey = itemKey
+
+-------------------------------------------------------------------------------
+--  Negative cache (bounded, per session)
+--  Only refusals that depend on the envelope's id-covered content and on our
+--  own state are remembered. A bad signature or PoW is NOT: both lie outside
+--  the id, so a forger could otherwise poison the id of a genuine envelope.
+-------------------------------------------------------------------------------
+S.REJECT_CACHE_MAX = 512
+S.REJECT_KEYS_MAX = 128
+S.REJECT_TTL = 3600
+
+local function cachePut(tbl, countField, maxN, key, ttl)
+    local mNow = A.MonoTime()
+    if not tbl[key] then
+        if idx[countField] >= maxN then
+            local soonestK, soonestAt
+            for k, exp in pairs(tbl) do
+                if exp <= mNow then
+                    tbl[k] = nil
+                    idx[countField] = idx[countField] - 1
+                elseif not soonestAt or exp < soonestAt then
+                    soonestK, soonestAt = k, exp
+                end
+            end
+            if idx[countField] >= maxN and soonestK then
+                tbl[soonestK] = nil
+                idx[countField] = idx[countField] - 1
+            end
+        end
+        idx[countField] = idx[countField] + 1
+    end
+    tbl[key] = mNow + (ttl or S.REJECT_TTL)
+end
+
+local function cacheHas(tbl, countField, key)
+    local exp = tbl[key]
+    if not exp then return false end
+    if exp <= A.MonoTime() then
+        tbl[key] = nil
+        idx[countField] = idx[countField] - 1
+        return false
+    end
+    return true
+end
+
+local function rejectRemember(key, ttl) cachePut(idx.rej, "rejCount", S.REJECT_CACHE_MAX, key, ttl) end
+local function rejectHas(key) return cacheHas(idx.rej, "rejCount", key) end
+
+-- Is this envelope version in the negative cache (refused earlier, do not ask for it or offer it again)?
+function S.IsRejected(id, ts)
+    return rejectHas(itemKey(id, ts))
+end
+
+function S.RejectedCount()
+    return idx.rejCount
+end
 
 -- Incremental, order-independent digest over stored envelopes (see the file header). The four words of an item
 -- are bytes 1-8 of SHA-256(id:ts); adding an item adds them mod 65521, removing it subtracts them.
@@ -266,6 +333,7 @@ function S.IngestCert(cert, directSender)
             incomingTrust = S.TRUST_DIRECT      -- the very key the author announced directly
         else
             S.stats.rejectedQuota = S.stats.rejectedQuota + 1
+            cachePut(idx.rejKeys, "rejKeyCount", S.REJECT_KEYS_MAX, author .. ":" .. kid)
             return false, "shadowed by direct key"
         end
     end
@@ -286,6 +354,7 @@ function S.IngestCert(cert, directSender)
     local best = S.BestCertForAuthor(author)
     if best and (best.trust or 0) >= S.TRUST_DIRECT and incomingTrust < S.TRUST_DIRECT then
         S.stats.rejectedQuota = S.stats.rejectedQuota + 1
+        cachePut(idx.rejKeys, "rejKeyCount", S.REJECT_KEYS_MAX, ck)
         return false, "shadowed by direct key"
     end
 
@@ -387,7 +456,9 @@ local function indexAdd(e)
     idx.byId[e.id] = e
     digestAdd(e)
     local ak = e.author .. ":" .. e.kid
-    idx.authorCount[ak] = (idx.authorCount[ak] or 0) + 1
+    if e.kind == "P" or e.kind == "R" then
+        idx.authorCount[ak] = (idx.authorCount[ak] or 0) + 1
+    end
     local d = e.data or parsePayload(e.kind, e.wire)
     e.data = d
     if not d then return end
@@ -424,8 +495,10 @@ local function indexRemove(e)
     idx.byId[e.id] = nil
     digestRemove(e)
     local ak = e.author .. ":" .. e.kid
-    local c = (idx.authorCount[ak] or 0) - 1
-    idx.authorCount[ak] = c > 0 and c or nil
+    if e.kind == "P" or e.kind == "R" then
+        local c = (idx.authorCount[ak] or 0) - 1
+        idx.authorCount[ak] = c > 0 and c or nil
+    end
     local d = e.data
     if not d then return end
     if e.kind == "P" then
@@ -558,25 +631,40 @@ function S.IngestEnvelope(env, directSender)
         return false, "invalid fields"
     end
 
+    local expectedId = S.MakeEnvId(kind, author, kid, ts, wire)
+    if env.id and env.id ~= expectedId then
+        S.stats.rejectedSchema = S.stats.rejectedSchema + 1
+        return false, "id mismatch"
+    end
+    local rejKey = itemKey(expectedId, ts)
+    if rejectHas(rejKey) then
+        S.stats.rejectedCached = S.stats.rejectedCached + 1
+        return false, "rejected before"
+    end
+
     local now = A.Now()
     if ts > now + S.MAX_SKEW or now - ts > S.TTL_SECONDS then
         S.stats.rejectedSkew = S.stats.rejectedSkew + 1
+        -- too old stays too old; a future timestamp becomes valid, so remember that one only briefly
+        rejectRemember(rejKey, (ts > now + S.MAX_SKEW) and 120 or nil)
         return false, "timestamp out of window"
     end
 
+    local ak = author .. ":" .. kid
     local cert = S.GetCert(author, kid)
     if not cert then
+        if cacheHas(idx.rejKeys, "rejKeyCount", ak) then
+            -- signed by a key whose cert we refused (shadowed by a pinned / direct key): asking for the cert
+            -- again cannot help
+            S.stats.rejectedCached = S.stats.rejectedCached + 1
+            rejectRemember(rejKey)
+            return false, "rejected key"
+        end
         S.stats.rejectedSig = S.stats.rejectedSig + 1
         return false, "missing cert", author, kid
     end
     if directSender and A.NormalizeAuthor(directSender) == author and (cert.trust or 0) < S.TRUST_DIRECT then
         cert.trust = S.TRUST_DIRECT
-    end
-
-    local expectedId = S.MakeEnvId(kind, author, kid, ts, wire)
-    if env.id and env.id ~= expectedId then
-        S.stats.rejectedSchema = S.stats.rejectedSchema + 1
-        return false, "id mismatch"
     end
 
     local rdb = A.RealmDB()
@@ -587,15 +675,19 @@ function S.IngestEnvelope(env, directSender)
             -- Fall through to full verification before replacing
         else
             S.stats.duplicate = S.stats.duplicate + 1
+            -- an older version of a vote we hold: the peer's summary key (id:ts) differs from ours, so it
+            -- would offer it again every round
+            if kind == "V" and ts < existing.ts then rejectRemember(rejKey) end
             return false, "duplicate"
         end
     end
 
-    -- Per-author storage quota check (prevents Sybil storage exhaustion)
-    local ak = author .. ":" .. kid
+    -- Per-author storage quota (prevents Sybil storage exhaustion). It limits posts and replies, and only those
+    -- are counted: a vote is one bounded slot per (voter, target) and must not use up the author's allowance.
     local quota = (cert.trust or 0) >= S.TRUST_WITNESSED and S.QUOTA_VERIFIED or S.QUOTA_UNVERIFIED
-    if not existing and (idx.authorCount[ak] or 0) >= quota and kind ~= "V" and kind ~= "D" then
+    if not existing and (kind == "P" or kind == "R") and (idx.authorCount[ak] or 0) >= quota then
         S.stats.rejectedQuota = S.stats.rejectedQuota + 1
+        rejectRemember(rejKey)
         return false, "author quota exceeded"
     end
 
@@ -613,6 +705,8 @@ function S.IngestEnvelope(env, directSender)
     local parsed = parsePayload(kind, wire)
     if not parsed then
         S.stats.rejectedSchema = S.stats.rejectedSchema + 1
+        -- (not for votes: their id covers the target only, so a forged body must not shadow the real vote)
+        if kind ~= "V" then rejectRemember(rejKey) end
         return false, "malformed payload"
     end
 
@@ -621,6 +715,7 @@ function S.IngestEnvelope(env, directSender)
         local targetEnv = rdb.envs[parsed.target]
         if targetEnv and (targetEnv.author ~= author or targetEnv.kid ~= kid) then
             S.stats.rejectedSig = S.stats.rejectedSig + 1
+            rejectRemember(rejKey)
             return false, "unauthorized delete"
         end
     end
@@ -939,6 +1034,11 @@ function S.BuildBloom(salt)
     local bf = Crypto.BloomNew(salt)
     local rdb = A.RealmDB()
     for id, e in pairs(rdb.envs) do Crypto.BloomAdd(bf, itemKey(id, e.ts)) end
+    -- Advertise what we refused as if we held it: nobody should keep offering those.
+    local mNow = A.MonoTime()
+    for key, exp in pairs(idx.rej) do
+        if exp > mNow then Crypto.BloomAdd(bf, key) end
+    end
     return bf
 end
 
