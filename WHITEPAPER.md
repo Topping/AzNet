@@ -101,7 +101,9 @@ sequenceDiagram
 ```
 
 ### Why Sync Doesn't Flood the Server
-* **O(1) Idle Equality Check:** Every `B` beacon carries an order-independent commutative rolling digest (`topDigest`) across stored IDs ([Store.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/AzNet/Store.lua#L70-L91)). When two peers have matching digests, **zero sync packets are sent**.
+* **O(1) Idle Equality Check:** Every `B` beacon carries an order-independent store digest (`topDigest`): four 16-bit words, each the sum mod 65521 of a slice of `SHA-256(id:ts)` over all stored **envelopes**. It is maintained incrementally (one hash per accepted envelope). When two peers have matching digests, **zero sync packets are sent**.
+* **Certs are not reconciled on their own.** A cert is only needed to verify an envelope, so it is not part of the digest or of the Bloom summary: a `K` frame accompanies an envelope only when the receiver cannot be shown to hold that key already (it announced the key itself, relayed the cert or an envelope signed by it, its summary contains an envelope signed by it, or the sender already gave it the cert). A receiver that still lacks a cert parks the envelope and asks for it with `W K_<kid>`. Reconciling every cert with every peer would cost N certs x N clients and could never converge beyond the cert cache (500).
+* **Key pinning without certs:** a beacon carries the sender's public key and the chat server authenticates the sender name, so every beacon pins `(name -> key)` locally. A pinned name refuses gossip certs with any other key, and the matching cert is trusted as `TRUST_DIRECT` whoever relays it.
 * **Salted 1,024-bit Bloom Filters:** When digests differ, peers exchange a 128-byte (171 Base64 char) 3-hash Bloom filter (`S` frame). For $n = 150$ items across $m = 1024$ bits with $k = 3$ hashes, the false-positive rate is:
 
 $$p_{\text{fp}} \approx \left(1 - e^{-kn/m}\right)^k \approx 4.5\%$$

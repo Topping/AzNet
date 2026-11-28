@@ -213,7 +213,7 @@ All of it is in the JSON of every run; `run-sims.js` aggregates mean [min..max] 
   every player, including players who never published; informational), `allEnvelopesPct`,
   `playersWithEverythingPct`.
 - `digest.allEqual` / `distinct` / `largestGroupPct` - do all online peers advertise the same store digest?
-  The digest covers envelopes **and** certs.
+  The digest covers envelopes only (certs were part of it in the phase-2 baseline).
 
 **Convergence over time** (from accept hooks on the addon's `A.On` event bus)
 - `propagation.<kind>.to50pct / to90pct / to100pct` - seconds until an item reached that share of all players

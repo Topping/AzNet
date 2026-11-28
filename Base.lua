@@ -124,7 +124,7 @@ function A.RealmDB()
     local realm = A.RealmName()
     local r = db.realms[realm]
     if type(r) ~= "table" then
-        r = { certs = {}, envs = {}, peers = {}, mutes = {}, follows = {} }
+        r = { certs = {}, envs = {}, peers = {}, mutes = {}, follows = {}, pins = {} }
         db.realms[realm] = r
     end
     if type(r.certs) ~= "table" then r.certs = {} end
@@ -132,6 +132,7 @@ function A.RealmDB()
     if type(r.peers) ~= "table" then r.peers = {} end
     if type(r.mutes) ~= "table" then r.mutes = {} end
     if type(r.follows) ~= "table" then r.follows = {} end
+    if type(r.pins) ~= "table" then r.pins = {} end
     return r
 end
 

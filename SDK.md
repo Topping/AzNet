@@ -12,7 +12,7 @@ Every player can read addon `.lua` files, so shared secrets, salts, or checksums
 
 * **Private Keys Live Only in `SavedVariables`:** On first login, each character generates a random 128-bit private scalar $x \in [1, q-1]$ stored exclusively in `AzNetDB.identity[name].priv`, paired with a 189-bit prime-field Schnorr public key $Y = g^x \bmod p$ (`kid` = 8-char `SHA-256` fingerprint).
 * **Deterministic Schnorr Signatures:** Every `CERT`, `POST`, `REPLY`, `VOTE`, and `DELETE` envelope is signed using an RFC-6979-style deterministic nonce (`SHA-256(priv || pub || msg)`) and verified via subgroup-checked windowed exponentiation (`1 < Y < p-1` and $Y^q \equiv 1 \pmod p$). Relayed packets cannot be forged or modified in transit.
-* **Server-Bound Key Pinning (`TRUST_DIRECT`):** Whenever a `CERT` or `BEACON` arrives directly from `sender == author` on `CHAT_MSG_ADDON`, WoW's server authenticates `sender` and `AzNet` upgrades `(author, kid)` to `TRUST_DIRECT = 2`, permanently blocking unverified multi-hop gossip keys from impersonating that player.
+* **Server-Bound Key Pinning (`TRUST_DIRECT`):** Whenever a `CERT` or `BEACON` arrives directly from `sender == author` on `CHAT_MSG_ADDON`, WoW's server authenticates `sender` and `AzNet` pins `(author -> public key)`: the matching cert is `TRUST_DIRECT = 2` whoever relays it, and unverified multi-hop gossip keys can no longer impersonate that player. A beacon carries the public key, so no cert has to be exchanged for the pin.
 * **Sybil & Flood Defenses:**
   * **6-bit Hashcash PoW** on `POST` and `REPLY` envelopes (~0.3 ms when authoring, 1 hash to verify).
   * **Trust-Capped CRDT Voting:** Unverified gossip keys (`trust == 0`) are capped to at most `±2` net score impact per target until witnessed or directly bound.
@@ -27,7 +27,7 @@ All frames are `<= 250` bytes, tab-delimited, printable ASCII (URL-safe Base64 `
 
 | Frame | Format | Purpose |
 | :--- | :--- | :--- |
-| `B` | `B \t ver \t kid \t topDigest \t count \t maxTs64 \t pub` | Live presence beacon (`GUILD`, `PARTY`/`RAID`, `BNET`, `C_FriendList` `WHISPER`) + rolling store digest |
+| `B` | `B \t ver \t kid \t topDigest \t count \t maxTs64 \t pub` | Live presence beacon (`GUILD`, `PARTY`/`RAID`, `BNET`, `C_FriendList` `WHISPER`) + store digest over envelopes (16 hex chars; certs are not part of it) + the sender's public key (pins the key) |
 | `S` | `S \t topDigest \t salt:bloom1024_b64` | 3-hash 1,024-bit Bloom filter anti-entropy summary over `BNET` / `WHISPER` |
 | `W` | `W \t id1,id2,...` | Pull request for missing root envelopes or `K_<kid>` certs |
 | `K` | `K \t author \t kid \t ts64 \t pub \t sig` | Self-signed public-key certificate |

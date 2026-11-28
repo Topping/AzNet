@@ -12,8 +12,10 @@
 --       digest mismatch in a crowd of M peers, each listener volunteers with
 --       probability ~min(1, 2.5 / M) after a random backoff (0.8..9s), preventing
 --       199 simultaneous whisper summaries from imploding onto 1 newcomer.
---    3. Session Cert Memoization: Tracks where our public-key CERT was already
---       sent so K frames aren't redundantly re-sent on every vote or summary.
+--    3. Cert Memoization: Tracks where our public-key CERT was already sent and
+--       which certs each peer demonstrably holds, so a K frame only accompanies
+--       content whose key the receiver cannot have yet. Certs are not reconciled
+--       on their own and are not part of the store digest.
 --    4. Scoped Cross-Bridge Relay: Forwards new gossip only to *other* network
 --       pipes (never echoing back onto the broadcast channel it arrived from).
 -------------------------------------------------------------------------------
@@ -43,6 +45,7 @@ local state = {
     peerSyncAt = {},          -- peer -> monoTime
     peerSyncDigest = {},      -- peer -> last digest synced
     certSentAt = {},          -- destKey -> monoTime (avoids redundant K cert spam)
+    peerCerts = {},           -- peer -> { n, kids = { [kid] = true } }: certs the peer demonstrably holds
     chanPeers = {             -- chan -> { [peer] = lastMonoAt } for live crowd-size estimation!
         GUILD = {}, PARTY = {}, RAID = {}, INSTANCE_CHAT = {},
     },
@@ -84,6 +87,28 @@ local function shouldSendCert(destKey, ttl)
     if prev and mNow - prev < (ttl or 600) then return false end
     state.certSentAt[destKey] = mNow
     return true
+end
+
+-- Certs a peer demonstrably holds: it announced the key itself, sent us the cert or an envelope signed by it,
+-- its Bloom summary contains an envelope signed by it, or we already sent it the cert. Bounded per peer.
+local PEER_CERT_CAP = 256
+
+local function notePeerCert(peer, kid)
+    if not peer or not kid then return end
+    local rec = state.peerCerts[peer]
+    if not rec then
+        rec = { n = 0, kids = {} }
+        state.peerCerts[peer] = rec
+    end
+    if rec.kids[kid] then return end
+    if rec.n >= PEER_CERT_CAP then rec.n, rec.kids = 0, {} end
+    rec.kids[kid] = true
+    rec.n = rec.n + 1
+end
+
+local function peerHasCert(peer, kid)
+    local rec = state.peerCerts[peer]
+    return rec ~= nil and rec.kids[kid] == true
 end
 
 -------------------------------------------------------------------------------
@@ -407,12 +432,21 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint)
     local bf = Store.BuildBloom(salt)
     local digest = Store.Digest()
     local line = concat({ "S", digest, Crypto.BloomEncode(bf) }, "\t")
-    local myCert = Store.MyCert()
-    local destKey = "PEER:" .. targetPeer
-    if myCert and not Store.GetCert(targetPeer, "SELF") and shouldSendCert(destKey, 1800) then
-        Y.EnqueueToPeer(targetPeer, Wire.EncodeCert(myCert), Wire.PRI_LOW, "K_" .. myCert.kid)
-    end
     return Y.EnqueueToPeer(targetPeer, line, Wire.PRI_LOW, "SYNC_" .. targetPeer)
+end
+
+-- Queue one stored envelope for a peer, preceded by its cert only if the peer cannot be shown to hold it.
+-- peerHasKey: optional set of author:kid keys the peer's Bloom summary proves it holds an envelope of.
+local function sendEnvelopeTo(peer, env, peerHasKey)
+    if peerHasKey and peerHasKey[env.author .. ":" .. env.kid] then notePeerCert(peer, env.kid) end
+    if env.author ~= peer and not peerHasCert(peer, env.kid) then
+        local cert = Store.GetCert(env.author, env.kid)
+        if cert then
+            Y.EnqueueToPeer(peer, Wire.EncodeCert(cert), Wire.PRI_LOW, "K_" .. env.kid)
+            notePeerCert(peer, env.kid)
+        end
+    end
+    Y.EnqueueToPeer(peer, Wire.EncodeEnvelope(env), Wire.PRI_LOW, env.id)
 end
 
 function Y.RequestMissing(targetPeer, ids)
@@ -512,13 +546,10 @@ local function handlePayload(line, chan, sender)
             string.match(line, "^B\t(%d+)\t([%w_%-]+)\t([%x]+)\t(%d+)\t([%w_%-]+)\t([%w_%-]+)$")
         if not kid or not digest then return end
         local peerCount = tonumber(cntS) or 0
-        if pub and Crypto.KeyId(pub) == kid and Crypto.ValidatePubKey(pub) then
-            local existing = Store.GetCert(sender, kid)
-            if existing then
-                if (existing.trust or 0) < Store.TRUST_DIRECT then existing.trust = Store.TRUST_DIRECT end
-            else
-                -- Fast-bind peer's direct pubkey or let CERT exchange handle signature; mark we know they exist
-            end
+        -- The chat server authenticates `sender`: pin the key it announces (upgrades a held cert to DIRECT,
+        -- refuses gossip certs that claim this name with another key) - no cert has to be sent for that.
+        if pub and Store.PinDirectKey(sender, kid, pub) then
+            notePeerCert(sender, kid)
         end
         local peer = Y.TouchPeer(sender, kid, chan, digest, peerCount)
         local myDigest, myCount = Store.Digest()
@@ -557,14 +588,9 @@ local function handlePayload(line, chan, sender)
         if peerDigest == myDigest then return end
         local bf = Crypto.BloomDecode(bfEnc)
         if not bf then return end
-        local missing = Store.MissingForBloom(bf, 24)
+        local missing, peerHasKey = Store.MissingForBloom(bf, 24)
         for i = 1, #missing do
-            local item = missing[i]
-            if item.kind == "K" then
-                Y.EnqueueToPeer(sender, Wire.EncodeCert(item.cert), Wire.PRI_LOW, item.dedupKey)
-            else
-                Y.EnqueueToPeer(sender, Wire.EncodeEnvelope(item.env), Wire.PRI_LOW, item.dedupKey)
-            end
+            sendEnvelopeTo(sender, missing[i], peerHasKey)
         end
         -- Reciprocal summary ONLY if we haven't already sent S to this peer recently
         Y.SendSyncSummary(sender, peerDigest)
@@ -592,6 +618,7 @@ local function handlePayload(line, chan, sender)
                 for _, c in pairs(A.RealmDB().certs) do
                     if c.kid == wantKid then
                         Y.EnqueueToPeer(sender, Wire.EncodeCert(c), Wire.PRI_LOW, id)
+                        notePeerCert(sender, wantKid)
                         sent = sent + 1
                         break
                     end
@@ -599,9 +626,7 @@ local function handlePayload(line, chan, sender)
             else
                 local env = Store.RawEnvelope(id)
                 if env then
-                    local cert = Store.GetCert(env.author, env.kid)
-                    if cert then Y.EnqueueToPeer(sender, Wire.EncodeCert(cert), Wire.PRI_LOW, "K_" .. env.kid) end
-                    Y.EnqueueToPeer(sender, Wire.EncodeEnvelope(env), Wire.PRI_LOW, env.id)
+                    sendEnvelopeTo(sender, env, nil)
                     sent = sent + 1
                 end
             end
@@ -614,6 +639,7 @@ local function handlePayload(line, chan, sender)
         if not cert then return end
         Y.TouchPeer(sender, sender == cert.author and cert.kid or nil, chan, nil, nil)
         Wire.CancelEcho("K_" .. cert.kid, chan)
+        notePeerCert(sender, cert.kid)
         local ok = Store.IngestCert(cert, sender)
         if ok then flushPendingForCert(cert.author, cert.kid) end
         return
@@ -625,6 +651,7 @@ local function handlePayload(line, chan, sender)
         Y.TouchPeer(sender, sender == env.author and env.kid or nil, chan, nil, nil)
         local expectedId = Store.MakeEnvId(env.kind, env.author, env.kid, env.ts, env.wire)
         Wire.CancelEcho(expectedId, chan)
+        notePeerCert(sender, env.kid)   -- whoever relays an envelope holds the cert it was verified with
 
         local ok, reason, missAuthor, missKid = Store.IngestEnvelope(env, sender)
         if not ok and reason == "missing cert" and missAuthor and missKid then
@@ -720,6 +747,10 @@ function Y.Tick(mNow)
     -- Lonely-node bootstrap probe
     if A.DB().cfg.whisperSync and mNow - state.lastWhisperProbe >= 120 then
         state.lastWhisperProbe = mNow
+        local known = A.RealmDB().peers
+        for name in pairs(state.peerCerts) do
+            if not known[name] then state.peerCerts[name] = nil end
+        end
         local peers = Y.Peers()
         local anyOnline = peers[1] and peers[1].online
         if not anyOnline then

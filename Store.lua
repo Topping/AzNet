@@ -16,6 +16,15 @@
 --    * Unverified multi-hop keys (trust == 0) have capped vote weight (+2 max
 --      net boost per post) and strict per-author storage quotas (20 vs 80),
 --      and are evicted FIRST when SavedVariables reaches capacity.
+--
+--  Store Digest (what peers compare to decide whether to reconcile):
+--    * Covers ENVELOPES ONLY: four 16-bit words, each the sum mod 65521 of a
+--      slice of SHA-256(id:ts) over all stored envelopes. Commutative, so it is
+--      order-independent and maintained incrementally (one hash per accepted
+--      envelope, a subtraction per removed one).
+--    * Certs are NOT part of it. A cert is only needed to verify an envelope and
+--      travels with the content that needs it; every node holds a different set
+--      of bystander certs, which must not keep digests apart.
 -------------------------------------------------------------------------------
 local A = AzNet
 local Crypto = A.Crypto
@@ -54,7 +63,8 @@ local idx = {
     votesByTarget = {},-- targetId -> { [voterKey] = env }
     tombstones = {},   -- targetId -> deleteEnv
     authorCount = {},  -- authorKey -> count
-    topDigest = "00000000",
+    hk = {},           -- id -> first 9 bytes of SHA-256(id:ts) of the indexed version (digest words + shard byte)
+    dg = { 0, 0, 0, 0 },-- running digest words (sums mod 65521)
     envCount = 0,
     maxTs = 0,
 }
@@ -92,29 +102,39 @@ local function itemKey(id, ts)
 end
 S.ItemKey = itemKey
 
-local function recomputeDigest()
-    -- Order-independent rolling XOR over first 4 bytes of SHA-256(id .. ts) for all stored items
-    local rdb = A.RealmDB()
-    local x1, x2, x3, x4 = 0, 0, 0, 0
-    local n, maxTs = 0, 0
-    for id, e in pairs(rdb.envs) do
-        n = n + 1
-        if (e.ts or 0) > maxTs then maxTs = e.ts end
-        local h = Crypto.SHA256Raw(itemKey(id, e.ts))
-        local b1, b2, b3, b4 = string.byte(h, 1, 4)
-        -- Simple modular sum/mix that is 100% commutative (order-independent across peers!)
-        x1 = (x1 + b1 * 257 + b3) % 65521
-        x2 = (x2 + b2 * 257 + b4) % 65521
-    end
-    for ck, c in pairs(rdb.certs) do
-        local h = Crypto.SHA256Raw(ck .. ":" .. tostring(c.ts or 0))
-        local b1, b2 = string.byte(h, 1, 2)
-        x3 = (x3 + b1 * 251 + b2) % 65521
-        x4 = (x4 + 1) % 65521
-    end
-    idx.envCount = n
-    idx.maxTs = maxTs
-    idx.topDigest = string.format("%04x%04x%04x%04x", x1, x2, x3, x4)
+-- Incremental, order-independent digest over stored envelopes (see the file header). The four words of an item
+-- are bytes 1-8 of SHA-256(id:ts); adding an item adds them mod 65521, removing it subtracts them.
+local DIGEST_MOD = 65521
+
+local function digestWords(h)
+    local b1, b2, b3, b4, b5, b6, b7, b8 = string.byte(h, 1, 8)
+    return b1 * 256 + b2, b3 * 256 + b4, b5 * 256 + b6, b7 * 256 + b8
+end
+
+local function digestAdd(e)
+    local h = sub(Crypto.SHA256Raw(itemKey(e.id, e.ts)), 1, 9)
+    idx.hk[e.id] = h
+    local w1, w2, w3, w4 = digestWords(h)
+    local dg = idx.dg
+    dg[1] = (dg[1] + w1) % DIGEST_MOD
+    dg[2] = (dg[2] + w2) % DIGEST_MOD
+    dg[3] = (dg[3] + w3) % DIGEST_MOD
+    dg[4] = (dg[4] + w4) % DIGEST_MOD
+    idx.envCount = idx.envCount + 1
+    if (e.ts or 0) > idx.maxTs then idx.maxTs = e.ts end
+end
+
+local function digestRemove(e)
+    local h = idx.hk[e.id]
+    if not h then return end
+    idx.hk[e.id] = nil
+    local w1, w2, w3, w4 = digestWords(h)
+    local dg = idx.dg
+    dg[1] = (dg[1] - w1) % DIGEST_MOD
+    dg[2] = (dg[2] - w2) % DIGEST_MOD
+    dg[3] = (dg[3] - w3) % DIGEST_MOD
+    dg[4] = (dg[4] - w4) % DIGEST_MOD
+    idx.envCount = idx.envCount - 1
 end
 
 -------------------------------------------------------------------------------
@@ -139,7 +159,6 @@ function S.EnsureIdentity()
         local ts = id.createdAt or A.Now()
         local sig = Crypto.Sign(id.priv, id.pub, S.CertSignString(me, id.kid, id.pub, ts))
         rdb.certs[ck] = { author = me, kid = id.kid, pub = id.pub, ts = ts, sig = sig, trust = S.TRUST_DIRECT }
-        recomputeDigest()
     end
     return id
 end
@@ -179,6 +198,37 @@ function S.AuthorTrust(author, kid)
     return c.trust or S.TRUST_GOSSIP
 end
 
+-- Direct key pin: the author itself (the chat server authenticates the sender name of every addon message)
+-- announced this public key, e.g. in its beacon. The pin does what holding the author's directly received cert
+-- did before - gossip certs that claim the same name with another key are refused, and the matching cert is
+-- trusted as DIRECT whoever relays it - without the cert having to be sent to every peer up front.
+S.MAX_PINS = 600
+
+function S.PinDirectKey(author, kid, pub)
+    author = A.NormalizeAuthor(author)
+    if not author or type(kid) ~= "string" or type(pub) ~= "string" then return false end
+    if Crypto.KeyId(pub) ~= kid or not Crypto.ValidatePubKey(pub) then return false end
+    local rdb = A.RealmDB()
+    local c = rdb.certs[author .. ":" .. kid]
+    if c and c.pub == pub and (c.trust or 0) < S.TRUST_DIRECT then c.trust = S.TRUST_DIRECT end
+    local pin = rdb.pins[author]
+    local now = A.Now()
+    if pin and pin.pub == pub then
+        pin.at = now
+        return true
+    end
+    if not pin then
+        local n, oldestK, oldestAt = 0, nil, nil
+        for k, v in pairs(rdb.pins) do
+            n = n + 1
+            if not oldestAt or (v.at or 0) < oldestAt then oldestK, oldestAt = k, v.at or 0 end
+        end
+        if n >= S.MAX_PINS and oldestK then rdb.pins[oldestK] = nil end
+    end
+    rdb.pins[author] = { kid = kid, pub = pub, at = now }
+    return true
+end
+
 function S.IngestCert(cert, directSender)
     if type(cert) ~= "table" then S.stats.rejectedSchema = S.stats.rejectedSchema + 1; return false, "bad cert" end
     local author = A.NormalizeAuthor(cert.author)
@@ -210,6 +260,15 @@ function S.IngestCert(cert, directSender)
     end
 
     local rdb = A.RealmDB()
+    local pin = rdb.pins[author]
+    if pin and incomingTrust < S.TRUST_DIRECT then
+        if pin.pub == pub then
+            incomingTrust = S.TRUST_DIRECT      -- the very key the author announced directly
+        else
+            S.stats.rejectedQuota = S.stats.rejectedQuota + 1
+            return false, "shadowed by direct key"
+        end
+    end
     local ck = author .. ":" .. kid
     local old = rdb.certs[ck]
     if old then
@@ -244,7 +303,6 @@ function S.IngestCert(cert, directSender)
 
     local rec = { author = author, kid = kid, pub = pub, ts = ts, sig = sig, trust = incomingTrust }
     rdb.certs[ck] = rec
-    recomputeDigest()
     A.Emit("cert", rec)
     return true, "added"
 end
@@ -327,6 +385,7 @@ end
 -------------------------------------------------------------------------------
 local function indexAdd(e)
     idx.byId[e.id] = e
+    digestAdd(e)
     local ak = e.author .. ":" .. e.kid
     idx.authorCount[ak] = (idx.authorCount[ak] or 0) + 1
     local d = e.data or parsePayload(e.kind, e.wire)
@@ -350,10 +409,42 @@ local function indexAdd(e)
     end
 end
 
+local function removeFromList(list, id)
+    if not list then return end
+    for i = #list, 1, -1 do
+        if list[i] == id then
+            table.remove(list, i)
+            return
+        end
+    end
+end
+
+local function indexRemove(e)
+    if idx.byId[e.id] ~= e then return end
+    idx.byId[e.id] = nil
+    digestRemove(e)
+    local ak = e.author .. ":" .. e.kid
+    local c = (idx.authorCount[ak] or 0) - 1
+    idx.authorCount[ak] = c > 0 and c or nil
+    local d = e.data
+    if not d then return end
+    if e.kind == "P" then
+        removeFromList(idx.postsByApp[d.app], e.id)
+    elseif e.kind == "R" then
+        removeFromList(idx.repliesByRoot[d.root], e.id)
+    elseif e.kind == "V" then
+        local vt = idx.votesByTarget[d.target]
+        if vt and vt[ak] == e then vt[ak] = nil end
+    elseif e.kind == "D" then
+        if idx.tombstones[d.target] == e then idx.tombstones[d.target] = nil end
+    end
+end
+
 function S.RebuildIndex()
     local realm = A.RealmName()
     idx.realm = realm
     idx.byId, idx.postsByApp, idx.repliesByRoot, idx.votesByTarget, idx.tombstones, idx.authorCount = {}, {}, {}, {}, {}, {}
+    idx.hk, idx.dg, idx.envCount, idx.maxTs = {}, { 0, 0, 0, 0 }, 0, 0
     local rdb = A.RealmDB()
     local now = A.Now()
     for id, e in pairs(rdb.envs) do
@@ -365,7 +456,6 @@ function S.RebuildIndex()
         end
     end
     idx.ready = true
-    recomputeDigest()
 end
 
 local function ensureIndex()
@@ -374,7 +464,8 @@ end
 
 function S.Digest()
     ensureIndex()
-    return idx.topDigest, idx.envCount, idx.maxTs
+    local dg = idx.dg
+    return string.format("%04x%04x%04x%04x", dg[1], dg[2], dg[3], dg[4]), idx.envCount, idx.maxTs
 end
 
 -------------------------------------------------------------------------------
@@ -552,7 +643,9 @@ function S.IngestEnvelope(env, directSender)
         wire = wire,
         data = parsed,
     }
+    if existing then indexRemove(existing) end   -- a vote replaced by its newer version
     rdb.envs[expectedId] = stored
+    indexAdd(stored)
     S.stats.accepted = S.stats.accepted + 1
 
     if kind == "D" then
@@ -560,15 +653,10 @@ function S.IngestEnvelope(env, directSender)
         local victim = rdb.envs[parsed.target]
         if victim and victim.author == author and victim.kid == kid then
             rdb.envs[parsed.target] = nil
+            indexRemove(victim)
         end
-        S.RebuildIndex()
-    elseif existing then
-        S.RebuildIndex()
-    else
-        indexAdd(stored)
-        recomputeDigest()
-        if idx.envCount > S.MAX_ENVS then S.GarbageCollect() end
     end
+    if idx.envCount > S.MAX_ENVS then S.GarbageCollect() end
 
     local evName = (kind == "P" and "post") or (kind == "R" and "reply") or (kind == "V" and "vote") or "delete"
     A.Emit(evName, stored)
@@ -815,33 +903,28 @@ function S.ListBoards(app, defaults)
     return out
 end
 
--- Returns prioritized envelopes missing from a peer's Bloom filter
+-- Returns (1) the prioritized envelopes missing from a peer's Bloom summary, at most maxItems, (2) the set of
+-- author:kid keys the peer demonstrably holds a cert for (it holds an envelope signed by that key), and (3) how
+-- many envelopes were missing in total. Summaries cover envelopes only; certs are shipped by the caller with the
+-- envelopes that need them.
 function S.MissingForBloom(bf, maxItems)
     ensureIndex()
     maxItems = maxItems or 24
     local rdb = A.RealmDB()
     local now = A.Now()
     local cands = {}
+    local peerHasKey = {}     -- author:kid of every envelope the summary contains => the peer holds that cert
     for id, e in pairs(rdb.envs) do
-        if not S.IsMuted(e.author, e.kid) and not Crypto.BloomHas(bf, itemKey(id, e.ts)) then
+        if Crypto.BloomHas(bf, itemKey(id, e.ts)) then
+            peerHasKey[e.author .. ":" .. e.kid] = true
+        elseif not S.IsMuted(e.author, e.kid) then
             cands[#cands + 1] = e
         end
     end
     sort(cands, function(a, b) return retentionPriority(a, now) > retentionPriority(b, now) end)
-    local out, certsSeen = {}, {}
-    for i = 1, min(maxItems, #cands) do
-        local e = cands[i]
-        local ck = e.author .. ":" .. e.kid
-        if not certsSeen[ck] and not Crypto.BloomHas(bf, "K_" .. e.kid) then
-            local cert = rdb.certs[ck]
-            if cert then
-                certsSeen[ck] = true
-                out[#out + 1] = { kind = "K", cert = cert, dedupKey = "K_" .. e.kid }
-            end
-        end
-        out[#out + 1] = { kind = "E", env = e, dedupKey = e.id }
-    end
-    return out
+    local out = {}
+    for i = 1, min(maxItems, #cands) do out[i] = cands[i] end
+    return out, peerHasKey, #cands
 end
 
 function S.BuildBloom(salt)
@@ -849,7 +932,6 @@ function S.BuildBloom(salt)
     local bf = Crypto.BloomNew(salt)
     local rdb = A.RealmDB()
     for id, e in pairs(rdb.envs) do Crypto.BloomAdd(bf, itemKey(id, e.ts)) end
-    for _, c in pairs(rdb.certs) do Crypto.BloomAdd(bf, "K_" .. c.kid) end
     return bf
 end
 

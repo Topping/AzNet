@@ -445,7 +445,7 @@ test('4. Vote-update reconciliation: a changed vote (same slot id, newer ts) is 
   const missing = alice.json(`(function()
     local out = {}
     for _, it in ipairs(AzNet.Store.MissingForBloom(AzNet.Crypto.BloomDecode(${JSON.stringify(bobBloom)}), 24)) do
-      if it.kind == "E" then out[#out + 1] = it.env.kind .. ":" .. tostring(it.env.data and it.env.data.val) end
+      out[#out + 1] = it.kind .. ":" .. tostring(it.data and it.data.val)
     end
     return out
   end)()`);
@@ -458,4 +458,65 @@ test('4. Vote-update reconciliation: a changed vote (same slot id, newer ts) is 
   assert.equal(bobScore.down, 1, 'Bob received the changed vote through anti-entropy');
   assert.equal(bobScore.up, 0);
   assert.equal(bob.exec(`return (AzNet.Store.Digest())`), alice.exec(`return (AzNet.Store.Digest())`), 'digests agree afterwards');
+});
+
+test('5. Certs: not in the digest, pinned from beacons, shipped once with the content that needs them', () => {
+  const bus = createMeshBus();
+  const nodes = ['Alice', 'Bob', 'Carol'].map(n => bus.addNode(n, { guild: 'Vanguard' }));
+  const digest = (n) => n.exec(`return (AzNet.Store.Digest())`);
+  const frames = (pred) => bus.wireLog.filter(pred);
+
+  // Empty stores agree although every node holds a different cert (its own): an idle network has nothing to sync.
+  assert.equal(digest(nodes[0]), digest(nodes[1]), 'fresh nodes advertise the same digest');
+  bus.tickAll(120, 0.25);
+  const beacons = frames(f => f.text.startsWith('B	'));
+  assert.ok(beacons.length >= 1, 'beacons were exchanged');
+  assert.equal(frames(f => /^[SKWE]	/.test(f.text)).length, 0, 'no sync / cert / envelope frame on an idle network');
+
+  // Roles: the author is whoever beaconed first (Trickle silences the others), then a listener and a relay.
+  const author = nodes.find(n => n.name + '-Forever' === beacons[0].from);
+  const [listener, relay] = nodes.filter(n => n !== author);
+  const authorFull = JSON.stringify(author.name + '-Forever');
+
+  // The beacon pinned the announced key without any cert being sent.
+  const kid = author.exec(`return AzNet.Identity().kid`);
+  assert.equal(listener.exec(`local p = AzNet.RealmDB().pins[${authorFull}]; return p and p.kid or "none"`), kid, 'listener pinned the key the author announced');
+  assert.equal(listener.exec(`return tostring(AzNet.Store.GetCert(${authorFull}, ${JSON.stringify(kid)}) ~= nil)`), 'false', 'listener holds no cert of the author yet');
+
+  // A gossip cert that claims the author's name with another key is refused because of the pin alone.
+  const fakeKid = relay.exec(`
+    local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
+    local fPriv, fPub, fKid = C.GenerateKeyPair("fake-author-key")
+    local ts = AzNet.Now()
+    local fake = { author = ${authorFull}, kid = fKid, pub = fPub, ts = ts, sig = C.Sign(fPriv, fPub, S.CertSignString(${authorFull}, fKid, fPub, ts)) }
+    C_ChatInfo.SendAddonMessage(AzNet.PREFIX, W.EncodeCert(fake), "GUILD")
+    return fKid
+  `);
+  bus.tickAll(8, 0.25);
+  assert.equal(listener.exec(`return tostring(AzNet.Store.GetCert(${authorFull}, ${JSON.stringify(fakeKid)}) ~= nil)`), 'false', 'forged cert refused by the beacon pin');
+
+  // The author posts while the listener is away, then leaves: the relay is the only source of cert and post.
+  listener.online = false;
+  const postId = author.exec(`return AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "First", body = "one" }).id`);
+  bus.tickAll(15, 0.25);
+  author.online = false;
+  listener.online = true;
+  const mark = bus.wireLog.length;
+  listener.exec(`AzNet.SyncNow()`);
+  bus.tickAll(60, 0.25);
+  assert.ok(listener.json(`AzNet.GetPost(${JSON.stringify(postId)})`), 'listener synced the post from the relay');
+  assert.equal(listener.json(`AzNet.GetPost(${JSON.stringify(postId)}).trust`), 2, 'the relayed cert matches the pinned key => DIRECT trust');
+  const certsToListener = () => bus.wireLog.slice(mark).filter(f => f.from === relay.name + '-Forever' && f.chatType === 'WHISPER' && f.text.startsWith('K	'));
+  assert.equal(certsToListener().length, 1, 'exactly one cert accompanied the content');
+  assert.equal(digest(listener), digest(relay), 'digests agree');
+
+  // More content of the same author: the cert is not sent to the listener again.
+  listener.online = false; author.online = true;
+  const post2 = author.exec(`return AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "Second", body = "two" }).id`);
+  bus.tickAll(15, 0.25);
+  author.online = false; listener.online = true;
+  listener.exec(`AzNet.SyncNow()`);
+  bus.tickAll(60, 0.25);
+  assert.ok(listener.json(`AzNet.GetPost(${JSON.stringify(post2)})`), 'listener synced the second post from the relay');
+  assert.equal(certsToListener().length, 1, 'no second cert for a key the listener demonstrably holds');
 });
