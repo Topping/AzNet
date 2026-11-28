@@ -1,51 +1,49 @@
 'use strict';
-// Client / server limits on addon messages, as data. Both engines ask the same
-// ClientLimits object before every send, so the rules are applied identically
-// to the real Lua and to the abstract model.
-//
-// `forever` is the owner's target client (WoW Forever 1.60.1, which runs the
-// retail 12.x UI/API). Each profile lists which of its values were verified
-// in-game and which are inferred; the report prints the unverified ones.
+// Client / server limits on addon messages. The profiles themselves are DATA shared with
+// test/load-sim.js: test/loadsim/client-limits.json (forever = default, retail, classic-yell, none),
+// including which values were verified in-game. This module only turns a profile into the checks
+// both engines run before every send, so the rules are applied identically to the real Lua and
+// to the abstract model.
 
+const path = require('node:path');
 const { CH } = require('./world');
 
-// Enum.SendAddonMessageResult values the addon's Wire.lua distinguishes.
-const RESULT = { OK: 0, THROTTLE: 3, INVALID_CHAT_TYPE: 4, GENERAL_ERROR: 9 };
-
-const PROFILES = {
-  forever: {
-    label: 'WoW Forever 1.60.1 (retail 12.x API)',
-    yell: false,                        // SendAddonMessage(..., "YELL") returns InvalidChatType
-    prefixBucket: { burst: 10, perSec: 1, whisperExemptOutsideInstance: true, bnetExempt: true },
-    offlineWhisperFails: true,          // TargetOffline result + system error line
-    lockdownBlocksSends: true,          // no addon comms during an active encounter
-    maxFrame: 255, bnetMaxFrame: 4078,
-    verified: ['YELL returns InvalidChatType (4)', 'per-prefix bucket of 10 on GUILD with AddonMessageThrottle (3)', 'whispers outside instances are exempt from the bucket'],
-    unverified: ['bucket refill of 1 message/s', 'bucket applies to PARTY/RAID and to whispers inside instances', 'Battle.net game data is exempt from the bucket',
-      'offline whisper returns a failure result', 'sends fail during an encounter (modelled as instanced group combat)'],
-  },
-  retail: { extends: 'forever', label: 'Retail 12.x' },
-  'classic-yell': {
-    label: 'Study variant: yell-range addon messages deliver (Classic behaviour)',
-    yell: true,
-    prefixBucket: { burst: 10, perSec: 1, whisperExemptOutsideInstance: true, bnetExempt: true },
-    offlineWhisperFails: true, lockdownBlocksSends: false, maxFrame: 255, bnetMaxFrame: 4078,
-    verified: [], unverified: ['everything: this profile is a what-if, not a client'],
-  },
-  none: {
-    label: 'No client limits (pre-limits behaviour of this simulator)',
-    yell: true, prefixBucket: null, offlineWhisperFails: false, lockdownBlocksSends: false, maxFrame: 255, bnetMaxFrame: 1000,
-    verified: [], unverified: [],
-  },
-};
+const SHARED = require(path.join(__dirname, '..', '..', 'loadsim', 'client-limits.json'));
 
 function resolveProfile(client) {
-  const name = (client && client.limits) || 'forever';
-  let p = PROFILES[name];
-  if (!p) throw new Error(`Unknown client.limits profile "${name}" (have: ${Object.keys(PROFILES).join(', ')})`);
-  if (p.extends) p = { ...PROFILES[p.extends], ...p };
-  const out = { ...p, name, ...(client && client.overrides ? client.overrides : {}) };
-  return out;
+  const name = (client && client.limits) || SHARED.default || 'forever';
+  const src = SHARED.profiles[name];
+  if (!src) throw new Error(`Unknown client.limits profile "${name}" (have: ${Object.keys(SHARED.profiles).join(', ')})`);
+  const t = src.prefixThrottle || {};
+  const enforce = src.enforce !== false;
+  const p = {
+    name, label: (src.description || name).split(' - ')[0].slice(0, 120), enforce,
+    yell: !!(src.yell && src.yell.delivers), yellResult: (src.yell && src.yell.result) || 4,
+    prefixBucket: t.burst ? {
+      burst: t.burst, perSec: t.perSec, result: t.result || 3,
+      whisperExempt: (t.exemptChatTypes || []).includes('WHISPER'),
+      exemptionLiftedInInstances: !!t.exemptionLiftedInInstances,
+      bnetExempt: true,                 // Battle.net game data is a different API (simulator assumption)
+    } : null,
+    offlineWhisperFails: enforce && !!(src.offlineWhisper && src.offlineWhisper.result),
+    offlineWhisperResult: (src.offlineWhisper && src.offlineWhisper.result) || 0,
+    lockdownBlocksSends: enforce && !!(src.lockdown && src.lockdown.applies),
+    lockdownResult: (src.lockdown && src.lockdown.result) || 11,
+    restrictedResult: (src.restrictedAccounts && src.restrictedAccounts.result) || 9,
+    maxFrame: (src.maxFrameBytes && src.maxFrameBytes.value) || 255,
+  };
+  // Everything the data file does not mark as verified, plus this simulator's own assumptions.
+  const unverified = [];
+  for (const [key, v] of Object.entries(src)) {
+    if (!v || typeof v !== 'object') continue;
+    if (v.verified === false) unverified.push(key);
+    else if (v.verified && typeof v.verified === 'object') for (const [k, ok] of Object.entries(v.verified)) if (!ok) unverified.push(`${key}.${k}`);
+  }
+  unverified.push('Battle.net game data exempt from the prefix throttle (simulator assumption)');
+  if (p.lockdownBlocksSends) unverified.push('lockdown = combat phase of an instanced group (simulator assumption)');
+  p.unverified = unverified;
+  if (client && client.overrides) Object.assign(p, client.overrides);
+  return p;
 }
 
 class ClientLimits {
@@ -67,26 +65,31 @@ class ClientLimits {
     }
   }
 
-  // Would the client API accept this send right now? Consumes a bucket token on success.
+  // Would the client API accept this send right now? Returns 0 (and consumes a throttle token) or
+  // the Enum.SendAddonMessageResult value the profile gives for the refusal.
   check(player, chan, t) {
     const w = this.world, s = w.slot[player], p = this.p;
-    if (this.receiveOnly[s]) { this.counts.receiveOnlyBlocked++; return RESULT.GENERAL_ERROR; }
-    if (chan === CH.YELL && !p.yell) { this.counts.invalidChatType++; return RESULT.INVALID_CHAT_TYPE; }
-    if (p.lockdownBlocksSends && w.combat[player] && w.instance[player]) { this.counts.lockdownBlocked++; return RESULT.GENERAL_ERROR; }
+    if (this.receiveOnly[s]) { this.counts.receiveOnlyBlocked++; return p.restrictedResult; }
+    if (chan === CH.YELL && !p.yell) { this.counts.invalidChatType++; return p.yellResult; }
+    if (p.lockdownBlocksSends && w.combat[player] && w.instance[player]) { this.counts.lockdownBlocked++; return p.lockdownResult; }
     const b = p.prefixBucket;
     if (b) {
-      const exempt = (chan === CH.BNET && b.bnetExempt) || (chan === CH.WHISPER && b.whisperExemptOutsideInstance && !w.instance[player]);
+      const exempt = (chan === CH.BNET && b.bnetExempt) ||
+        (chan === CH.WHISPER && b.whisperExempt && !(b.exemptionLiftedInInstances && w.instance[player]));
       if (!exempt) {
         const tok = Math.min(b.burst, this.tok[s] + (t - this.tokAt[s]) * b.perSec);
         this.tokAt[s] = t;
-        if (tok < 1) { this.tok[s] = tok; this.counts.throttled++; return RESULT.THROTTLE; }
-        this.tok[s] = tok - 1;
+        if (tok < 1) {
+          this.tok[s] = tok;
+          this.counts.throttled++;
+          if (p.enforce) return b.result;     // profile "none" counts the overrun but lets the frame through
+        } else this.tok[s] = tok - 1;
       }
     }
-    return RESULT.OK;
+    return 0;
   }
 
   inEncounter(player) { return this.p.lockdownBlocksSends && this.world.combat[player] === 1 && this.world.instance[player] === 1; }
 }
 
-module.exports = { ClientLimits, PROFILES, RESULT, resolveProfile };
+module.exports = { ClientLimits, PROFILES: SHARED.profiles, resolveProfile, THROTTLE_RESULT: 3 };

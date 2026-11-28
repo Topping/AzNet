@@ -13,7 +13,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { loadScenario, listPresets, parseValue, SCENARIO_DIR } = require('./lib/scenario');
-const { runSim } = require('./lib/sim');
+const { runSimAsync } = require('./lib/sim');
 const report = require('./lib/report');
 const { runMany, poolLine } = require('./lib/pool');
 
@@ -30,6 +30,7 @@ Scenario
   --adoption R             share of players running AzNet (0..1]
   --engine E               lua | abstract | auto (default auto: lua up to luaMaxAdopters)
   --limits P               client rule profile: forever (default) | retail | classic-yell | none
+  --runtime R              Lua runtime for the lua engine: wasmoon (default when installed) | fengari
   --set path=value         override any scenario field, repeatable (e.g. --set guilds.maxSize=200)
   --addon-dir DIR          load the addon .lua sources from another checkout (lua engine)
 
@@ -44,6 +45,7 @@ Experiments (run as parallel worker processes)
   --sweep path=v1,v2,...   run once per value and tabulate; lo:hi:step also accepted; give twice for a 2-D grid
   --cols a,b,c             table columns (see --list-metrics)
   --calibrate              run lua AND abstract on the same scenario and report the error per metric
+  --calibrate-all          re-run the whole standing calibration set and write results + calibration-summary.md
   --probe                  measure idle traffic and the network-wide cost of single events (post, vote, login, ...);
                            noisy per run, so use --seeds 8 or more; --probe-gap S and --probe-reps N tune it
   --seeds N                with --calibrate / --sweep / --probe: repeat over N seeds (seed, seed+1, ...)
@@ -68,6 +70,7 @@ function parseArgs(argv) {
       case '--adoption': a.set['adoption.rate'] = Number(next()); break;
       case '--engine': a.set.engine = next(); break;
       case '--limits': a.set['client.limits'] = next(); break;
+      case '--runtime': a.set.luaRuntime = next(); break;
       case '--set': { const kv = next(); const p = kv.indexOf('='); a.set[kv.slice(0, p)] = parseValue(kv.slice(p + 1)); break; }
       case '--addon-dir': a.addonDir = next(); break;
       case '--out': a.out = next(); break;
@@ -77,6 +80,7 @@ function parseArgs(argv) {
       case '--sweep': a.sweep.push(next()); break;
       case '--cols': a.cols = next().split(','); break;
       case '--calibrate': a.calibrate = true; break;
+      case '--calibrate-all': a.calibrateAll = true; break;
       case '--probe': a.probe = true; break;
       case '--probe-child': a.probeChild = next(); break;
       case '--probe-gap': a.probeGap = Number(next()); break;
@@ -252,12 +256,13 @@ async function main() {
   }
   if (args.listMetrics) { for (const [k, v] of Object.entries(report.KEY_METRICS)) console.log(`${k.padEnd(18)} ${v}`); return; }
   if (args.profile) return runProfile(args);
+  if (args.calibrateAll) return require('./lib/calibrate').calibrateAll(args);
   if (args.calibrate) return require('./lib/calibrate').calibrate(args);
   if (args.probe) return require('./lib/probe').probe(args);
   if (args.sweep.length) return runSweep(args);
 
   const sc = loadScenario(args.scenario, args.set);
-  const res = runSim(sc, { addonDir: args.addonDir, trace: !!args.trace, progress: !args.quiet && !args.json });
+  const res = await runSimAsync(sc, { addonDir: args.addonDir, trace: !!args.trace, progress: !args.quiet && !args.json });
   if (args.json) console.log(JSON.stringify(res.summary, null, 1));
   else report.printSummary(res.summary);
   writeOutputs(args, res, sc);

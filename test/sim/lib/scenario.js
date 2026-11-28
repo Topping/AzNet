@@ -16,6 +16,7 @@ const DEFAULTS = {
   step: 0.25,            // engine step (s); frames sent in step k are delivered in step k+1
   engine: 'auto',        // 'lua' | 'abstract' | 'auto' (lua up to luaMaxAdopters adopters)
   luaMaxAdopters: 400,
+  luaRuntime: null,      // 'wasmoon' | 'fengari'; null = wasmoon when installed (see lib/lua-host.js)
 
   realms: { count: 1, allianceShare: 0.5, sizeSkew: 0 },
 

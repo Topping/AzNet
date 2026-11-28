@@ -7,7 +7,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { loadScenario } = require('./scenario');
-const { runSim } = require('./sim');
+const { runSimAsync } = require('./sim');
 const report = require('./report');
 const { runMany, poolLine } = require('./pool');
 const { DEFAULT_CAL } = require('./engine-abstract');
@@ -61,7 +61,7 @@ async function calibrate(args) {
   const base = loadScenario(args.scenario, args.set);
   if (args.fit) {
     if (!args.quiet) process.stderr.write('  fitting frame sizes from one Lua run ...');
-    const l = runSim(loadScenario(args.scenario, { ...args.set, engine: 'lua' }), { addonDir: args.addonDir });
+    const l = await runSimAsync(loadScenario(args.scenario, { ...args.set, engine: 'lua' }), { addonDir: args.addonDir });
     fs.writeFileSync(CAL_FILE, JSON.stringify({ fittedFrom: { scenario: base.name, players: base.players, seed: base.seed }, ...fitSizes(l) }, null, 1) + '\n');
     if (!args.quiet) process.stderr.write(` saved ${path.relative(process.cwd(), CAL_FILE)}\n`);
   }
@@ -99,7 +99,7 @@ async function calibrate(args) {
     luaWallSec: lua.map(s => s.wallSec), abstractWallSec: abs.map(s => s.wallSec), pool, headers, rows,
   };
   if (args.json) console.log(JSON.stringify(result, null, 1));
-  else {
+  else if (!args.silentTable) {
     console.log(`\nCalibration: ${base.name}, ${base.players} players / ${lua[0].adopters} adopters, ${base.duration}s, ${seeds} seed(s), client rules "${result.limits}"`);
     console.log(`  per-run wall time: lua ${lua.map(s => s.wallSec + 's').join(', ')} | abstract ${abs.map(s => s.wallSec + 's').join(', ')}`);
     console.log('  ' + poolLine(pool) + '\n');
@@ -110,9 +110,46 @@ async function calibrate(args) {
     const f = path.join(args.out, `${base.name}.calibration`);
     fs.writeFileSync(f + '.json', JSON.stringify(result, null, 1));
     fs.writeFileSync(f + '.md', report.markdownTable(headers, rows) + '\n');
-    if (!args.json) console.log(`\n  Wrote ${f}.{json,md}`);
+    if (!args.json && !args.silentTable) console.log(`\n  Wrote ${f}.{json,md}`);
   }
   return result;
 }
 
-module.exports = { calibrate, fitSizes, COMPARE };
+// The standing calibration set: one command re-runs all of it after a protocol change.
+//   node test/sim/run.js --calibrate-all [--out test/sim/results] [--addon-dir <checkout>]
+const CALIBRATION_SET = [
+  { scenario: 'tiny-friends', seeds: 3 },
+  { scenario: 'single-guild', seeds: 3 },
+  { scenario: 'bnet-bridge', seeds: 3 },
+  { scenario: 'backlog-catchup', seeds: 3 },
+  { scenario: 'capital-rush', seeds: 2 },
+  { scenario: 'raid-night', seeds: 2 },
+  { scenario: 'launch-day', seeds: 2, set: { players: 1300, duration: 600, name: 'launch-day-390' } },
+];
+const SUMMARY_COLS = ['srv.deliv/s', 'tx.avg', 'tx.p99', 'msg60.p99', 'wtargets.p99', 'WHISPER/s', 'GUILD/s', 'S/s', 'amp.deliv/needed', 'amp.dup', 'bytes/content', 'conv.posts', 'conv.votes', 'post.t90.p50', 'cold.p50', 'throttled'];
+
+async function calibrateAll(args) {
+  const out = args.out || path.join(__dirname, '..', 'results');
+  const t0 = Date.now();
+  const results = [];
+  for (const spec of CALIBRATION_SET) {
+    if (!args.quiet) process.stderr.write(`== ${spec.scenario}${spec.set ? ' ' + JSON.stringify(spec.set) : ''}\n`);
+    results.push(await calibrate({ ...args, scenario: spec.scenario, seeds: args.seeds || spec.seeds, set: { ...(spec.set || {}), ...args.set }, out, json: false, quiet: true, fit: false, silentTable: true }));
+  }
+  const head = ['scenario', 'AzNet clients', 'sim s', 'seeds', 'rules', 'Lua wall s', 'abstract wall s', ...SUMMARY_COLS];
+  const rows = results.sort((a, b) => a.adopters - b.adopters).map((r) => {
+    const m = new Map(r.rows.map(x => [x[0], x]));
+    const avg = (v) => v.reduce((p, c) => p + c, 0) / v.length;
+    return [r.scenario, r.adopters, r.duration, r.seeds, r.limits, Math.round(avg(r.luaWallSec) * 10) / 10, Math.round(avg(r.abstractWallSec) * 100) / 100, ...SUMMARY_COLS.map(c => (m.has(c) ? m.get(c)[3] : '–'))];
+  });
+  const md = '| ' + head.join(' | ') + ' |\n|' + head.map(() => '---').join('|') + '|\n' + rows.map(r => '| ' + r.join(' | ') + ' |').join('\n') + '\n';
+  fs.mkdirSync(out, { recursive: true });
+  fs.writeFileSync(path.join(out, 'calibration-summary.md'), md);
+  const wall = Math.round((Date.now() - t0) / 100) / 10;
+  console.log('\nAbstract model error relative to the real addon (negative = abstract lower):\n');
+  report.table(head, rows);
+  console.log(`\n  Recalibrated ${results.length} scenarios in ${wall}s wall. Wrote ${path.join(out, 'calibration-summary.md')} and per-scenario files.`);
+  return { results, wallSec: wall };
+}
+
+module.exports = { calibrate, calibrateAll, fitSizes, COMPARE, CALIBRATION_SET };

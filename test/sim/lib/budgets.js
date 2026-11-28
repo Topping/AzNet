@@ -1,38 +1,50 @@
 'use strict';
-// Target budgets for "polite" behaviour (the ones being committed on perf/polite-gossip-phase2).
-// score() turns a run summary into pass/fail rows; the growth-exponent budget is checked by
-// size sweeps (see run.js).
+// Budget scorecard. The budgets are DATA shared with test/load-sim.js: test/budgets/targets.json.
+// Each budget names a metric by the path it has in load-sim's result JSON; sharedMetrics() exposes
+// this simulator's summary under those same names (summary.shared), so both harnesses are scored
+// against one list. Budgets on micro-scenarios ("micro:...") and on scaling exponents
+// ("scaling:...") are not evaluated per run here: use --probe and a size --sweep for those.
 
-const BUDGETS = {
-  throttleResults: 0,
-  offlineWhispers: 0,
-  minConvergence: 0.99,          // posts, replies, votes, certs (items older than 120 s)
-  p99MsgsPerSec60s: 0.25,
-  p99BytesPerSec60s: 200,
-  meanBytesPerSec: 50,
-  whisperTargetsPerMin: 6,       // p99 over client-minutes
-  deliveriesPerNeeded: 2,
-  growthExponent: 0.15,          // per-client load vs network size
-};
+const path = require('node:path');
+const TARGETS = require(path.join(__dirname, '..', '..', 'budgets', 'targets.json'));
 
-function score(s) {
+const GROWTH_EXPONENT = (TARGETS.budgets.find(b => /^scaling:/.test(b.metric)) || { max: 0.15 }).max;
+
+// This simulator's numbers under load-sim's metric names (see test/README.md "What each metric means").
+function sharedMetrics(s) {
+  const pct = (v) => (v == null ? null : Math.round(v * 10000) / 100);
+  const a = s.amplification, c = s.convergence.final, k = a.byKind;
+  const red = (x) => ({ redundancyFactor: { mean: x.deliveriesPerNeeded, p95: null } });   // per-item p95 is not tracked here
+  return {
+    avgClientTxBps: s.client.txBytesPerSec.avg,
+    perClient: { txBytesPerSec: { avg: { p50: s.client.txBytesPerSec.p50, p95: s.client.txBytesPerSec.p95, p99: s.client.txBytesPerSec.p99, max: s.client.txBytesPerSec.max } } },
+    clientLimits: s.clientLimits,
+    convergence: { postsPct: pct(c.P), repliesPct: pct(c.R), votesPct: pct(c.V), certsPct: pct(c.K), digest: { largestGroupPct: pct(s.convergence.digestAgreement), distinct: s.convergence.distinctDigests } },
+    amplification: {
+      redundancy: { posts: red(k.P), replies: red(k.R), votes: red(k.V), certs: red(k.K) },
+      duplicates: { duplicateRatio: a.duplicateRatio, wastedBytes: a.wastedBytes },
+      overhead: { wireBytesPerContentByte: a.protocolBytesPerContentByte },
+    },
+  };
+}
+
+function get(obj, dotted) { let o = obj; for (const p of dotted.split('.')) { if (o == null) return undefined; o = o[p]; } return o; }
+
+function score(s, profile) {
+  const shared = s.shared || sharedMetrics(s);
   const rows = [];
-  const add = (name, value, limit, pass) => rows.push({ name, value, limit, pass: value == null ? null : pass });
-  const le = (name, value, limit) => add(name, value, '<= ' + limit, value <= limit);
-  le('throttle results', s.limits ? s.limits.throttled : null, BUDGETS.throttleResults);
-  le('whispers to offline players', s.whispers.toOffline, BUDGETS.offlineWhispers);
-  const c = s.convergence.settled;
-  const vals = [c.P, c.R, c.V, c.K].filter(v => v != null);
-  const worst = vals.length ? Math.min(...vals) : null;
-  add('convergence, worst of posts/replies/votes/certs (settled)', worst, '>= ' + BUDGETS.minConvergence, worst >= BUDGETS.minConvergence);
-  const w = s.window60s;
-  const has = w && w.samples > 0;
-  le('client p99 msg/s over 60 s', has ? w.msgsPerSec.p99 : null, BUDGETS.p99MsgsPerSec60s);
-  le('client p99 B/s over 60 s', has ? w.bytesPerSec.p99 : null, BUDGETS.p99BytesPerSec60s);
-  le('client mean TX B/s', s.client.txBytesPerSec.avg, BUDGETS.meanBytesPerSec);
-  le('distinct whisper targets per client-minute (p99)', has ? w.whisperTargetsPerMin.p99 : null, BUDGETS.whisperTargetsPerMin);
-  le('deliveries per needed recipient', s.amplification.deliveriesPerNeeded, BUDGETS.deliveriesPerNeeded);
+  for (const b of TARGETS.budgets) {
+    if (/^(micro|scaling):/.test(b.metric)) continue;
+    let limit = b.max !== undefined ? b.max : b.min, kind = b.min !== undefined ? 'min' : 'max';
+    if (b.maxFromProfile && profile && profile.prefixBucket) {
+      const base = b.maxFromProfile.value === 'throttleBurst' ? profile.prefixBucket.burst : profile.prefixBucket.perSec;
+      limit = Math.round(base * b.maxFromProfile.factor * 1000) / 1000;
+    }
+    const value = get(shared, b.metric);
+    const known = typeof value === 'number' && typeof limit === 'number';
+    rows.push({ name: b.id, metric: b.metric, value: known ? value : null, limit: `${kind === 'min' ? '>=' : '<='} ${limit}`, hard: !!b.hard, pass: known ? (kind === 'min' ? value >= limit : value <= limit) : null });
+  }
   return rows;
 }
 
-module.exports = { BUDGETS, score };
+module.exports = { TARGETS, GROWTH_EXPONENT, BUDGETS: { growthExponent: GROWTH_EXPONENT }, sharedMetrics, score };

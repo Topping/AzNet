@@ -14,7 +14,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { loadScenario } = require('./scenario');
-const { runSim } = require('./sim');
+const { runSimAsync } = require('./sim');
 const report = require('./report');
 const { runMany, poolLine } = require('./pool');
 const { BUDGETS } = require('./budgets');
@@ -50,11 +50,11 @@ function windowSum(series, values, from, to) {
 }
 
 // One simulation of one variant; prints / returns the totals the parent needs.
-function runVariant(args) {
+async function runVariant(args) {
   const horizon = args.probeGap || 300;
   const variant = args.probeChild;
   const sc = probeScenario(args.scenario, args.set, variant, horizon);
-  const res = runSim(sc, { addonDir: args.addonDir });
+  const res = await runSimAsync(sc, { addonDir: args.addonDir });
   const S = res.series, dt = sc.metrics.sampleSec;
   const deliv = S.t.map((_, k) => S.deliv.reduce((a, row) => a + row[k], 0) * dt);
   const tot = (v, a, b) => windowSum(S, v, a, b);
@@ -118,7 +118,7 @@ function printPoint(r) {
 }
 
 async function probe(args) {
-  if (args.probeChild) { const r = runVariant(args); r.scenarioName = loadScenario(args.scenario, args.set).name; console.log(JSON.stringify(r)); return; }
+  if (args.probeChild) { const r = await runVariant(args); r.scenarioName = loadScenario(args.scenario, args.set).name; console.log(JSON.stringify(r)); return; }
   const horizon = args.probeGap || 300;
   const { sweepValues } = require('../run');
   const dim = args.sweep.length ? sweepValues(args.sweep[0]) : null;

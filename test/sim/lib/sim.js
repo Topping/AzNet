@@ -81,8 +81,22 @@ function runSim(sc, opts = {}) {
     peakRssMB: Math.round(process.memoryUsage().rss / 1048576),
     cpuSec: Math.round((process.cpuUsage(cpu0).user + process.cpuUsage(cpu0).system) / 1e4) / 100,
   };
-  summary.budgets = require('./budgets').score(summary);
+  const budgets = require('./budgets');
+  summary.shared = budgets.sharedMetrics(summary);
+  summary.budgets = budgets.score(summary, limits.p);
   return { summary, series: metrics.series, trace: trace ? trace.build(summary) : null, world, metrics, engine };
 }
 
-module.exports = { runSim, pickEngine };
+// Same as runSim, but prepares the Lua runtime first (wasmoon instances are created asynchronously).
+// scenario.luaRuntime / AZNET_LUA_RUNTIME choose it: 'wasmoon' (default when installed) or 'fengari'.
+async function runSimAsync(sc, opts = {}) {
+  const nAd = Math.max(2, Math.min(sc.players, Math.round(sc.adoption.rate * sc.players)));
+  const engine = sc.engine !== 'auto' ? sc.engine : (nAd <= sc.luaMaxAdopters ? 'lua' : 'abstract');
+  if (engine === 'lua' && !opts.runtime) {
+    const { createRuntime, defaultRuntimeName } = require('./lua-host');
+    opts = { ...opts, runtime: await createRuntime(sc.luaRuntime || defaultRuntimeName(), nAd) };
+  }
+  return runSim(sc, opts);
+}
+
+module.exports = { runSim, runSimAsync, pickEngine };

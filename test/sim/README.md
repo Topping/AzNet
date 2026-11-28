@@ -25,14 +25,18 @@ node test/sim/run.js --scenario raid-night --trace --out out/   # then open tool
 node --test test/sim/sim.test.js
 ```
 
-Requirements: Node 20+. The full-fidelity engine needs [fengari] (Lua 5.1 in
-JS), looked up as `$AZNET_FENGARI`, `require('fengari')`,
-`<repo>/node_modules/fengari`, then the copy under the live AddOns folder that
-`test/load-sim.js` uses. The addon Lua itself is always loaded **from this
-checkout** (or `--addon-dir <other checkout>`), never from the installed copy.
-The abstract engine and the tests need nothing.
+Requirements: Node 20+ and `npm install` in the repo root (dev-only: wasmoon and fengari, pinned in
+`package.json`). The full-fidelity engine runs the addon on **wasmoon** (PUC-Rio Lua 5.4 in WebAssembly)
+by default and on fengari (Lua 5.3 in JS) with `--runtime fengari`; both sit behind the runtime adapter
+shared with `test/load-sim.js` (`test/loadsim/runtime-*.js`, see `lib/lua-host.js`). The addon Lua is
+always loaded **from this checkout** (or `--addon-dir <other checkout>` / `AZNET_ADDON_DIR`), never from
+the installed copy. The abstract engine needs no Lua at all.
 
-[fengari]: https://github.com/fengari-lua/fengari
+Shared with `test/load-sim.js` rather than duplicated: the Lua runtimes and fast-crypto stub
+(`test/loadsim/`), the client-limit profiles (`test/loadsim/client-limits.json`) and the budgets
+(`test/budgets/targets.json`). Every summary also carries a `shared` block that exposes this simulator's
+numbers under load-sim's metric names (`test/README.md` documents them), which is what the budgets are
+scored on.
 
 ## How it is put together
 
@@ -75,13 +79,14 @@ directly comparable (`--calibrate`).
 
 ### Client rules (`client.limits`, `--limits`)
 
-Data in [`lib/limits.js`](lib/limits.js); the report prints which values are unverified.
+Data in `test/loadsim/client-limits.json` (shared with `test/load-sim.js`); [`lib/limits.js`](lib/limits.js)
+only applies it. The report prints which values are unverified.
 
 | Profile | YELL | Per-prefix bucket | Offline whisper | Encounter lockdown |
 |---|---|---|---|---|
 | `forever` (default) = `retail` | fails (`InvalidChatType`, verified in-game) | burst 10, +1/s; whispers outside instances exempt (bucket on GUILD and the whisper exemption verified; refill rate and BNet exemption inferred) | send fails + system line (unverified) | sends fail during instanced group combat (unverified) |
 | `classic-yell` | delivers | same bucket | fails | none |
-| `none` | delivers | none | "succeeds" | none |
+| `none` | delivers | counted, never refused | per the data file | none |
 
 A throttled send returns `AddonMessageThrottle`; `Wire.lua` then empties its own
 token bucket and retries, and every retry that is refused again counts as one
@@ -89,13 +94,11 @@ token bucket and retries, and every retry that is refused again counts as one
 
 ### Two engines, one scenario format
 
-* **`--engine lua`** runs the real addon. `Crypto.lua` is swapped for a
-  host-backed stand-in with identical wire sizes (as `load-sim.js` does);
-  everything else is the shipped Lua. The WoW shim is dynamic (guild / group /
-  instance / combat / friend status from the world), each VM has its own seeded
-  random stream (fengari shares one `math.random` state across all VMs in a
-  process), and stored / received items are observed by wrapping the addon's
-  public tables, not by editing it.
+* **`--engine lua`** runs the real addon, one Lua VM per client, on wasmoon (default) or fengari.
+  `Crypto.lua` is swapped for the shared host-backed stand-in with identical wire sizes; everything
+  else is the shipped Lua. The WoW shim is dynamic (guild / group / instance / combat / friend status
+  from the world), each VM has its own seeded random stream, and stored / received items are observed
+  by wrapping the addon's public tables, not by editing it.
 * **`--engine abstract`** re-implements the protocol state machine in
   JavaScript: Trickle beacon timers and suppression, slotted sync election,
   Bloom summary exchange (cooldowns, 24-item cap, false positives from filter
@@ -118,6 +121,8 @@ node test/sim/run.js --profile quick|standard|full
   --sweep path=v1,v2,..   one run per value (lo:hi:step works); twice for a 2-D grid
   --cols a,b,c            table columns (--list-metrics)
   --calibrate [--fit]     lua vs abstract on the same scenario and seeds
+  --calibrate-all         the whole standing calibration set in one command
+  --runtime R             Lua runtime for the lua engine: wasmoon (default) | fengari
   --probe                 idle traffic and cost of single events (--probe-gap S = horizon)
   --seeds N               repeat over seeds (calibrate, sweep, probe)
   --jobs N                worker processes (default: logical cores - 2, limited by free memory)
@@ -141,17 +146,18 @@ cores busy. A single run prints its own wall and CPU time.
 
 Measured on this machine (Ryzen 9 7900, 24 logical cores, 31 GB):
 
-* `quick`: 13 runs, **21.5 s wall**, 37.8 s CPU, 1.8 cores busy on average (13 workers)
-* `standard`: 16 runs, **540.7 s wall**, 1299.6 s CPU, 2.4 cores busy on average (10 workers)
+* `quick`: 13 runs, **3.9 s wall**, 13.1 s CPU, 3.4 cores busy on average (13 workers)
+* `standard`: 16 runs, **63.8 s wall**, 186.3 s CPU, 2.9 cores busy on average (16 workers)
 * `full`: not run end to end; its largest member (100,000 clients) is timed below.
 
-The wall time of a profile is set by its slowest real-Lua run, which is single-threaded; that is why
-"cores busy" is low. Faster dev loops need a faster Lua host or in-run partitioning, not more workers.
+The wall time of a profile is set by its slowest single run (each run is one thread), so "cores busy"
+stays low; seeds, sweeps and probes are where the extra cores get used (the 108-run real-Lua probe
+kept 18 of 24 busy).
 
-A single simulation is still single-threaded. Splitting one large run across
-`worker_threads` is **not implemented**: clients now draw from per-client
-random streams (a precondition for order-independent results), but the world,
-channel and metrics state is shared and would have to be partitioned first.
+A single simulation is still single-threaded. `test/loadsim/partition.js` (load-sim's deterministic
+`--workers N` lockstep partitioning) is **not used here yet**: it is built around load-sim's static world,
+while this simulator's world, channel membership and metrics change during the run and would have to be
+partitioned first. Clients already draw from per-client random streams, which that step needs.
 
 ## Scenario format
 
@@ -247,12 +253,12 @@ Per run (and per sweep point) the summary JSON contains:
 * **Cold join / rejoin**: time to hold 95% of what existed at login.
 * **Boundaries**: latency from publish to the first copy in every other guild,
   the other faction, other realms, and the share ever reached.
-* **Budgets** (`budgets`, [`lib/budgets.js`](lib/budgets.js)): pass/fail
-  against the targets being committed on `perf/polite-gossip-phase2` (zero
-  throttle results, zero offline whispers, ≥ 99% convergence, client p99
-  ≤ 0.25 msg/s and ≤ 200 B/s over 60 s, mean ≤ 50 B/s, ≤ 6 whisper targets per
-  minute, ≤ 2 deliveries per needed recipient). Size sweeps add the growth
-  exponent of per-client load (budget ≤ 0.15).
+* **Budgets** (`budgets`): pass/fail against `test/budgets/targets.json`, evaluated on the `shared`
+  block (load-sim's metric names: `clientLimits.throttleResults`, `clientLimits.framesOver255`,
+  `clientLimits.maxClient1sBytesInclOverhead`, `clientLimits.nonWhisperMsgsPerSecOver60s`,
+  `convergence.postsPct`, `amplification.redundancy.<kind>.redundancyFactor.mean`, …). Budgets on
+  micro-scenarios and scaling exponents are covered by `--probe` and size sweeps instead; per-item
+  redundancy p95 is not tracked here (the mean is an aggregate over items of a kind).
 * A time series (default every 5 s) of coverage, deliveries and traffic.
 
 `--probe` adds (see [`lib/probe.js`](lib/probe.js)):
@@ -277,37 +283,38 @@ per-interval flows and the epidemic state becomes per-cluster coverage.
 
 ## Calibration: abstract model vs the real addon
 
-`--calibrate` runs both engines on the same scenario and seeds under the same
-client rules. Raw files: `test/sim/results/*.calibration.{md,json}`.
+`--calibrate` runs both engines on the same scenario and seeds under the same client rules.
+`--calibrate-all` re-runs the whole standing set (seven scenarios) in one command and rewrites
+`test/sim/results/*.calibration.{md,json}` and `calibration-summary.md`; run it after every protocol change.
 
 Error of the abstract model relative to the real addon (negative = abstract is lower), all under the
 `forever` rules except `capital-rush` (`classic-yell`). Columns are `--list-metrics` names.
 
-| scenario | AzNet clients | sim s | seeds | Lua wall s | abstract wall s | srv.deliv/s | tx.avg | tx.p99 | msg60.p99 | wtargets.p99 | WHISPER/s | GUILD/s | S/s | amp.deliv/needed | amp.dup | bytes/content | conv.posts | conv.votes | post.t90.p50 | cold.p50 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| tiny-friends | 8 | 600 | 3 | 7 | 0.04 | -3.9% | -4.3% | -0.4% | +0.8% | +0.0% | -3.1% | – | -5.9% | -3.9% | -11.4% | -3.8% | +0.0% | +0.0% | +120.6% | – |
-| single-guild | 60 | 600 | 3 | 78 | 0.09 | -0.1% | +1.2% | +14.0% | -6.5% | +0.0% | +0.3% | -0.2% | +3.1% | -0.5% | -1.4% | +1.2% | +0.0% | +0.0% | +0.0% | -19.1% |
-| bnet-bridge | 120 | 900 | 3 | 220 | 0.21 | +6.4% | +7.5% | +41.5% | +7.5% | +6.4% | +6.8% | +6.2% | +8.4% | +2.8% | +12.6% | +6.6% | +0.4% | +0.6% | -14.9% | – |
-| backlog-catchup | 150 | 900 | 3 | 557 | 0.52 | +6.1% | +8.2% | +12.3% | +11.1% | +0.0% | +10.1% | +0.4% | +1.4% | +12.9% | +11.4% | +8.5% | +0.0% | +0.0% | +13.2% | +48.7% |
-| capital-rush | 180 | 600 | 2 | 361 | 0.51 | +6.3% | +8.6% | -6.4% | +6.3% | +0.0% | +10.6% | +4.7% | +13.0% | +0.0% | +2.1% | +8.2% | +1.7% | +3.1% | -25.2% | +23.8% |
-| raid-night | 192 | 900 | 2 | 594 | 0.93 | -0.4% | -1.0% | -6.0% | -0.2% | -1.6% | -0.8% | +0.2% | +4.0% | -1.6% | -0.7% | -0.6% | +0.0% | +0.1% | +1.9% | – |
-| launch-day-390 | 390 | 600 | 2 | 592 | 0.63 | -14.6% | -25.3% | -43.4% | -22.3% | -15.0% | -28.4% | -7.8% | -22.1% | -18.0% | -27.7% | -20.2% | +0.4% | -0.3% | +2.7% | -4.5% |
+| scenario | AzNet clients | sim s | seeds | rules | Lua wall s | abstract wall s | srv.deliv/s | tx.avg | tx.p99 | msg60.p99 | wtargets.p99 | WHISPER/s | GUILD/s | S/s | amp.deliv/needed | amp.dup | bytes/content | conv.posts | conv.votes | post.t90.p50 | cold.p50 | throttled |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| tiny-friends | 8 | 600 | 3 | forever | 0.2 | 0.01 | -1.7% | -2.1% | -4.7% | +4.1% | +0.0% | -1.2% | – | -3.5% | -0.8% | -3.1% | -1.7% | +0.0% | +0.0% | +121.4% | – | n/a |
+| single-guild | 60 | 600 | 3 | forever | 4.6 | 0.05 | -0.3% | +1.0% | +6.7% | -7.9% | +13.6% | -0.4% | -0.4% | +1.5% | -0.7% | -1.6% | +0.4% | +0.0% | +0.0% | +0.0% | -15.8% | +117.0% |
+| bnet-bridge | 120 | 900 | 3 | forever | 13.6 | 0.08 | +0.1% | +4.7% | +41.6% | +7.5% | +16.3% | +4.3% | -1.3% | +4.1% | +2.8% | +12.8% | +3.4% | +0.2% | +0.1% | -2.3% | – | +1.2% |
+| backlog-catchup | 150 | 900 | 3 | forever | 52.1 | 0.19 | +4.3% | +6.7% | +1.4% | +13.5% | -2.4% | +9.8% | -1.6% | +0.4% | +11.7% | +10.0% | +8.2% | +0.0% | +0.0% | -2.6% | +39.1% | +11.9% |
+| capital-rush | 180 | 600 | 2 | classic-yell | 28.8 | 0.15 | +6.5% | +9.0% | +33.1% | +6.6% | -18.5% | +9.8% | +5.8% | +15.1% | -1.2% | +0.7% | +8.1% | +1.3% | +2.3% | -21.9% | +22.1% | -74.9% |
+| raid-night | 192 | 900 | 2 | forever | 51.8 | 0.26 | -0.6% | -0.4% | -1.1% | -0.4% | +3.3% | +0.3% | -0.7% | +4.1% | -1.6% | -0.5% | -0.9% | -0.0% | -0.3% | +19.4% | – | -3.8% |
+| launch-day-390 | 390 | 600 | 2 | forever | 57.7 | 0.21 | -16.9% | -24.6% | -32.8% | -20.8% | -20.9% | -28.7% | -11.6% | -21.4% | -17.7% | -27.0% | -22.0% | +0.0% | -0.5% | -0.9% | +33.9% | -10.2% |
 
 How to read this:
 
-* **Traffic and amplification** (deliveries, client TX, 60 s message rate, whisper fan-out, deliveries per
-  needed recipient, bytes per content byte): mostly within 10% (worst 13%) for the six scenarios up to
-  192 clients. Tail figures are looser: p99 client TX is off by up to 41%.
-* **The 390-client cold start is 15-28% low** on traffic (deliveries -15%, mean client TX -25%, whispers
-  -28%, Bloom summaries -22%). Most `S` frames are reciprocal replies to another `S`, so that loop
+* **Server deliveries and mean client TX** are within 9% for the six scenarios up to 192 clients; the
+  other traffic and amplification figures there are mostly within 15%. Tails are looser: p99 client TX
+  and p99 whisper targets are off by up to 42%.
+* **The 390-client cold start is 17-29% low** on traffic (deliveries -17%, mean client TX -25%, whispers
+  -29%, Bloom summaries -21%). Most `S` frames are reciprocal replies to another `S`, so that loop
   amplifies any small bias. Expect the abstract model to *under*-state whisper-driven load in dense,
   churning meshes and treat its large-scale traffic numbers as a floor, not a ceiling.
 * **Convergence**: final coverage is within 3 percentage points everywhere.
 * **Latency**: use for trends only. Sub-second medians make some relative errors meaningless
-  (the +121% for tiny-friends is on a sub-second value); cold-join catch-up is off by up to 49%.
-* **Throttle results** agree within about 12% in backlog-catchup, raid-night and launch-day; in the
-  other scenarios the count is dominated by seed-to-seed noise in the real addon (see the per-scenario
-  files), so treat it as an order of magnitude.
+  (the +121% for tiny-friends is on a sub-second value); cold-join catch-up is off by up to 39%.
+* **Throttle results** agree within about 12% in bnet-bridge, backlog-catchup, raid-night and launch-day;
+  in single-guild and capital-rush the count is dominated by seed-to-seed noise in the real addon (see
+  the per-scenario files), so treat it as an order of magnitude.
 * `lua sd across seeds` in the per-scenario files is the addon's own run-to-run spread, which for
   several metrics is as large as the model error.
 
@@ -387,18 +394,18 @@ Extra network-wide traffic over the 300 s after one event:
 | one synced login (client returns) | 39 ± 11 | 4334 ± 1691 | 47 ± 17 | 81.8 |
 | one 5-player party formed | 35 ± 9 | 5835 ± 1465 | 54 ± 15 | 110.1 |
 
-The same probe on the **real addon** (6 seeds, so wider error bars): idle 3.49 frames/s and 522 B/s network-wide, i.e. 9.8 B/s and 3.94 frames/min per client, 0.085 server deliveries/s per client.
+The same probe on the **real addon** (12 seeds, so wider error bars): idle 3.63 frames/s and 546 B/s network-wide, i.e. 10.2 B/s and 4.07 frames/min per client, 0.087 server deliveries/s per client.
 
 | event | frames | bytes | server deliveries | bytes per client |
 |---|---|---|---|---|
-| one post | 104 ± 43 | 14970 ± 7150 | 120 ± 75 | 282.4 |
-| one reply | 55 ± 20 | 7477 ± 3498 | 46 ± 38 | 141.1 |
-| one vote | 61 ± 17 | 8079 ± 3180 | 52 ± 36 | 152.4 |
-| one vote change | 51 ± 21 | 6917 ± 3807 | 29 ± 37 | 130.5 |
-| one cold login (empty store) | 256 ± 110 | 29579 ± 13654 | 280 ± 128 | 558.1 |
-| one logout | -25 ± 5 | -3860 ± 768 | -31 ± 5 | -72.8 |
-| one synced login (client returns) | 4 ± 27 | -1172 ± 4561 | 9 ± 34 | -22.1 |
-| one 5-player party formed | 9 ± 14 | 820 ± 2259 | 19 ± 22 | 15.5 |
+| one post | 58 ± 31 | 7423 ± 5025 | 52 ± 50 | 137.5 |
+| one reply | 35 ± 18 | 4067 ± 2999 | 21 ± 29 | 75.3 |
+| one vote | 28 ± 20 | 2746 ± 3283 | 14 ± 30 | 50.8 |
+| one vote change | 20 ± 22 | 1548 ± 3771 | -5 ± 30 | 28.7 |
+| one cold login (empty store) | 282 ± 73 | 32895 ± 8880 | 310 ± 84 | 609.2 |
+| one logout | -26 ± 3 | -4215 ± 541 | -32 ± 3 | -78.0 |
+| one synced login (client returns) | 13 ± 18 | 457 ± 2992 | 9 ± 24 | 8.5 |
+| one 5-player party formed | 19 ± 13 | 2748 ± 2067 | 31 ± 19 | 50.9 |
 
 **How per-event cost grows** (`large-realm`, 20% adoption, abstract engine, 6 seeds per size). In these
 runs the mesh had only reached 43-55% post coverage when the event fired, so the "idle" baseline still
@@ -432,27 +439,26 @@ profile were executing alongside.
 
 | run | AzNet clients | wall s | CPU s | RSS MB |
 |---|---|---|---|---|
-| tiny-friends [lua] | 8 | 5.52 | 5.92 | 153 |
-| single-guild [lua] | 60 | 66.25 | 66.5 | 406 |
-| bnet-bridge [lua] | 120 | 143.09 | 146.61 | 603 |
-| backlog-catchup [lua] | 150 | 438.94 | 459.73 | 829 |
-| raid-night [lua] | 192 | 540.39 | 562.3 | 1692 |
-| tiny-friends [abstract] | 8 | 0.03 | 0.06 | 42 |
-| single-guild [abstract] | 60 | 0.11 | 0.14 | 44 |
-| raid-night [abstract] | 192 | 1.03 | 0.83 | 96 |
-| capital-rush [abstract] | 180 | 0.42 | 0.49 | 67 |
-| low-adoption [abstract] | 100 | 0.08 | 0.16 | 52 |
-| bnet-bridge [abstract] | 120 | 0.49 | 0.28 | 55 |
-| launch-day [abstract] | 180 | 0.33 | 0.38 | 58 |
-| backlog-catchup [abstract] | 150 | 0.35 | 0.5 | 62 |
-| large-realm [abstract] | 2000 | 4.77 | 3.97 | 220 |
-| multi-realm [abstract] | 3000 | 2.67 | 2.52 | 174 |
-| large-realm 100000 [abstract] | 20000 | 47.21 | 49.25 | 1015 |
+| tiny-friends [lua] | 8 | 0.52 | 0.63 | 65 |
+| single-guild [lua] | 60 | 6.92 | 7.39 | 165 |
+| bnet-bridge [lua] | 120 | 14.61 | 15.39 | 264 |
+| backlog-catchup [lua] | 150 | 53.75 | 57.49 | 343 |
+| raid-night [lua] | 192 | 63.33 | 67.17 | 388 |
+| tiny-friends [abstract] | 8 | 0.03 | 0.02 | 41 |
+| single-guild [abstract] | 60 | 0.08 | 0.11 | 45 |
+| raid-night [abstract] | 192 | 0.48 | 0.64 | 99 |
+| capital-rush [abstract] | 180 | 0.31 | 0.52 | 70 |
+| low-adoption [abstract] | 100 | 0.08 | 0.13 | 52 |
+| bnet-bridge [abstract] | 120 | 0.14 | 0.25 | 55 |
+| launch-day [abstract] | 180 | 0.23 | 0.31 | 58 |
+| backlog-catchup [abstract] | 150 | 0.26 | 0.34 | 60 |
+| large-realm [abstract] | 2000 | 1.96 | 2.44 | 220 |
+| multi-realm [abstract] | 3000 | 1.28 | 1.73 | 176 |
+| large-realm 100000 [abstract] | 20000 | 28.51 | 31.77 | 1014 |
 
-Real-Lua cost grows with traffic as well as VM count (every delivered frame is a Lua call), and the
-`forever` rules make it slower still because throttled sends are retried. The largest complete Lua run
-is 390 clients (launch-day with 1,300 players, 600 s simulated, about 590 s wall, 1.2 GB); 1,020 VMs boot
-in 10 s and use 2.5 GB, but a full-length run at that size was not attempted.
+Real-Lua cost grows with traffic as well as VM count (every delivered frame is a Lua call). The same
+390-client run (launch-day with 1,300 players, 600 s simulated) takes **64 s and 0.6 GB on wasmoon** against
+301 s and 2.0 GB on fengari. **Largest real-Lua run made**: 1,020 clients (launch-day with 3,400 players, 600 s simulated) in 105.8 s wall, 1,207 MB RSS.
 
 **Largest run made**: `large-realm --players 100000 --adoption 1 --duration 600` (abstract engine, `forever` rules): 100,000 protocol nodes, 55,105 online on average, 59.3 million frames sent, **574.11 s wall**, 9,673 MB RSS (needs `node --max-old-space-size=24000`). Nothing larger was attempted.
 
@@ -484,8 +490,8 @@ Full-fidelity engine
   budget are not exercised.
 * A player who logs out and back in keeps its Lua VM (queues and cooldown
   tables are not reset as a real relog would).
-* fengari is used directly inside `engine-lua.js` (`_vm`); it is not yet behind
-  a host interface that a faster Lua runtime could be swapped into.
+* The default runtime is Lua 5.4 (wasmoon); the game client runs Lua 5.1. Table iteration order and
+  number formatting can differ between Lua versions; `--runtime fengari` (5.3) gives a cross-check.
 
 Abstract engine
 * A listener's view of who spoke on a broadcast channel is kept per channel and
@@ -500,10 +506,12 @@ Abstract engine
 ## Regenerating the checked-in results and demo traces
 
 ```
-node test/sim/run.js -s <preset> --calibrate --seeds 3 --out test/sim/results
+node test/sim/run.js --calibrate-all --out test/sim/results          # every calibration scenario, ~4 min
+node test/sim/run.js --profile quick --out test/sim/results
 node test/sim/run.js --profile standard --out test/sim/results
 node test/sim/run.js -s large-realm --sweep players=1000,3000,10000,30000,100000 --out test/sim/results
 node test/sim/run.js -s large-realm --engine abstract --probe --seeds 6 --sweep players=1000,3000,10000,30000 --out test/sim/results
 node test/sim/run.js -s single-guild --probe --seeds 24 --engine abstract --out test/sim/results
+node test/sim/run.js -s single-guild --probe --seeds 12 --engine lua --out test/sim/results
 node --max-old-space-size=12000 tools/viz/make-demos.js
 ```

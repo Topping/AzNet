@@ -45,7 +45,8 @@ function printSummary(s, log = console.log) {
   if (s.reachability) log(`  Reachable  : largest connected component (guild + friends + same-realm BNet) holds ${pct(s.reachability.largestComponentShare).trim()} of AzNet clients; ${s.reachability.components} components, ${s.reachability.isolatedClients} isolated`);
   if (s.budgets) {
     const failed = s.budgets.filter(b => b.pass === false);
-    log(`  Budgets    : ${s.budgets.filter(b => b.pass).length}/${s.budgets.filter(b => b.pass != null).length} met` + (failed.length ? ' | OVER: ' + failed.map(b => `${b.name} = ${fmtCell(b.value)} (${b.limit})`).join('; ') : ''));
+    log(`  Budgets    : ${s.budgets.filter(b => b.pass).length}/${s.budgets.filter(b => b.pass != null).length} met (test/budgets/targets.json; ${s.budgets.filter(b => b.pass == null).length} not evaluated here)`);
+    for (const b of failed) log(`    ${b.hard ? 'HARD' : 'over'}  ${b.name}: ${fmtCell(b.value)} (${b.limit})`);
   }
   if (s.timing) log(`  Runtime    : setup ${s.timing.setupSec}s + run ${s.timing.runSec}s wall (${s.timing.simSecPerWallSec}x real time), CPU ${s.timing.cpuSec}s (${num(s.timing.cpuSec / Math.max(0.01, s.wallSec), 2)} cores), RSS ${s.timing.peakRssMB} MB`);
 }
@@ -104,6 +105,9 @@ const KEY_METRICS = {
   'bytes60.p99': 'window60s.bytesPerSec.p99',
   'wtargets.p99': 'window60s.whisperTargetsPerMin.p99',
   'throttled': 'limits.throttled',
+  'nonwhisper60.p99': 'clientLimits.nonWhisperMsgsPerSecOver60s.p99',
+  'whisper60.p99': 'clientLimits.whisperMsgsPerSecOver60s.p99',
+  'max1s+40': 'clientLimits.maxClient1sBytesInclOverhead',
   'reach.share': 'reachability.largestComponentShare',
   'guild.hop.p95': 'boundary.guild.p95',
   'online': 'population.avgAdoptersOnline',

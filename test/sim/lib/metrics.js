@@ -92,6 +92,11 @@ class Metrics {
     this.winTargets = new Array(nWin).fill(null);
     this.winMinute = 0;
     this.winSamples = { msgs: [], bytes: [], targets: [] };
+    // Per sampled client: busiest 60 s / 10 s window (the "clientLimits" figures shared with load-sim.js).
+    this.winNW = new Float32Array(nWin); this.winWh = new Float32Array(nWin); this.win10NW = new Float32Array(nWin);
+    this.maxNW60 = new Float32Array(nWin); this.maxWh60 = new Float32Array(nWin); this.maxNW10 = new Float32Array(nWin); this.maxTargets = new Float32Array(nWin);
+    this.winTen = 0;
+    this.framesOver255 = 0; this.max1sInclOverhead = 0;
     this.limits = null;
 
     // ---- time series
@@ -280,7 +285,13 @@ class Metrics {
     this.chanFrames[chan]++; this.chanBytes[chan] += bytes;
     this.tagFrames[tag]++; this.tagBytes[tag] += bytes;
     this.ivTxBytes += bytes; this.ivTxFrames++;
-    if (s % this.winEvery === 0) { const k = s / this.winEvery; this.winMsgs[k]++; this.winBytes[k] += bytes; }
+    if (bytes > 255) this.framesOver255++;
+    if (s % this.winEvery === 0) {
+      const k = s / this.winEvery;
+      this.winMsgs[k]++; this.winBytes[k] += bytes;
+      if (chan === CH.WHISPER) this.winWh[k]++;
+      else if (chan !== CH.BNET) { this.winNW[k]++; this.win10NW[k]++; }
+    }
   }
 
   // A frame carrying an item of class cls (P/R/V/K) left a client towards `copies` recipients.
@@ -352,6 +363,8 @@ class Metrics {
       const T = this.touched;
       for (let k = 0; k < T.length; k++) {
         const s = T[k];
+        const withOverhead = this.curTx[s] + 40 * this.curTxM[s];       // ChatThrottleLib accounting
+        if (withOverhead > this.max1sInclOverhead) this.max1sInclOverhead = withOverhead;
         if (this.curTx[s] > this.peakTx[s]) this.peakTx[s] = this.curTx[s];
         if (this.curRx[s] > this.peakRx[s]) this.peakRx[s] = this.curRx[s];
         if (this.curTxM[s] > this.peakTxM[s]) this.peakTxM[s] = this.curTxM[s];
@@ -364,10 +377,20 @@ class Metrics {
       T.length = 0;
       this.curSec = sec;
     }
+    const ten = Math.floor(t / 10);
+    if (ten !== this.winTen) {
+      for (let k = 0; k < this.win10NW.length; k++) { if (this.win10NW[k] > this.maxNW10[k]) this.maxNW10[k] = this.win10NW[k]; this.win10NW[k] = 0; }
+      this.winTen = ten;
+    }
     const minute = Math.floor(t / 60);
     if (minute !== this.winMinute) {
       const w = this.world, W = this.winSamples;
       for (let k = 0; k < this.winMsgs.length; k++) {
+        if (this.winNW[k] > this.maxNW60[k]) this.maxNW60[k] = this.winNW[k];
+        if (this.winWh[k] > this.maxWh60[k]) this.maxWh60[k] = this.winWh[k];
+        const nt = this.winTargets[k] ? this.winTargets[k].size : 0;
+        if (nt > this.maxTargets[k]) this.maxTargets[k] = nt;
+        this.winNW[k] = 0; this.winWh[k] = 0;
         const p = w.adPlayer[k * this.winEvery];
         if (w.online[p] && t - w.loginAt[p] >= 60) {
           W.msgs.push(this.winMsgs[k] / 60); W.bytes.push(this.winBytes[k] / 60);
@@ -541,6 +564,16 @@ class Metrics {
     };
     const lim = this.limits;
     const limits = lim ? { profile: lim.p.name, label: lim.p.label, ...lim.counts, unverified: lim.p.unverified } : null;
+    // Same quantities under the names test/load-sim.js uses (busiest window per client; p50 / p99 / max across clients).
+    const across = (arr, div) => { const q = quantiles(Array.from(arr, v => v / div)); return { p50: round(q.p50, 4), p99: round(q.p99, 4), max: round(q.max, 4) }; };
+    const clientLimits = {
+      profile: lim ? lim.p.name : null, unverified: lim ? lim.p.unverified : [],
+      throttleResults: lim ? lim.counts.throttled : null, whispersToOffline: this.whispers.toOffline,
+      lockdownSends: lim ? lim.counts.lockdownBlocked : null, framesOver255: this.framesOver255,
+      maxClient1sBytesInclOverhead: Math.round(this.max1sInclOverhead),
+      nonWhisperMsgsPerSecOver60s: across(this.maxNW60, 60), nonWhisperMsgsIn10s: across(this.maxNW10, 1),
+      whisperMsgsPerSecOver60s: across(this.maxWh60, 60), distinctWhisperTargetsPerMinute: across(this.maxTargets, 1),
+    };
 
     // Static reachability: can gossip get from any client to any other at all (guild, same-faction
     // friends, same-realm Battle.net friends)? Groups and proximity can only add to this.
@@ -591,7 +624,7 @@ class Metrics {
         byChannel: byChan, byFrameType: byTag,
       },
       whispers: this.whispers,
-      amplification, window60s, limits, reachability,
+      amplification, window60s, limits, clientLimits, reachability,
       coldJoin: catchup('cold'), rejoin: catchup('rejoin'),
       boundary: { guild: lat(gLat, gPairs), faction: lat(fLat, fPairs), realm: lat(rLat, rPairs) },
       world: w.stats,

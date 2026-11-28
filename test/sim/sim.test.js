@@ -67,7 +67,7 @@ test('client rules: YELL fails under forever, delivers under classic-yell; the b
   assert.equal(forever.server.byChannel.YELL.frames, 0);
   assert.ok(forever.limits.invalidChatType > 0);
   assert.ok(classic.server.byChannel.YELL.frames > 0);
-  assert.equal(none.limits.throttled, 0);
+  assert.ok(none.server.byChannel.YELL.frames > 0 && none.limits.invalidChatType === 0, 'profile none refuses nothing');
   assert.ok(forever.limits.unverified.length > 0, 'unverified assumptions are reported');
 });
 
@@ -83,6 +83,8 @@ test('amplification accounting is consistent and budgets are scored', () => {
   assert.ok(a.protocolBytesPerContentByte > 1);
   assert.equal(s.reachability.largestComponentShare, 1);
   assert.ok(s.budgets.length >= 8 && s.budgets.every(b => 'pass' in b));
+  assert.equal(s.shared.clientLimits.throttleResults, s.limits.throttled);
+  assert.ok(s.budgets.some(b => b.metric === 'clientLimits.throttleResults' && b.pass !== null), 'scored against test/budgets/targets.json');
   assert.ok(s.window60s.samples > 0);
 });
 
@@ -104,4 +106,15 @@ test('probe scenario: one scripted event happens exactly once at the chosen time
   const post = runSim(probeScenario('single-guild', { engine: 'abstract' }, 'P', 120));
   assert.equal(post.summary.items.posts, base.summary.items.posts + 1);
   assert.ok(post.world.scriptLog.some(e => e.kind === 'P' && e.t >= 660));
+});
+
+test('real addon Lua runs on the shared wasmoon runtime and converges a friend group', async (t) => {
+  const { hasWasmoon } = require('./lib/lua-host');
+  if (!hasWasmoon()) return t.skip('wasmoon not installed (npm install)');
+  const { runSimAsync } = require('./lib/sim');
+  const s = (await runSimAsync(loadScenario('tiny-friends', { engine: 'lua', luaRuntime: 'wasmoon', duration: 300 }))).summary;
+  assert.equal(s.engine, 'lua');
+  assert.match(s.engineStats.luaRuntime, /wasmoon/);
+  assert.ok(s.convergence.settled.P >= 0.99, `posts ${s.convergence.settled.P}`);
+  assert.ok(s.amplification.byKind.V.neededDeliveries > 0);
 });
