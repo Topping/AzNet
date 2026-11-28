@@ -23,9 +23,58 @@ const { Partition, DT } = require('./loadsim/partition');
 
 const LUA_SOURCES = harness.AZNET_FILES.map(f => ({ name: '@AzNet/' + f, code: harness.readAddonFile(f) }));
 
-function createRuntime(kind) {
+async function createRuntime(kind) {
   if (kind === 'fengari') return require('./loadsim/runtime-fengari').create(harness.fengari);
   throw new Error(`unknown runtime: ${kind}`);
+}
+
+// In-process partition (default, --workers 1): same interface as workerPart, no threads.
+function localPart(part) {
+  return {
+    step(inbound, end) { part.beginStep(inbound); return end ? part.endStep() : null; },
+    exec(idx, code, ord) { return part.exec(idx, code, ord); },
+    end() { return part.endStep(); },
+    finish(publishedIds) { return part.finish(publishedIds); },
+    close() {},
+  };
+}
+
+// Partition hosted in a worker thread (see loadsim/worker.js for the protocol).
+function workerPart(cfg, opts, partIndex, partCount) {
+  const { Worker } = require('node:worker_threads');
+  return new Promise((resolveReady, rejectReady) => {
+    const w = new Worker(path.join(__dirname, 'loadsim', 'worker.js'), { workerData: { cfg, opts, partIndex, partCount } });
+    let pending = { resolve: () => resolveReady(api), reject: rejectReady };
+    const settle = (err, msg) => {
+      const p = pending;
+      pending = null;
+      if (!p) { if (err) throw err; return; }
+      if (err) p.reject(err); else p.resolve(msg);
+    };
+    w.on('message', (msg) => settle(msg.error ? new Error(`worker ${partIndex}: ${msg.error}`) : null, msg));
+    w.on('error', (e) => settle(e));
+    const call = (msg) => new Promise((resolve, reject) => { pending = { resolve, reject }; w.postMessage(msg); });
+    const api = {
+      step: (inbound, end) => call({ cmd: 'step', inbound, end }).then(m => m.out),
+      exec: (idx, code, ord) => call({ cmd: 'exec', idx, code, ord }).then(m => m.result),
+      end: () => call({ cmd: 'end' }).then(m => m.out),
+      finish: (publishedIds) => call({ cmd: 'finish', finishArgs: publishedIds }).then(m => m.fin),
+      close: () => w.terminate(),
+    };
+  });
+}
+
+// Sum `src` into `dst`: numbers add, typed arrays add element-wise, plain arrays concatenate, objects recurse.
+// Every metric a partition produces is additive, so partitions merge by summation.
+function mergeAdditive(dst, src) {
+  for (const k of Object.keys(src)) {
+    const v = src[k];
+    if (typeof v === 'number') dst[k] = (dst[k] || 0) + v;
+    else if (ArrayBuffer.isView(v)) { const d = dst[k]; for (let i = 0; i < v.length; i++) d[i] += v[i]; }
+    else if (Array.isArray(v)) { if (!dst[k]) dst[k] = []; for (let i = 0; i < v.length; i++) dst[k].push(v[i]); }
+    else if (v && typeof v === 'object') { if (!dst[k]) dst[k] = {}; mergeAdditive(dst[k], v); }
+  }
+  return dst;
 }
 
 function maxOf(arr) {
@@ -94,49 +143,95 @@ async function runScenario(cfg, runOpts = {}) {
   const { label, numPlayers, durationSec } = cfg;
   const opts = {
     runtime: runOpts.runtime || 'fengari',
-    rng: runOpts.rng || 'shared',
+    rng: runOpts.rng || 'per-vm',
     crypto: runOpts.crypto || 'fast',
     luaProfile: runOpts.luaProfile || 0,
   };
 
+  const partCount = Math.max(1, Math.min(Number(runOpts.workers) || 1, numPlayers));
+  if (opts.rng === 'shared' && opts.runtime !== 'fengari') {
+    throw new Error('--rng shared is only meaningful with the fengari runtime (other runtimes have per-state RNGs)');
+  }
+  if (opts.rng === 'shared' && partCount > 1) {
+    throw new Error('--rng shared needs --workers 1 (one process-global RNG stream cannot be partitioned)');
+  }
+
+  // The coordinator owns the activity schedule and the JS rng; partitions own the Lua VMs.
   const world = buildWorld(cfg);
   const rng = world.rng;
-  const rt = createRuntime(opts.runtime);
-  const part = new Partition(cfg, { ...opts, rt, sources: LUA_SOURCES, world, partIndex: 0, partCount: 1 });
+  let parts;
+  if (partCount === 1) {
+    const rt = await createRuntime(opts.runtime);
+    if (rt.prepare) await rt.prepare(numPlayers);
+    parts = [localPart(new Partition(cfg, { ...opts, rt, sources: LUA_SOURCES, world, partIndex: 0, partCount: 1 }))];
+  } else {
+    parts = await Promise.all(Array.from({ length: partCount }, (_, i) => workerPart(cfg, opts, i, partCount)));
+  }
 
   const events = world.events;
   let evPtr = 0;
   const publishedIds = [];
   let simTime = world.startTime;
-
-  // Discrete-event simulation loop: 0.25 s steps
-  const steps = Math.floor(durationSec / DT);
-  for (let step = 0; step < steps; step++) {
-    simTime += DT;
-    part.beginStep(null);
-
-    // Fire scheduled user social actions
-    let ord = 0;
-    while (evPtr < events.length && events[evPtr].at <= simTime) {
-      const ev = events[evPtr++];
-      const onlinePlayers = world.players.filter(x => simTime >= x.joinAt);
-      const actor = onlinePlayers[Math.floor(rng() * onlinePlayers.length)];
-      if (!actor) continue;
-      const code = eventCode(ev, actor, rng, publishedIds);
-      if (!code) continue;
-      const out = part.exec(actor.idx, code, ord++);
-      if (ev.kind === 'post' && out) publishedIds.push(out);
+  let inbound = parts.map(() => null);
+  const route = (outs) => {
+    if (partCount === 1) return inbound;
+    const next = parts.map(() => []);
+    for (const out of outs) {
+      for (let j = 0; j < partCount; j++) {
+        const src = out[j];
+        for (let k = 0; k < src.length; k++) next[j].push(src[k]);
+      }
     }
+    return next;
+  };
 
-    // Advance all online client frame drivers
-    part.endStep();
+  let fin;
+  try {
+    // Discrete-event simulation loop: 0.25 s steps. Frames sent in step k are delivered in step k+1, so
+    // partitions run each step in parallel and exchange cross-partition frames only at step boundaries.
+    const steps = Math.floor(durationSec / DT);
+    for (let step = 0; step < steps; step++) {
+      simTime += DT;
+      const due = evPtr < events.length && events[evPtr].at <= simTime;
+      let outs;
+      if (!due) {
+        outs = await Promise.all(parts.map((p, i) => p.step(inbound[i], true)));
+      } else {
+        await Promise.all(parts.map((p, i) => p.step(inbound[i], false)));
+        // Fire scheduled user social actions (sequential: later actions depend on earlier results)
+        let ord = 0;
+        while (evPtr < events.length && events[evPtr].at <= simTime) {
+          const ev = events[evPtr++];
+          const onlinePlayers = world.players.filter(x => simTime >= x.joinAt);
+          const actor = onlinePlayers[Math.floor(rng() * onlinePlayers.length)];
+          if (!actor) continue;
+          const code = eventCode(ev, actor, rng, publishedIds);
+          if (!code) continue;
+          const out = await parts[actor.idx % partCount].exec(actor.idx, code, ord++);
+          if (ev.kind === 'post' && out) publishedIds.push(out);
+        }
+        // Advance all online client frame drivers
+        outs = await Promise.all(parts.map(p => p.end()));
+      }
+      inbound = route(outs);
+    }
+    const fins = await Promise.all(parts.map(p => p.finish(publishedIds)));
+    fin = fins[0];
+    for (let i = 1; i < fins.length; i++) {
+      mergeAdditive(fin.metrics, fins[i].metrics);
+      fin.present += fins[i].present;
+      if (fin.luaProfile) fin.luaProfile.push(...fins[i].luaProfile);
+    }
+  } finally {
+    await Promise.all(parts.map(p => p.close()));
   }
-
-  const fin = part.finish(publishedIds);
   const m = fin.metrics;
   const totalPossible = numPlayers * publishedIds.length;
 
   return {
+    runtime: opts.runtime,
+    workers: partCount,
+    rng: opts.rng,
     luaProfile: fin.luaProfile ? aggregateLuaProfile(fin.luaProfile, Number(opts.luaProfile) || 1000) : undefined,
     label,
     numPlayers,
@@ -166,9 +261,16 @@ async function runScenario(cfg, runOpts = {}) {
 //   node test/load-sim.js --json               print the JSON result array on stdout (human log goes to stderr;
 //                                              no file is written unless --out is also given)
 //   node test/load-sim.js --lua-profile[=N]    sample the addon's Lua every N VM instructions (default 1000)
+//   node test/load-sim.js --rng per-vm|shared  per-vm (default): every client has its own math.random stream seeded
+//                                              from (--seed, player index). shared: the pre-phase-2 behaviour -
+//                                              fengari's single module-global RNG stream shared by all clients.
+//   node test/load-sim.js --runtime fengari|wasmoon   Lua runtime (see test/README.md)
+//   node test/load-sim.js --workers N          partition the players of ONE run across N worker threads
+//                                              (needs --rng per-vm; results do not depend on N)
 // ---------------------------------------------------------------------------------------------
 function parseArgs(argv) {
-  const opts = { tiers: null, seed: null, duration: null, out: null, json: false, help: false, luaProfile: 0 };
+  const opts = { tiers: null, seed: null, duration: null, out: null, json: false, help: false, luaProfile: 0,
+                 runtime: 'fengari', rng: 'per-vm', workers: 1 };
   const need = (i, flag) => {
     if (i >= argv.length) throw new Error(`${flag} needs a value`);
     return argv[i];
@@ -189,6 +291,15 @@ function parseArgs(argv) {
       if (!(opts.duration > 0)) throw new Error('--duration expects seconds > 0');
     } else if (a === '--out') {
       opts.out = val();
+    } else if (a === '--runtime') {
+      opts.runtime = val();
+      if (!['fengari', 'wasmoon'].includes(opts.runtime)) throw new Error('--runtime expects fengari or wasmoon');
+    } else if (a === '--workers') {
+      opts.workers = Number(val());
+      if (!Number.isInteger(opts.workers) || opts.workers < 1) throw new Error('--workers expects an integer >= 1');
+    } else if (a === '--rng') {
+      opts.rng = val();
+      if (!['per-vm', 'shared'].includes(opts.rng)) throw new Error('--rng expects per-vm or shared');
     } else if (a === '--lua-profile') {
       opts.luaProfile = inline !== null ? Number(inline) : 1000;
     } else if (a === '--json') {
@@ -202,7 +313,8 @@ function parseArgs(argv) {
   return opts;
 }
 
-const USAGE = 'usage: node test/load-sim.js [--tier 20,80,200,500] [--seed N] [--duration S] [--out file] [--json] [--lua-profile[=N]]';
+const USAGE = 'usage: node test/load-sim.js [--tier 20,80,200,500] [--seed N] [--duration S] [--out file] [--json]\n' +
+              '                             [--rng per-vm|shared] [--runtime fengari|wasmoon] [--workers N] [--lua-profile[=N]]';
 
 function selectScenarios(opts) {
   let list = SCENARIOS;
@@ -251,7 +363,7 @@ async function main(argv) {
   for (const sc of scenarios) {
     const t0 = Date.now();
     const cpu0 = process.cpuUsage();
-    const r = await runScenario(sc, { luaProfile: opts.luaProfile });
+    const r = await runScenario(sc, { luaProfile: opts.luaProfile, runtime: opts.runtime, rng: opts.rng, workers: opts.workers });
     r.wallSec = ((Date.now() - t0) / 1000).toFixed(1);
     const cpu = process.cpuUsage(cpu0);
     r.seed = sc.seed || 42;

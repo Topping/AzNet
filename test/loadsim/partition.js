@@ -227,6 +227,12 @@ class Partition {
   }
 
   // ---- send paths -----------------------------------------------------------------------------------
+  // Frames that may cross a thread boundary must own their buffer: structured clone copies the WHOLE
+  // underlying ArrayBuffer of a view.
+  compact(u8) {
+    return (this.partCount > 1 && u8.byteLength !== u8.buffer.byteLength) ? u8.slice() : u8;
+  }
+
   enqueue(r, pkt) {
     if (this.partCount === 1 || this.owns(r)) r.rxQueue.push(pkt);
     else this.outbound[this.partOf(r)].push(r.idx, pkt);
@@ -270,7 +276,7 @@ class Partition {
       m.serverDeliveredBytes += bytes * nr;
       m.byChanDeliveries[chatType] = (m.byChanDeliveries[chatType] || 0) + nr;
       m.secDeliveries[si] += nr;
-      const pkt = { bn: false, prefix, text, chan: this.chanToBytes(chatType), from: p.idx, ord: this.curOrd };
+      const pkt = { bn: false, prefix: this.compact(prefix), text: this.compact(text), chan: this.chanToBytes(chatType), from: p.idx, ord: this.curOrd };
       for (let i = 0; i < nr; i++) {
         const r = recipients[i];
         if (r.idx !== p.idx) {
@@ -306,7 +312,7 @@ class Partition {
     m.secDeliveries[si]++;
     m.nodeSecRxBytes[dest.idx * this.secs + si] += bytes;
     m.nodeSecRxPkts[dest.idx * this.secs + si]++;
-    this.enqueue(dest, { bn: true, prefix, text, chan: null, from: p.idx, ord: this.curOrd });
+    this.enqueue(dest, { bn: true, prefix: this.compact(prefix), text: this.compact(text), chan: null, from: p.idx, ord: this.curOrd });
     a.retBool(true);
   }
 
