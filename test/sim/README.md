@@ -814,7 +814,10 @@ Abstract engine
 * `/aznet sync` (`SyncNow`, forced requests) is not modelled.
 * Frame sizes come from a fitted linear model, not real text.
 
-## Regenerating the checked-in results and demo traces
+## Regenerating the results and demo traces
+
+`test/sim/results/` keeps only the `.md` tables in git; the `.json` each command writes next to them, and the
+viewer's demo traces in `tools/viz/demo/`, are generated locally and gitignored.
 
 ```
 node test/sim/run.js --calibrate-all --out test/sim/results          # every calibration scenario + gate, ~3 min

@@ -9,8 +9,11 @@ node test/sim/run.js --scenario raid-night --trace --out out/
 # then drag out/raid-night.<engine>.trace.json (or .trace.js) onto the page, or use "Open file…"
 ```
 
-Bundled demos (the *Trace* drop-down) live in `demo/` as `.trace.js` wrappers
-so they load from `file://`. Regenerate them with `node tools/viz/make-demos.js`.
+Demos (the *Trace* drop-down) live in `demo/` as `.trace.js` wrappers so they
+load from `file://`. They are generated, not committed (several MB): create
+them once with `node --max-old-space-size=12000 tools/viz/make-demos.js`.
+`demo/manifest.js` lists them; until they exist the drop-down says how to
+make them.
 
 ## What you see
 

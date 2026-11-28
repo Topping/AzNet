@@ -112,4 +112,4 @@ per 5 min (S7), non-increasing idle traffic (S7b).
 | high degree | 36 | 71 | 26 |
 | `--profile standard` | 394 | 462 | 147 |
 
-Raw sweep summaries: `viability-fd5e957.ladder-lua.json`, `viability-fd5e957.ladder.json`.
+The raw sweep JSON (`--out <dir>` on the commands above) is not committed; rerun them to get it.

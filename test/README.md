@@ -18,7 +18,7 @@ node test/run-sims.js --profile quick      # load-sim smoke for the dev loop (~2
 | `loadsim/` | simulator internals: `world.js` (topology, schedule, micro-scenarios), `partition.js` (VMs, step phases, raw measurements), `report.js` (derived metrics), `runtime-*.js` (Lua runtimes), `worker.js`, `lua-shims.js`, `scenarios.js` |
 | `harness-env.js` | where the addon Lua, fengari and `wow-mock.lua` are loaded from |
 | `budgets/` | `targets.json` (where the protocol must get to) and `regression-guard.json` (no worse than the baseline) |
-| `baselines/` | committed reference results |
+| `baselines/` | reference results: the `.md` summaries are committed; the raw `.json` beside them is written locally by the commands under [Baselines](#baselines) and is gitignored |
 
 ## Where the code under test comes from
 
@@ -360,15 +360,19 @@ Rules of thumb:
 
 ## Baselines
 
-`baselines/phase2-baseline.json` + `.md`: tiers 20/80/200/500 x 10 seeds plus all micro-scenarios (3 seeds),
+`baselines/phase2-baseline.md`: tiers 20/80/200/500 x 10 seeds plus all micro-scenarios (3 seeds),
 default settings (wasmoon, per-vm RNG, `--client-limits forever`), with the target-budget table.
-`baselines/phase2-antientropy.*` is the same profile after the anti-entropy changes (whole-run micro deltas);
-`baselines/phase2-antientropy-windowed.*` is the current reference: windowed micro costs on 5 seeds, checked
-against the regression guard generated from the same code. Regenerate with
+`baselines/phase2-antientropy.md` is the same profile after the anti-entropy changes (whole-run micro deltas);
+`baselines/phase2-antientropy-windowed.md` is the current reference: windowed micro costs on 5 seeds, checked
+against the regression guard generated from the same code. `baselines/viability-<commit>.md` is the realm
+simulator's launch go/no-go (see `test/sim/README.md`).
+
+Only the `.md` summaries are committed. The full result JSON (several MB per profile) is written next to them
+when you regenerate, and is gitignored:
 
 ```
 node test/run-sims.js --profile full --check test/budgets/targets.json --write-budgets test/budgets/regression-guard.json --out m.json
-node test/run-sims.js --profile full --check test/budgets/regression-guard.json,test/budgets/targets.json --out m.json --md m.md
+node test/run-sims.js --profile full --check test/budgets/regression-guard.json,test/budgets/targets.json --out test/baselines/<name>.json --md test/baselines/<name>.md
 ```
 
 Compare a protocol change against it with the same profile (or `standard` for a quick read) and
