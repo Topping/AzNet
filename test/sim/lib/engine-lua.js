@@ -164,23 +164,27 @@ do
     origRecv(prefix, text, chan, sender)
     ctx = prev
   end
-  Y.SendSyncSummary = function(target, hint)
-    local ok = origSend(target, hint)
+  -- Pass every argument through and return every result: Sync.lua calls this with an opts table
+  -- (followUp, force, shard walking), and dropping it changes the protocol under test.
+  Y.SendSyncSummary = function(...)
+    local r = table.pack(origSend(...))
     local rec = __sc[ctx]
     rec[1] = rec[1] + 1
-    if ok then rec[2] = rec[2] + 1 end
-    return ok
+    if r[1] then rec[2] = rec[2] + 1 end
+    return table.unpack(r, 1, r.n)
   end
 end
 __ans = { 0, 0, 0 }   -- summaries answered, envelopes offered, certs offered
 do
   local S = A.Store
   local orig = S.MissingForBloom
-  S.MissingForBloom = function(bf, maxItems)
-    local out = orig(bf, maxItems)
+  -- Same rule: shard arguments in, (out, peerHasKey, candidates, commonDigest) out.
+  S.MissingForBloom = function(...)
+    local r = table.pack(orig(...))
+    local out = r[1]
     __ans[1] = __ans[1] + 1
     for i = 1, #out do if out[i].kind == "K" then __ans[3] = __ans[3] + 1 else __ans[2] = __ans[2] + 1 end end
-    return out
+    return table.unpack(r, 1, r.n)
   end
 end
 function __stats()
