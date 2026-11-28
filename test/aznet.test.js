@@ -1,0 +1,419 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const path = require('node:path');
+const fs = require('node:fs');
+
+const ADDONS = 'f:\\blizzard\\World of Warcraft\\_forever_\\Interface\\AddOns';
+const { lua, lauxlib, lualib, to_luastring } = require(path.join(ADDONS, 'Transit', 'tools', 'node_modules', 'fengari'));
+const AZNET_FILES = ['Base.lua', 'Crypto.lua', 'Store.lua', 'Wire.lua', 'Sync.lua'];
+
+// Virtual multi-node WoW network bus!
+function createMeshBus() {
+  const nodes = new Map();
+  const wireLog = [];
+  return {
+    nodes,
+    wireLog,
+    addNode(name, opts = {}) {
+      const L = lauxlib.luaL_newstate();
+      lualib.luaL_openlibs(L);
+      const node = {
+        name,
+        realm: opts.realm || 'Forever',
+        guild: opts.guild || null,
+        zone: opts.zone || 'Stormwind',
+        online: true,
+        combat: false,
+        secretMode: false,
+        systemChat: [],
+        L,
+      };
+
+      const exec = (code, chunkName = '=exec') => {
+        const st = lauxlib.luaL_loadbuffer(L, to_luastring(code), null, to_luastring(chunkName));
+        if (st !== lua.LUA_OK) { const m = lua.lua_tojsstring(L, -1); lua.lua_pop(L, 1); throw new Error(`[${name}] load: ${m}`); }
+        const r = lua.lua_pcall(L, 0, 1, 0);
+        if (r !== lua.LUA_OK) { const m = lua.lua_tojsstring(L, -1); lua.lua_pop(L, 1); throw new Error(`[${name}] runtime: ${m}`); }
+        let out;
+        if (lua.lua_type(L, -1) === lua.LUA_TSTRING) out = lua.lua_tojsstring(L, -1);
+        lua.lua_pop(L, 1);
+        return out;
+      };
+      node.exec = exec;
+      node.json = (expr) => JSON.parse(exec(`return __json(${expr})`));
+
+      // Install JS bridge for SendAddonMessage so packets route across virtual WoW players!
+      lua.lua_pushcfunction(L, (Lstate) => {
+        const prefix = lua.lua_tojsstring(Lstate, 1);
+        const text = lua.lua_tojsstring(Lstate, 2);
+        const chatType = lua.lua_tojsstring(Lstate, 3);
+        const target = lua.lua_isstring(Lstate, 4) ? lua.lua_tojsstring(Lstate, 4) : '';
+        wireLog.push({ from: `${name}-${node.realm}`, prefix, text, chatType, target });
+
+        // Enforce real WoW wire invariants on EVERY transmitted packet!
+        if (Buffer.byteLength(text, 'utf8') > 255) {
+          throw new Error(`Frame > 255 bytes (${Buffer.byteLength(text, 'utf8')}B): ${text.slice(0, 40)}`);
+        }
+        if (text.includes('\0') || text.includes('|')) {
+          throw new Error(`Unsafe byte (NUL or pipe) on wire: ${JSON.stringify(text)}`);
+        }
+
+        if (!node.online) {
+          lua.lua_pushinteger(Lstate, 9);
+          return 1;
+        }
+
+        const fullSender = `${name}-${node.realm}`;
+        if (chatType === 'WHISPER') {
+          const shortTarget = target.replace(/-.*$/, '');
+          const dest = nodes.get(shortTarget);
+          if (!dest || !dest.online) {
+            // Simulate WoW server's offline player system message!
+            node.deliverSystem(`No player named '${shortTarget}' is currently playing.`);
+          } else {
+            dest.deliverAddon(prefix, text, 'WHISPER', fullSender);
+          }
+        } else if (chatType === 'GUILD') {
+          if (!node.guild) { lua.lua_pushinteger(Lstate, 9); return 1; }
+          for (const peer of nodes.values()) {
+            if (peer.online && peer.guild === node.guild) {
+              peer.deliverAddon(prefix, text, 'GUILD', fullSender);
+            }
+          }
+        } else if (chatType === 'YELL' || chatType === 'SAY') {
+          for (const peer of nodes.values()) {
+            if (peer.online && peer.zone === node.zone) {
+              peer.deliverAddon(prefix, text, 'YELL', fullSender);
+            }
+          }
+        } else if (chatType === 'PARTY' || chatType === 'RAID') {
+          for (const peer of nodes.values()) {
+            if (peer.online && peer.party && peer.party === node.party) {
+              peer.deliverAddon(prefix, text, chatType, fullSender);
+            }
+          }
+        }
+        lua.lua_pushinteger(Lstate, 0); // Enum.SendAddonMessageResult.Success = 0
+        return 1;
+      });
+      lua.lua_setglobal(L, '__hostSendAddon');
+
+      exec(fs.readFileSync(path.join(ADDONS, 'Transit', 'tools', 'test', 'wow-mock.lua'), 'utf8'), '@wow-mock.lua');
+      exec(`
+        local enc
+        enc = function(v, out)
+          local t = type(v)
+          if v == nil then out[#out + 1] = "null"
+          elseif t == "boolean" then out[#out + 1] = tostring(v)
+          elseif t == "number" then out[#out + 1] = string.format("%.17g", v)
+          elseif t == "string" then out[#out + 1] = '"' .. v:gsub('[%c"\\\\]', function(c) return string.format("\\\\u%04x", c:byte()) end) .. '"'
+          elseif t == "table" then
+            local n = #v
+            local isArr = n > 0 or next(v) == nil
+            if isArr then for k in pairs(v) do if type(k) ~= "number" or k < 1 or k > n or k % 1 ~= 0 then isArr = false break end end end
+            if isArr then
+              out[#out + 1] = "["
+              for i = 1, n do if i > 1 then out[#out + 1] = "," end enc(v[i], out) end
+              out[#out + 1] = "]"
+            else
+              out[#out + 1] = "{"
+              local first = true
+              for k, val in pairs(v) do
+                if (type(k) == "string" or type(k) == "number") and type(val) ~= "function" then
+                  if not first then out[#out + 1] = "," end
+                  first = false
+                  out[#out + 1] = string.format("%q", tostring(k)) .. ":"
+                  enc(val, out)
+                end
+              end
+              out[#out + 1] = "}"
+            end
+          else out[#out + 1] = "null" end
+        end
+        function __json(v) local out = {}; enc(v, out); return table.concat(out) end
+
+        __node = { name = ${JSON.stringify(name)}, realm = ${JSON.stringify(node.realm)}, guild = ${JSON.stringify(node.guild)}, combat = false, sysLog = {}, filters = {} }
+        ERR_CHAT_PLAYER_NOT_FOUND_S = "No player named '%s' is currently playing."
+        function UnitName(u) if u == "player" or u == nil then return __node.name end return nil end
+        function GetRealmName() return __node.realm end
+        function IsInGuild() return __node.guild ~= nil end
+        function IsInRaid() return false end
+        function IsInGroup() return false end
+        function IsInInstance() return false end
+        function InCombatLockdown() return __node.combat end
+        function issecretvalue(v) return type(v) == "table" and v.__secret == true end
+        function ChatFrame_AddMessageEventFilter(ev, fn)
+          __node.filters[ev] = __node.filters[ev] or {}
+          table.insert(__node.filters[ev], fn)
+        end
+        function __deliverSys(msg)
+          for _, fn in ipairs(__node.filters["CHAT_MSG_SYSTEM"] or {}) do
+            if fn(DEFAULT_CHAT_FRAME, "CHAT_MSG_SYSTEM", msg) then return end
+          end
+          table.insert(__node.sysLog, msg)
+        end
+        C_ChatInfo = {
+          RegisterAddonMessagePrefix = function() return true end,
+          SendAddonMessage = function(p, t, c, tgt) return __hostSendAddon(p, t, c or "GUILD", tgt or "") end,
+        }
+      `, '=node-setup');
+
+      for (const f of AZNET_FILES) {
+        exec(fs.readFileSync(path.join(ADDONS, 'AzNet', f), 'utf8'), '@AzNet/' + f);
+      }
+      exec(`__fire("PLAYER_LOGIN")`);
+
+      node.deliverAddon = (prefix, text, chan, sender) => {
+        exec(`__fire("CHAT_MSG_ADDON", ${JSON.stringify(prefix)}, ${JSON.stringify(text)}, ${JSON.stringify(chan)}, ${JSON.stringify(sender)})`);
+      };
+      node.deliverSystem = (msg) => {
+        exec(`__deliverSys(${JSON.stringify(msg)})`);
+      };
+      node.tick = (dt = 0.25, steps = 4) => {
+        exec(`for _ = 1, ${steps} do __tick(${dt}) end`);
+      };
+
+      nodes.set(name, node);
+      return node;
+    },
+    tickAll(rounds = 8, dt = 0.25) {
+      for (let r = 0; r < rounds; r++) {
+        for (const n of nodes.values()) {
+          if (n.online) n.exec(`__tick(${dt})`);
+        }
+      }
+    },
+  };
+}
+
+test('1. SHA-256 matches Node.js OpenSSL FIPS vectors & Schnorr signs/verifies accurately', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice');
+
+  for (const sample of ['', 'abc', 'abcdbcdeprecisely56bytes_abcdbcde_1234567890_abcdefghijk', 'Azeroth Internet Layer 1 — Stormwind to Orgrimmar '.repeat(5)]) {
+    const expected = crypto.createHash('sha256').update(sample, 'utf8').digest('hex');
+    const got = alice.exec(`return AzNet.Crypto.SHA256Hex(${JSON.stringify(sample)})`);
+    assert.equal(got, expected, `SHA-256 mismatch for length ${sample.length}`);
+  }
+
+  const cryptoCheck = alice.json(`(function()
+    local C = AzNet.Crypto
+    local t0 = os.clock()
+    local priv, pub, kid = C.GenerateKeyPair("seed-1")
+    local sig = C.Sign(priv, pub, "Hello Azeroth")
+    local tSign = (os.clock() - t0) * 1000
+    local t1 = os.clock()
+    local okValid = C.Verify(pub, "Hello Azeroth", sig)
+    local tVerify = (os.clock() - t1) * 1000
+    local okWrongMsg = C.Verify(pub, "Hello Azeroth!", sig)
+    local _, pub2 = C.GenerateKeyPair("seed-2")
+    local okWrongKey = C.Verify(pub2, "Hello Azeroth", sig)
+    -- Small-subgroup attack: Y = 1 and Y = 2 must fail ValidatePubKey!
+    local fakeOne = AzNet.B64Encode(string.rep("\\0", 23) .. "\\1")
+    local fakeTwo = AzNet.B64Encode(string.rep("\\0", 23) .. "\\2")
+    return {
+      pubLen = #pub, sigLen = #sig, kidLen = #kid,
+      okValid = okValid, okWrongMsg = okWrongMsg, okWrongKey = okWrongKey,
+      validOne = C.ValidatePubKey(fakeOne), validTwo = C.ValidatePubKey(fakeTwo),
+      signMs = tSign, verifyMs = tVerify,
+    }
+  end)()`);
+
+  assert.equal(cryptoCheck.pubLen, 32);
+  assert.equal(cryptoCheck.sigLen, 43);
+  assert.equal(cryptoCheck.kidLen, 8);
+  assert.equal(cryptoCheck.okValid, true);
+  assert.equal(cryptoCheck.okWrongMsg, false);
+  assert.equal(cryptoCheck.okWrongKey, false);
+  assert.equal(cryptoCheck.validOne, false, 'Y=1 trivial key rejected');
+  assert.equal(cryptoCheck.validTwo, false, 'non-subgroup element Y=2 rejected');
+  console.log(`  [Bench] Schnorr KeyGen+Sign: ${cryptoCheck.signMs.toFixed(2)} ms | Shamir Verify: ${cryptoCheck.verifyMs.toFixed(2)} ms`);
+});
+
+test('2. Store-and-Forward Multi-Hop Mesh: Offline author posts survive & sync via relay peer + chunking', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { zone: 'Stormwind', guild: null });
+  const bob = bus.addNode('Bob', { zone: 'Stormwind', guild: 'Explorers' });
+  const carol = bus.addNode('Carol', { zone: 'Tanaris', guild: 'Explorers' });
+  carol.online = false; // Carol is completely offline when Alice posts!
+
+  // Alice publishes a LONG post (> 500 bytes -> exercises multi-packet C-frame chunking!) + a self-reply
+  const longBody = ('Anyone running Blackrock Depths tonight? Looking for a tank and healer in Stormwind before we fly out. ' +
+    'Bring fire resist potions and plenty of food!\n\nDrop a comment below if you have the Shadowforge key. ').repeat(3);
+
+  const postId = alice.exec(`
+    local p, err = AzNet.PublishPost({
+      app = "scrolls",
+      board = "raids",
+      title = "BRD Full Emperor Run Tonight @ 20:00 ST",
+      body = ${JSON.stringify(longBody)},
+      tags = { "brd", "lfg" },
+    })
+    assert(p, err)
+    local r, rerr = AzNet.PublishReply({
+      app = "scrolls",
+      root = p.id,
+      parent = p.id,
+      body = "Update: healer spot filled, still need 1 tank!",
+    })
+    assert(r, rerr)
+    return p.id
+  `);
+
+  // Flush wire queues so Bob (standing in Stormwind YELL range) receives all chunks + certs from Alice
+  bus.tickAll(20, 0.25);
+
+  const bobThread = bob.json(`AzNet.GetThread(${JSON.stringify(postId)})`);
+  assert.ok(bobThread.post, 'Bob received chunked post over YELL');
+  assert.equal(bobThread.post.title, 'BRD Full Emperor Run Tonight @ 20:00 ST');
+  assert.equal(bobThread.post.verified, true, 'Bob verified Alice directly via YELL');
+  assert.equal(bobThread.comments.length, 1);
+
+  // Now ALICE LOGS OFF! Carol logs in out in Tanaris (different zone, shares Guild with Bob).
+  alice.online = false;
+  carol.online = true;
+  carol.exec(`AzNet.SyncNow()`);
+  bus.tickAll(30, 0.25);
+
+  // Carol should have synced Alice's CERT + chunked Post + Reply purely from Bob's SavedVariables store!
+  const carolThread = carol.json(`AzNet.GetThread(${JSON.stringify(postId)})`);
+  assert.ok(carolThread.post, 'Carol synced offline Alice post from Bob via Bloom gossip');
+  assert.equal(carolThread.post.author, 'Alice-Forever');
+  assert.equal(carolThread.post.body, longBody.trim());
+  assert.equal(carolThread.comments.length, 1);
+  assert.equal(carolThread.comments[0].body, 'Update: healer spot filled, still need 1 tank!');
+
+  // Carol upvotes Alice's post and posts a nested reply to Alice's comment; syncs back to Bob!
+  carol.exec(`
+    AzNet.Vote(${JSON.stringify(postId)}, 1)
+    local th = AzNet.GetThread(${JSON.stringify(postId)})
+    AzNet.PublishReply({
+      app = "scrolls",
+      root = ${JSON.stringify(postId)},
+      parent = th.comments[1].id,
+      body = "Prot warrior here with Shadowforge key, count me in!",
+    })
+  `);
+  bus.tickAll(20, 0.25);
+
+  const bobUpdated = bob.json(`AzNet.GetThread(${JSON.stringify(postId)})`);
+  assert.equal(bobUpdated.post.up, 1, 'CRDT upvote synced to Bob');
+  assert.equal(bobUpdated.comments.length, 2, 'Nested comment synced to Bob');
+  assert.equal(bobUpdated.comments[1].depth, 1, 'Nested reply has depth 1');
+});
+
+test('3. Open-Source Adversarial Suite: Forgery, Key-Shadowing, Unauthorized Delete, Sybil Votes, UI Escape Bombs, Offline Whisper Suppression', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { zone: 'Stormwind', guild: 'Vanguard' });
+  const bob = bus.addNode('Bob', { zone: 'Stormwind', guild: 'Vanguard' });
+  const mallory = bus.addNode('Mallory', { zone: 'Stormwind', guild: 'Vanguard' });
+
+  const postId = alice.exec(`
+    local p = AzNet.PublishPost({
+      app = "scrolls",
+      board = "tavern",
+      title = "Official Guild Bank Announcement",
+      body = "Deposits are open.",
+    })
+    return p.id
+  `);
+  bus.tickAll(15, 0.25);
+
+  // Verify Bob bound Alice's real key with TRUST_DIRECT (2)
+  assert.equal(bob.json(`AzNet.GetPost(${JSON.stringify(postId)}).trust`), 2);
+
+  // ATTACK A: Mallory reads the source code and tries to forge a post as "Alice-Forever" signed with Mallory's private key
+  // AND tries to announce a fake gossip CERT for "Alice-Forever" to Bob!
+  mallory.exec(`
+    local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
+    local fPriv, fPub, fKid = C.GenerateKeyPair("mallory-fake-alice")
+    local ts = AzNet.Now()
+    local fakeCert = {
+      author = "Alice-Forever", kid = fKid, pub = fPub, ts = ts,
+      sig = C.Sign(fPriv, fPub, S.CertSignString("Alice-Forever", fKid, fPub, ts))
+    }
+    -- Broadcast fake cert + fake post pretending to be Alice!
+    C_ChatInfo.SendAddonMessage(AzNet.PREFIX, W.EncodeCert(fakeCert), "GUILD")
+    local wire = S.BuildBodyWire("P", { app = "scrolls", board = "tavern", title = "FREE GOLD SCAM", body = "Send me all your gold!" })
+    local stem = S.EnvStem("P", "Alice-Forever", fKid, ts, wire)
+    local pow = C.MintPoW(stem, 6)
+    local sig = C.Sign(fPriv, fPub, S.EnvSignString("P", "Alice-Forever", fKid, ts, pow, wire))
+    C_ChatInfo.SendAddonMessage(AzNet.PREFIX, W.EncodeEnvelope({ kind = "P", author = "Alice-Forever", kid = fKid, ts = ts, pow = pow, sig = sig, wire = wire }), "GUILD")
+  `);
+
+  // ATTACK B: Mallory tries to sign a DELETE tombstone for Alice's real post!
+  mallory.exec(`
+    local mId = AzNet.Store.EnsureIdentity()
+    local ts = AzNet.Now()
+    local wire = ${JSON.stringify(postId)}
+    local sig = AzNet.Crypto.Sign(mId.priv, mId.pub, AzNet.Store.EnvSignString("D", mId.author, mId.kid, ts, "A", wire))
+    C_ChatInfo.SendAddonMessage(AzNet.PREFIX, AzNet.Wire.EncodeEnvelope({ kind = "D", author = mId.author, kid = mId.kid, ts = ts, pow = "A", sig = sig, wire = wire }), "GUILD")
+  `);
+
+  // ATTACK C: Mallory creates 20 fake unverified Sybil identities and upvotes Mallory's own post 20 times!
+  const malloryPostId = mallory.exec(`
+    local p = AzNet.PublishPost({
+      app = "scrolls",
+      board = "tavern",
+      title = "|TInterface\\\\Icons\\\\INV_Misc_Coin_01:2000:2000|t|cffff0000BUY MY BAGS|r",
+      body = "Best bags |Hitem:1234|h[Fake Link]|h in town!",
+    })
+    return p.id
+  `);
+  bus.tickAll(15, 0.25);
+
+  mallory.exec(`
+    local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
+    local ts = AzNet.Now()
+    for i = 1, 15 do
+      local sAuthor = "SybilAlt" .. i .. "-Forever"
+      local sPriv, sPub, sKid = C.GenerateKeyPair("sybil-" .. i)
+      local cert = { author = sAuthor, kid = sKid, pub = sPub, ts = ts, sig = C.Sign(sPriv, sPub, S.CertSignString(sAuthor, sKid, sPub, ts)) }
+      C_ChatInfo.SendAddonMessage(AzNet.PREFIX, W.EncodeCert(cert), "GUILD")
+      local wire = ${JSON.stringify(malloryPostId)} .. "\\t1"
+      local sig = C.Sign(sPriv, sPub, S.EnvSignString("V", sAuthor, sKid, ts, "A", wire))
+      C_ChatInfo.SendAddonMessage(AzNet.PREFIX, W.EncodeEnvelope({ kind = "V", author = sAuthor, kid = sKid, ts = ts, pow = "A", sig = sig, wire = wire }), "GUILD")
+    end
+  `);
+  bus.tickAll(15, 0.25);
+
+  const bobCheck = bob.json(`(function()
+    local posts = AzNet.QueryPosts({ app = "scrolls", board = "tavern", sort = "top" })
+    local alicePost = AzNet.GetPost(${JSON.stringify(postId)})
+    local malPost = AzNet.GetPost(${JSON.stringify(malloryPostId)})
+    return {
+      count = #posts,
+      aliceAlive = alicePost ~= nil,
+      malTitle = malPost and malPost.title,
+      malBody = malPost and malPost.body,
+      malRawUp = malPost and malPost.up,
+      malEffectiveScore = malPost and malPost.score,
+      stats = AzNet.Stats(),
+    }
+  end)()`);
+
+  assert.equal(bobCheck.aliceAlive, true, 'Mallory unauthorized delete was rejected');
+  assert.equal(bobCheck.count, 2, 'Mallory forged Alice scam post was rejected by direct-key shadowing');
+  assert.equal(bobCheck.malTitle, 'BUY MY BAGS', 'Texture bomb |T...|t and |c color hijack stripped cleanly');
+  assert.equal(bobCheck.malBody, 'Best bags [Fake Link] in town!', '|H hyperlink unwrapped safely');
+  assert.equal(bobCheck.malRawUp, 15, '15 gossip Sybil votes arrived');
+  assert.equal(bobCheck.malEffectiveScore, 2, 'Sybil unverified vote boost strictly capped at +2!');
+
+  // Verify offline whisper suppression: take Alice offline, have Bob whisper-sync Alice -> ZERO "No player named 'Alice'" spam in Bob's chat!
+  alice.online = false;
+  bob.exec(`
+    AzNet.Wire.Enqueue(AzNet.Sync.MakeBeacon(), "WHISPER", "Alice-Forever", 1)
+    AzNet.Wire.Flush()
+  `);
+  const bobSysLog = bob.json(`__node.sysLog`);
+  assert.deepEqual(bobSysLog, [], 'Offline whisper error line suppressed cleanly from chat window!');
+
+  // Verify Secret Value & Combat Lockdown resilience
+  bob.exec(`
+    __node.combat = true
+    __fire("CHAT_MSG_ADDON", { __secret = true }, "secret", "RAID", "Boss")
+  `);
+  assert.equal(bob.json(`AzNet.Wire.stats.droppedSecret`), 1, '12.1 secret addon message safely ignored');
+});

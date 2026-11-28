@@ -610,6 +610,10 @@ function S.IsMuted(author, kid)
     local mutes = A.RealmDB().mutes
     if author and mutes[author] then return true end
     if author and kid and mutes[author .. ":" .. kid] then return true end
+    if author and C_FriendList and type(C_FriendList.IsIgnored) == "function" then
+        local ok, ig = A.Quiet("IsIgnored", C_FriendList.IsIgnored, A.ShortName(author))
+        if ok and ig == true then return true end
+    end
     return false
 end
 

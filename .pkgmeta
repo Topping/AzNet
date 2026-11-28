@@ -1,4 +1,4 @@
-package-as: AzNet
+﻿package-as: AzNet
 enable-nolib-creation: no
 
 optional-dependencies:
@@ -8,3 +8,5 @@ ignore:
   - .github
   - .gitignore
   - .pkgmeta
+  - test
+  - WHITEPAPER.md
