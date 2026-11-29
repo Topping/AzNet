@@ -800,6 +800,8 @@ class AbstractEngine {
     const r = this._peek(s, f);
     if (!r) return true;
     if (r.hasD && r.d1 === this.h1[s] && r.d2 === this.h2[s] && now - r.t <= 600) return false;
+    // the first unanswered beacon is not yet a miss: a friend in sync with it stays silent too
+    if (r.fbAt === r.fbAt && r.fbMiss === 0 && (r.fbD1 !== this.h1[s] || r.fbD2 !== this.h2[s])) return true;
     return !(r.fbAt === r.fbAt && !(r.t >= r.fbAt) && now < r.fbNext);
   }
   _friendNote(s, f, now) {
@@ -807,7 +809,7 @@ class AbstractEngine {
     if (r.fbAt !== r.fbAt) r.fbMiss = 0;
     else if (r.t >= r.fbAt) r.fbMiss = 0;
     else r.fbMiss++;
-    r.fbAt = now;
+    r.fbAt = now; r.fbD1 = this.h1[s]; r.fbD2 = this.h2[s];
     r.fbNext = now + this.BF * Math.pow(2, Math.min(r.fbMiss, 4));
   }
 

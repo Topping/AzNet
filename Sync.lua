@@ -777,11 +777,14 @@ local function friendBeaconDue(name, myDigest, mNow)
     local now = A.Now()
     if p and p.digest == myDigest and now - (p.lastSeen or 0) <= Y.PEER_ONLINE_TTL then return false end
     local fb = state.friendBeacon[name]
+    -- A friend that was in sync with our last beacon stays silent, like one without AzNet: the first unanswered
+    -- beacon is not yet a miss, so once our digest moves it gets one more beacon right away.
+    if fb and fb.miss == 0 and fb.dg ~= myDigest then return true end
     if fb and not (p and (p.lastSeen or 0) >= fb.at) and mNow < fb.nextAt then return false end
     return true
 end
 
-local function noteFriendBeacon(name, mNow)
+local function noteFriendBeacon(name, mNow, myDigest)
     local fb = state.friendBeacon[name]
     local p = A.RealmDB().peers[name]
     if not fb then
@@ -793,6 +796,7 @@ local function noteFriendBeacon(name, mNow)
         fb.miss = fb.miss + 1
     end
     fb.at = A.Now()
+    fb.dg = myDigest
     fb.nextAt = mNow + Y.BEACON_FRIENDS_SEC * 2 ^ min(fb.miss, 4)
 end
 
@@ -810,7 +814,7 @@ function Y.BeaconFriends(maxPerKind)
         for peerName, gId in pairs(Y.ScanBNetFriends()) do
             bnetSent[peerName] = true
             if friendBeaconDue(peerName, myDigest, mNow) then
-                noteFriendBeacon(peerName, mNow)
+                noteFriendBeacon(peerName, mNow, myDigest)
                 Wire.Enqueue(b, "BNET", gId, Wire.PRI_LOW, "BEACON_BN_" .. tostring(gId))
                 bCount = bCount + 1
                 if bCount >= maxPerKind then break end
@@ -827,7 +831,7 @@ function Y.BeaconFriends(maxPerKind)
                 local fName = cFriends[((state.friendCursor + k - 1) % #cFriends) + 1]
                 if fName and not bnetSent[fName] and not state.chanPeers.GUILD[fName] then
                     if friendBeaconDue(fName, myDigest, mNow) then
-                        noteFriendBeacon(fName, mNow)
+                        noteFriendBeacon(fName, mNow, myDigest)
                         Wire.Enqueue(b, "WHISPER", fName, Wire.PRI_LOW, "BEACON_FR_" .. fName)
                         fCount = fCount + 1
                         if fCount >= maxPerKind then break end
