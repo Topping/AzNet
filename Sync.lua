@@ -45,17 +45,29 @@ Y.SYNC_PEER_MIN_INTERVAL = 25
 Y.SYNC_PEER_FOLLOWUP_SEC = 3.0
 Y.SYNC_PEER_COOLDOWN = 90
 Y.SYNC_STALE_COOLDOWN = 300
-Y.PEER_ONLINE_TTL = 600
+Y.PEER_ONLINE_TTL = 1800
 Y.MAX_PEERS = 120
-Y.GUILD_RELAY_MAX_AGE = 120    -- fresh unicast items relayed to GUILD when not in backlog catch-up
+Y.GUILD_RELAY_MAX_AGE = 300    -- off-guild unicast items relayed onto GUILD up to 5 min so multi-hop bridges propagate
 
 local state = {
     nextGuildBeacon = nil,
     nextGroupBeacon = nil,
     nextFriendsBeacon = nil,
+    guildBeaconInt = nil,
+    guildIntAt = 0,
+    groupBeaconInt = nil,
+    groupIntAt = 0,
+    loginWallAt = 0,
+    peerSeenMono = {},
+    lastRxAt = nil,
     lastWhisperProbe = -999,
+    probeInt = nil,
     dirtyBridgeAt = nil,
     dirtyFromChan = nil,
+    dirtyFromPeer = nil,
+    dirtyGuildRelayed = false,
+    dirtySingleEnv = nil,
+    dirtyPrevDigest = nil,
     lastDirtySent = -999,
     peerSyncAt = {},          -- peer -> monoTime of last S request we sent
     peerSyncDigest = {},      -- peer -> peer digest when we last sent S request
@@ -78,6 +90,7 @@ local state = {
     chanPeers = {             -- chan -> { [peer] = lastMonoAt } for live crowd-size estimation!
         GUILD = {}, PARTY = {}, RAID = {}, INSTANCE_CHAT = {},
     },
+    guildSessionPeers = {},   -- peer -> true once heard on GUILD during this login session (never expires at 300s!)
     slottedSync = {},         -- targetPeer -> { dueAt, digest, chan }
     pendingWhispers = {},     -- shortName -> monoTime (for suppressing ERR_CHAT_PLAYER_NOT_FOUND_S)
     pendingCertQueue = {},    -- author..":"..kid -> { env, ... }
@@ -94,6 +107,7 @@ local function noteChanCrowd(chan, sender, mNow)
     local bucket = state.chanPeers[chan]
     if not bucket or not sender then return 1 end
     bucket[sender] = mNow
+    if chan == "GUILD" then state.guildSessionPeers[sender] = true end
     local n = 0
     for k, at in pairs(bucket) do
         if mNow - at <= 300 then n = n + 1 else bucket[k] = nil end
@@ -171,12 +185,18 @@ local function acquireServingSlot(peerName, mNow, myDigest, allowSecondNow)
         return false, nil, activeN
     end
     if activeN == 1 and not allowSecondNow then
-        -- Give the primary server a 6 s head start so most catch-ups finish from 1 peer with zero duplicate overlap.
-        for sName, rec in pairs(state.servingPeers) do
-            local startedAgo = (rec.startedAt and (mNow - rec.startedAt)) or 999
-            local recentRx = mNow - (state.peerLastInboundAt[sName] or -999)
-            if startedAgo < 6.0 or recentRx < 4.0 then
-                return false, nil, activeN, 6.0
+        -- Give the primary server a 6 s head start on modest catch-ups so small backlogs finish from 1 peer; for
+        -- deep backlogs (>= 40 missing items), allow both servers to stream disjoint shards in parallel immediately.
+        local myCnt = select(2, Store.Digest())
+        local p = A.RealmDB().peers[peerName]
+        local pCnt = (p and p.envCount) or 0
+        if pCnt - myCnt < 40 then
+            for sName, rec in pairs(state.servingPeers) do
+                local startedAgo = (rec.startedAt and (mNow - rec.startedAt)) or 999
+                local recentRx = mNow - (state.peerLastInboundAt[sName] or -999)
+                if startedAgo < 6.0 or recentRx < 4.0 then
+                    return false, nil, activeN, 6.0
+                end
             end
         end
     end
@@ -329,6 +349,29 @@ end
 -- Whisper only to a player the client can see online right now: a character friend marked connected, an online
 -- guildmate on the guild roster, or a connected member of our group. Wire asks this for every whisper frame at
 -- send time (H2: no whisper may reach an offline player). Without any roster API (old clients) whispers are not filtered.
+local function refreshGuildOnline(mNow)
+    if type(GetNumGuildMembers) ~= "function" or type(GetGuildRosterInfo) ~= "function" then return nil end
+    mNow = mNow or A.MonoTime()
+    if state.guildOnlineAt ~= mNow then
+        local g = {}
+        local okN, total = pcall(GetNumGuildMembers)
+        total = (okN and A.Num(total)) or 0
+        for i = 1, min(500, total) do
+            local okM, name, _, _, _, _, _, _, _, online = pcall(GetGuildRosterInfo, i)
+            if okM and online and type(name) == "string" and not A.IsSecret(name) then
+                local full = A.NormalizeAuthor(name)
+                if full then
+                    g[full] = true
+                    g[A.ShortName(full)] = true
+                end
+            end
+        end
+        state.guildOnline = g
+        state.guildOnlineAt = mNow
+    end
+    return state.guildOnline
+end
+
 local function whisperReachable(target)
     if type(target) ~= "string" or target == "" then return false end
     local p = A.RealmDB().peers[target]
@@ -350,27 +393,10 @@ local function whisperReachable(target)
             if okC and c then return true end
         end
     end
-    if type(GetNumGuildMembers) == "function" and type(GetGuildRosterInfo) == "function" then
+    local gOn = refreshGuildOnline()
+    if gOn then
         checked = true
-        local mNow = A.MonoTime()
-        if state.guildOnlineAt ~= mNow then
-            local g = {}
-            local okN, total = pcall(GetNumGuildMembers)
-            total = (okN and A.Num(total)) or 0
-            for i = 1, min(500, total) do
-                local okM, name, _, _, _, _, _, _, _, online = pcall(GetGuildRosterInfo, i)
-                if okM and online and type(name) == "string" and not A.IsSecret(name) then
-                    local full = A.NormalizeAuthor(name)
-                    if full then
-                        g[full] = true
-                        g[A.ShortName(full)] = true
-                    end
-                end
-            end
-            state.guildOnline = g
-            state.guildOnlineAt = mNow
-        end
-        if state.guildOnline and (state.guildOnline[target] or state.guildOnline[short]) then return true end
+        if gOn[target] or gOn[short] then return true end
     end
     return not checked
 end
@@ -441,6 +467,7 @@ function Y.TouchPeer(fullAuthor, kid, chan, digest, count)
     p.envCount = count or p.envCount
     p.lastSeen = now
     p.offlineUntil = nil
+    state.peerSeenMono[fullAuthor] = A.MonoTime()
     if isNew then
         A.Emit("peer", p)
         if type(iZeroth) == "table" and type(iZeroth.SetIsland) == "function" then
@@ -544,69 +571,156 @@ local function guildSyncPreferred(peer, mNow)
     return not Wire.CanWhisperTarget(peer, mNow)
 end
 
+-- Symmetric deterministic link score so two peers rank their shared edge consistently without coordination.
+local function pairScore(a, b)
+    local x, y = a, b
+    if y < x then x, y = y, x end
+    local s = x .. "|" .. y
+    local h = 5381
+    for i = 1, #s do
+        h = (h * 33 + (string.byte(s, i) or 0)) % 1048573
+    end
+    return h
+end
+
+local function isSameGuildPeer(peer, mNow)
+    if not peer or not isInGuild() then return false end
+    if state.guildSessionPeers[peer] or state.chanPeers.GUILD[peer] then return true end
+    local gOn = refreshGuildOnline(mNow)
+    if gOn and (gOn[peer] or gOn[A.ShortName(peer)]) then return true end
+    return false
+end
+
+-- Selects up to `kActive` (2 in guilds >= 10 adopters, 3 in smaller guilds / unguilded) deterministic confirmed
+-- online non-guild AzNet bridges (guaranteeing both BNET and WHISPER representation when available), plus unprobed
+-- online friends for fast initial discovery that drops to zero once `kActive` bridges are confirmed.
+local function selectBridges(mNow)
+    local me = A.PlayerFullName()
+    local rdb = A.RealmDB()
+    local now = A.Now()
+    local gCrowd = isInGuild() and crowdSize("GUILD", mNow) or 0
+    local kActive = (gCrowd >= 10) and 2 or 3
+    local confBNet, confWh, unpBNet, unpWh = {}, {}, {}, {}
+    local seen = {}
+
+    if A.DB().cfg.friendBridge and hasBNetSend() then
+        for peerName, gId in pairs(Y.ScanBNetFriends()) do
+            seen[peerName] = true
+            if not isSameGuildPeer(peerName, mNow) then
+                local p = rdb.peers[peerName]
+                local sc = pairScore(me, peerName)
+                if p and not (p.offlineUntil and p.offlineUntil > now) then
+                    confBNet[#confBNet + 1] = { name = peerName, chan = "BNET", target = gId, sc = sc }
+                elseif not p then
+                    unpBNet[#unpBNet + 1] = { name = peerName, chan = "BNET", target = gId, sc = sc }
+                end
+            end
+        end
+    end
+
+    if A.DB().cfg.whisperSync then
+        local cFriends = Y.ScanCharFriends()
+        if #cFriends > 0 then
+            state.friendCursor = (state.friendCursor % #cFriends) + 1
+            for k = 0, #cFriends - 1 do
+                local fName = cFriends[((state.friendCursor + k - 1) % #cFriends) + 1]
+                if fName and not seen[fName] and not isForeign(fName) and not isSameGuildPeer(fName, mNow) then
+                    seen[fName] = true
+                    local p = rdb.peers[fName]
+                    local sc = pairScore(me, fName)
+                    if p and not (p.offlineUntil and p.offlineUntil > now) then
+                        confWh[#confWh + 1] = { name = fName, chan = "WHISPER", target = fName, sc = sc }
+                    elseif not p then
+                        unpWh[#unpWh + 1] = { name = fName, chan = "WHISPER", target = fName }
+                    end
+                end
+            end
+        end
+    end
+
+    local function byScore(a, b)
+        if a.sc ~= b.sc then return a.sc < b.sc end
+        return a.name < b.name
+    end
+    if #confBNet > 1 then sort(confBNet, byScore) end
+    if #confWh > 1 then sort(confWh, byScore) end
+    if #unpBNet > 1 then sort(unpBNet, byScore) end
+
+    local active, picked = {}, {}
+    if confBNet[1] then active[#active + 1] = confBNet[1]; picked[confBNet[1].name] = true end
+    if confWh[1] and #active < kActive then active[#active + 1] = confWh[1]; picked[confWh[1].name] = true end
+    if #active < kActive then
+        local rest = {}
+        for i = 2, #confBNet do rest[#rest + 1] = confBNet[i] end
+        for i = 2, #confWh do rest[#rest + 1] = confWh[i] end
+        if #rest > 1 then sort(rest, byScore) end
+        for i = 1, #rest do
+            if #active >= kActive then break end
+            if not picked[rest[i].name] then
+                active[#active + 1] = rest[i]
+                picked[rest[i].name] = true
+            end
+        end
+    end
+    return active, unpBNet, unpWh, kActive, (#confBNet > 0)
+end
+
 -- (cert is unused: an envelope carries its key, so no cert travels with it.)
-function Y.BroadcastEnvelope(env, cert, priority)
+function Y.BroadcastEnvelope(env, cert, priority, prevDigest)
     priority = priority or Wire.PRI_NORMAL
     local eLine = Wire.EncodeEnvelope(env)
     local sent = {}
 
-    local function pushTo(chan, target, certTtl, peerName)
+    local function pushTo(chan, target)
         local dest = chan .. ":" .. tostring(target or "")
         if sent[dest] then return end
         sent[dest] = true
         Wire.Enqueue(eLine, chan, target, priority, env.id)
     end
 
-    if isInGuild() then pushTo("GUILD", nil, 600, nil) end
+    if isInGuild() then pushTo("GUILD", nil) end
     local grp = activeGroupChannel()
-    if grp then pushTo(grp, nil, 600, nil) end
+    if grp then pushTo(grp, nil) end
 
-    -- Bridge across factions via up to 2 online Battle.net friends
-    local bnetNotified = {}
-    if A.DB().cfg.friendBridge and hasBNetSend() then
-        local bCount = 0
-        -- ScanBNetFriends leaves out friends known to be on another ruleset. One not yet known may get this push;
-        -- its signature does not verify there, and the beacons exchanged at login mark it foreign.
-        for peerName, gId in pairs(Y.ScanBNetFriends()) do
-            bnetNotified[peerName] = true
-            pushTo("BNET", gId, 1800, peerName)
-            bCount = bCount + 1
-            if bCount >= 2 then break end
+    -- Push live envelopes ONLY to our bounded set of confirmed AzNet bridges (never burning PRI_HIGH whispers on
+    -- non-adopters, except at most 1 unprobed friend during the first seconds of login before BeaconFriends ran).
+    local mNow = A.MonoTime()
+    local myDigest, myCount = Store.Digest()
+    local rdb = A.RealmDB()
+    local active, unpBNet, unpWh, kActive = selectBridges(mNow)
+    local pushed = 0
+    for i = 1, #active do
+        pushTo(active[i].chan, active[i].target)
+        pushed = pushed + 1
+        local p = rdb.peers[active[i].name]
+        if p and prevDigest and p.digest == prevDigest and (p.lastSeen or 0) >= state.loginWallAt then
+            p.digest = myDigest
+            p.envCount = myCount
         end
     end
-
-    -- Bridge across guilds/zones via up to 2 rotating Character Friends / non-guild peers
-    if A.DB().cfg.whisperSync then
-        local whispered = 0
-        local seenPeer = {}
-        local cFriends = Y.ScanCharFriends()
-        if #cFriends > 0 then
-            state.friendCursor = (state.friendCursor % #cFriends) + 1
-            for k = 0, min(2, #cFriends) - 1 do
-                local fName = cFriends[((state.friendCursor + k - 1) % #cFriends) + 1]
-                if fName and not bnetNotified[fName] and not state.chanPeers.GUILD[fName] then
-                    seenPeer[fName] = true
-                    pushTo("WHISPER", fName, 1800, fName)
-                    whispered = whispered + 1
-                    if whispered >= 2 then break end
+    if pushed < kActive and A.DB().cfg.whisperSync then
+        local peers = Y.Peers()
+        for i = 1, #peers do
+            if pushed >= kActive then break end
+            local pr = peers[i]
+            if pr.online and pr.chan ~= "GUILD" and not isSameGuildPeer(pr.name, mNow) then
+                local c, t = Y.PeerChannel(pr.name)
+                if c == "BNET" or whisperReachable(t) then
+                    pushTo(c, t)
+                    pushed = pushed + 1
+                    local p = rdb.peers[pr.name]
+                    if p and prevDigest and p.digest == prevDigest and (p.lastSeen or 0) >= state.loginWallAt then
+                        p.digest = myDigest
+                        p.envCount = myCount
+                    end
                 end
             end
         end
-        if whispered < 2 then
-            local peers = Y.Peers()
-            for i = 1, #peers do
-                if whispered >= 2 then break end
-                local p = peers[i]
-                if p.online and p.chan ~= "GUILD" and not seenPeer[p.name] and not bnetNotified[p.name]
-                    and not state.chanPeers.GUILD[p.name] then
-                    if p.chan == "BNET" and stateBNet.byPeer[p.name] then
-                        pushTo("BNET", stateBNet.byPeer[p.name], 1800, p.name)
-                    else
-                        pushTo("WHISPER", p.name, 1800, p.name)
-                    end
-                    whispered = whispered + 1
-                end
-            end
+    end
+    if pushed == 0 then
+        local u = unpBNet[1] or unpWh[1]
+        if u and not state.friendBeacon[u.name] then
+            pushTo(u.chan, u.target)
         end
     end
 end
@@ -623,9 +737,10 @@ function Y.MakeSummary(kind, shardIdx, shardBits, addressee)
     local idxShard = floor((shardIdx or 0) % mod)
     local bf = Store.BuildBloom(salt, idxShard, bits)
     local digest = Store.Digest()
+    local sSum, sCnt = Store.ShardDigest(idxShard, bits)
+    local svRaw = string.char(floor(sSum / 256), sSum % 256, sCnt % 256)
     local line = concat({ "S", kind == "A" and "A" or "Q", Wire.HexToWire(digest), format("%d.%d", idxShard, bits),
-        Wire.BloomToWire(Crypto.BloomEncode(bf)) }, "\t")
-    if addressee then line = line .. "\t" .. addressee end
+        Wire.BloomToWire(Crypto.BloomEncode(bf)), addressee or "", Wire.Esc(svRaw) }, "\t")
     return line, idxShard, bits
 end
 
@@ -732,7 +847,11 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
         end
     end
 
-    local bits = Store.BloomShardBits(opts and opts.minShardBits or 0)
+    local minBits = opts and opts.minShardBits or 0
+    if state.catchUpUntil and knownPeerCount >= 36 and minBits < 1 then
+        minBits = 1
+    end
+    local bits = Store.BloomShardBits(minBits)
     local mod = 2 ^ bits
     local maxStaleTries = 2 * mod
     local pairKey = knownPeerDigest and (myDigest .. ":" .. knownPeerDigest) or nil
@@ -768,7 +887,15 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
 
     local cur = state.peerShardCursor[targetPeer]
     if cur == nil then
-        cur = (string.byte(targetPeer, 1) or 0) * 31 + (string.byte(targetPeer, 2) or 0) * 7 + #targetPeer
+        if state.catchUpUntil then
+            local ord = 0
+            for k in pairs(state.catchUpChosen) do
+                if k < targetPeer then ord = ord + 1 end
+            end
+            cur = floor(ord * mod / 2) % mod
+        else
+            cur = (string.byte(targetPeer, 1) or 0) * 31 + (string.byte(targetPeer, 2) or 0) * 7 + #targetPeer
+        end
     end
     local sIdx, numDiff, canPull = pickDiffShard(targetPeer, knownPeerDigest, mod, cur, opts and opts.shardIdx)
     if opts and opts.shardIdx == nil and not opts.sameShard then
@@ -794,34 +921,36 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
             state.peerStalePair[targetPeer] = { pair = pairKey, tries = 1, untilAt = mNow + Y.SYNC_STALE_COOLDOWN }
         end
     end
+    local sKind = (opts and opts.sKind == "A") and "A" or "Q"
     local viaG = guildSyncPreferred(targetPeer, mNow)
     local qChan, qTarget
     if viaG then qChan, qTarget = "GUILD", nil else qChan, qTarget = Y.PeerChannel(targetPeer) end
     -- Compact B-pull: if the peer appears to hold a strict superset of 1..6 items (<=2 per bucket) and we have no
     -- refused items to advertise, send our 80-byte beacon on the first attempt so the peer pushes the exact items
     -- without spending 1..4 201-byte Bloom summaries.
-    if canPull and not viaG and not force and not isFollowUp and curTries == 1 then
+    if sKind == "Q" and canPull and not viaG and not force and not isFollowUp and curTries == 1 then
         state.peerFollowUp[targetPeer] = nil
         return Wire.Enqueue(Y.MakeBeacon(), qChan, qTarget, Wire.PRI_LOW, "BREP_" .. targetPeer)
     end
     local prevRem = opts and opts.shardsRemaining
-    local shardsRem = (prevRem ~= nil) and min(prevRem, max(0, numDiff - 1)) or max(0, numDiff - 1)
-    local qKey = "SQ_" .. targetPeer .. ":" .. tostring(sIdx)
+    local shardsRem = (prevRem ~= nil) and min(prevRem, max(0, numDiff - 1)) or (sKind == "A" and 0 or max(0, numDiff - 1))
+    local qKey = (sKind == "A" and "SA_" or "SQ_") .. targetPeer .. ":" .. tostring(sIdx)
     state.peerFollowUp[targetPeer] = {
         dueAt = mNow + Y.SYNC_PEER_FOLLOWUP_SEC,
         peerDigest = knownPeerDigest,
         lastShardIdx = sIdx,
         shardBits = bits,
         shardsRemaining = shardsRem,
+        sKind = sKind,
         qChan = qChan,
         qTarget = qTarget,
         qKey = qKey,
     }
 
     if viaG then
-        return Wire.Enqueue((Y.MakeSummary("Q", sIdx, bits, targetPeer)), "GUILD", nil, Wire.PRI_LOW, qKey)
+        return Wire.Enqueue((Y.MakeSummary(sKind, sIdx, bits, targetPeer)), "GUILD", nil, Wire.PRI_LOW, qKey)
     end
-    local summary = Y.MakeSummary("Q", sIdx, bits)
+    local summary = Y.MakeSummary(sKind, sIdx, bits)
     return Wire.Enqueue(summary, qChan, qTarget, Wire.PRI_LOW, qKey)
 end
 
@@ -855,22 +984,44 @@ function Y.RequestMissing(targetPeer, ids, viaGuild)
     Y.EnqueueToPeer(targetPeer, "W\t" .. concat(slice, ","), Wire.PRI_NORMAL)
 end
 
--- Friend beacons back off like Trickle: a friend that announced our digest is not beaconed at all, and one that
--- never answered our last beacon (does not run AzNet, or is away) waits 180 s, 360 s, ... up to 48 min. A friend
--- that answers is beaconed again whenever our digest moves.
-local function friendBeaconDue(name, myDigest, mNow)
+-- Friend beacons back off like Trickle: active bridges re-verify at 90 s -> 220 s -> 1200 s -> 2400 s (breaking any
+-- one-way bridge asymmetry while decaying to zero when idle), passive synced peers stay silent, and non-adopters
+-- back off 30 min -> 60 min -> 120 min.
+local IDLE_BRIDGE_STEPS = { 90, 220, 1200, 2400 }
+
+local function noteFriendIdleMatch(name, myDigest, mNow)
+    local fb = state.friendBeacon[name]
+    if not fb then
+        fb = { miss = 0, at = A.Now(), dg = myDigest, nextAt = mNow + Y.BEACON_FRIENDS_SEC }
+        state.friendBeacon[name] = fb
+    end
+    if fb.idleDg == myDigest then
+        fb.idleStep = min(4, (fb.idleStep or 0) + 1)
+    else
+        fb.idleDg = myDigest
+        fb.idleStep = 1
+    end
+    fb.idleAt = mNow
+end
+
+local function friendBeaconDue(name, myDigest, mNow, isActive)
     local p = A.RealmDB().peers[name]
     local now = A.Now()
-    if p and p.digest == myDigest and now - (p.lastSeen or 0) <= Y.PEER_ONLINE_TTL then return false end
+    if p and p.offlineUntil and p.offlineUntil > now then return false end
     local fb = state.friendBeacon[name]
-    -- A friend that was in sync with our last beacon stays silent, like one without AzNet: the first unanswered
-    -- beacon is not yet a miss, so once our digest moves it gets one more beacon right away.
+    if p and p.digest == myDigest and (p.lastSeen or 0) >= state.loginWallAt then
+        if not isActive then return false end
+        local step = (fb and fb.idleDg == myDigest) and (fb.idleStep or 0) or 0
+        local wait = IDLE_BRIDGE_STEPS[min(step + 1, 4)]
+        local ref = max(state.peerSeenMono[name] or 0, (fb and fb.idleDg == myDigest and fb.idleAt) or 0)
+        return (mNow - ref) >= wait
+    end
     if fb and fb.miss == 0 and fb.dg ~= myDigest then return true end
     if fb and not (p and (p.lastSeen or 0) >= fb.at) and mNow < fb.nextAt then return false end
     return true
 end
 
-local function noteFriendBeacon(name, mNow, myDigest)
+local function noteFriendBeacon(name, mNow, myDigest, isActive)
     local fb = state.friendBeacon[name]
     local p = A.RealmDB().peers[name]
     if not fb then
@@ -881,49 +1032,80 @@ local function noteFriendBeacon(name, mNow, myDigest)
     else
         fb.miss = fb.miss + 1
     end
+    if isActive and p and p.digest == myDigest and (p.lastSeen or 0) >= state.loginWallAt then
+        if fb.idleDg == myDigest then
+            fb.idleStep = min(4, (fb.idleStep or 0) + 1)
+        else
+            fb.idleDg = myDigest
+            fb.idleStep = 1
+        end
+        fb.idleAt = mNow
+    else
+        fb.idleDg = myDigest
+        fb.idleStep = 0
+        fb.idleAt = mNow
+    end
     fb.at = A.Now()
     fb.dg = myDigest
-    fb.nextAt = mNow + Y.BEACON_FRIENDS_SEC * 2 ^ min(fb.miss, 4)
+    if fb.miss >= 1 then
+        fb.nextAt = mNow + max(Y.BEACON_FRIENDS_SEC * 10, 1800) * 2 ^ min(fb.miss - 1, 2)
+    else
+        fb.nextAt = mNow + Y.BEACON_FRIENDS_SEC
+    end
 end
 
--- Gently beacons at most 2 rotating BNet friends + 2 rotating Character Friends per cycle
-function Y.BeaconFriends(maxPerKind)
+-- Beacons our bounded Active Bridge set first; only probes unprobed friends while filling active bridge slots (and
+-- never on dirty-bridge relays), keeping per-client unicast cost O(1) across adoption rates and friend degrees.
+function Y.BeaconFriends(maxPerKind, confirmedOnly, excludePeer)
     if not A.DB().cfg.friendBridge then return end
     maxPerKind = maxPerKind or 2
     local b = Y.MakeBeacon()
     local myDigest = Store.Digest()
     local mNow = A.MonoTime()
-    local bnetSent = {}
+    local active, unpBNet, unpWh, kActive, hasConfBNet = selectBridges(mNow)
 
-    if hasBNetSend() then
-        local bCount = 0
-        for peerName, gId in pairs(Y.ScanBNetFriends()) do
-            bnetSent[peerName] = true
-            if friendBeaconDue(peerName, myDigest, mNow) then
-                noteFriendBeacon(peerName, mNow, myDigest)
-                Wire.Enqueue(b, "BNET", gId, Wire.PRI_LOW, "BEACON_BN_" .. tostring(gId))
-                bCount = bCount + 1
-                if bCount >= maxPerKind then break end
+    local sent = 0
+    for i = 1, #active do
+        local br = active[i]
+        if br.name ~= excludePeer then
+            local due = confirmedOnly and (not (A.RealmDB().peers[br.name] and A.RealmDB().peers[br.name].digest == myDigest and (A.RealmDB().peers[br.name].lastSeen or 0) >= state.loginWallAt) and friendBeaconDue(br.name, myDigest, mNow, false))
+                or (not confirmedOnly and friendBeaconDue(br.name, myDigest, mNow, true))
+            if due then
+                noteFriendBeacon(br.name, mNow, myDigest, true)
+                local dk = br.chan == "BNET" and ("BEACON_BN_" .. tostring(br.target)) or ("BEACON_FR_" .. br.target)
+                Wire.Enqueue(b, br.chan, br.target, Wire.PRI_LOW, dk)
+                sent = sent + 1
+                if sent >= maxPerKind then return end
             end
         end
     end
 
-    if A.DB().cfg.whisperSync then
-        local cFriends = Y.ScanCharFriends()
-        if #cFriends > 0 then
-            state.friendCursor = (state.friendCursor % #cFriends) + 1
-            local fCount = 0
-            for k = 0, #cFriends - 1 do
-                local fName = cFriends[((state.friendCursor + k - 1) % #cFriends) + 1]
-                if fName and not bnetSent[fName] and not state.chanPeers.GUILD[fName] then
-                    if friendBeaconDue(fName, myDigest, mNow) then
-                        noteFriendBeacon(fName, mNow, myDigest)
-                        Wire.Enqueue(b, "WHISPER", fName, Wire.PRI_LOW, "BEACON_FR_" .. fName)
-                        fCount = fCount + 1
-                        if fCount >= maxPerKind then break end
-                    end
-                end
-            end
+    if confirmedOnly then return end
+
+    -- Discovery probes for unprobed friends: probe up to `maxPerKind` BNet + 3 whisper candidates per cycle while
+    -- `< kActive` bridges are confirmed so low-adoption meshes discover all live bridges quickly, dropping to 0 once
+    -- `kActive` bridges (incl. BNet if available) are confirmed!
+    local bCap = (#active < kActive) and maxPerKind or ((not hasConfBNet) and 1 or 0)
+    local bSent = 0
+    for i = 1, #unpBNet do
+        if bSent >= bCap then break end
+        local u = unpBNet[i]
+        if friendBeaconDue(u.name, myDigest, mNow, false) then
+            noteFriendBeacon(u.name, mNow, myDigest, false)
+            Wire.Enqueue(b, "BNET", u.target, Wire.PRI_LOW, "BEACON_BN_" .. tostring(u.target))
+            bSent = bSent + 1
+        end
+    end
+
+    local wCap = (#active < kActive) and max(maxPerKind, 3) or 0
+    local wSent = 0
+    for i = 1, #unpWh do
+        if wSent >= wCap then break end
+        local u = unpWh[i]
+        if friendBeaconDue(u.name, myDigest, mNow, false) then
+            noteFriendBeacon(u.name, mNow, myDigest, false)
+            Wire.Enqueue(b, "WHISPER", u.target, Wire.PRI_LOW, "BEACON_FR_" .. u.target)
+            wSent = wSent + 1
         end
     end
 end
@@ -957,11 +1139,57 @@ local function flushPendingForCert(author, kid)
     for i = 1, #q do Store.IngestEnvelope(q[i], nil) end
 end
 
-local function suppressChannelTimer(chan, mNow)
+local function forwardDirtyBridges(maxForward, excludePeer, singleEnv, prevDg)
+    if not A.DB().cfg.friendBridge then return end
+    local mNow = A.MonoTime()
+    local active = selectBridges(mNow)
+    if #active == 0 then return end
+    local myDigest, myCount = Store.Digest()
+    local rdb = A.RealmDB()
+    local eLine = singleEnv and Wire.EncodeEnvelope(singleEnv) or nil
+    local b = nil
+    local sent = 0
+    for i = 1, #active do
+        local br = active[i]
+        if br.name ~= excludePeer then
+            local p = rdb.peers[br.name]
+            local alreadySynced = p and p.digest == myDigest and (p.lastSeen or 0) >= state.loginWallAt
+            if not alreadySynced and friendBeaconDue(br.name, myDigest, mNow, false) then
+                if eLine and p and prevDg and p.digest == prevDg and (p.lastSeen or 0) >= state.loginWallAt
+                    and Wire.FrameCount(eLine, br.chan) <= 2 then
+                    Wire.Enqueue(eLine, br.chan, br.target, Wire.PRI_LOW, singleEnv.id)
+                    p.digest = myDigest
+                    p.envCount = myCount
+                else
+                    b = b or Y.MakeBeacon()
+                    noteFriendBeacon(br.name, mNow, myDigest, true)
+                    local dk = br.chan == "BNET" and ("BEACON_BN_" .. tostring(br.target)) or ("BEACON_FR_" .. br.target)
+                    Wire.Enqueue(b, br.chan, br.target, Wire.PRI_LOW, dk)
+                end
+                sent = sent + 1
+                if sent >= maxForward then return end
+            end
+        end
+    end
+end
+
+local function suppressChannelTimer(chan, mNow, matched)
     if chan == "GUILD" then
-        state.nextGuildBeacon = max(state.nextGuildBeacon or 0, mNow + jitter(Y.BEACON_GUILD_SEC * 0.85, Y.BEACON_GUILD_SEC * 0.65))
+        local base = state.guildBeaconInt or Y.BEACON_GUILD_SEC
+        if matched and (mNow - (state.guildIntAt or 0)) >= base then
+            base = min(1800, base * 3)
+            state.guildBeaconInt = base
+            state.guildIntAt = mNow
+        end
+        state.nextGuildBeacon = max(state.nextGuildBeacon or 0, mNow + jitter(base * 0.85, base * 0.65))
     elseif chan == "PARTY" or chan == "RAID" or chan == "INSTANCE_CHAT" then
-        state.nextGroupBeacon = max(state.nextGroupBeacon or 0, mNow + jitter(Y.BEACON_GUILD_SEC * 0.85, Y.BEACON_GUILD_SEC * 0.65))
+        local base = state.groupBeaconInt or Y.BEACON_GUILD_SEC
+        if matched and (mNow - (state.groupIntAt or 0)) >= base then
+            base = min(1800, base * 3)
+            state.groupBeaconInt = base
+            state.groupIntAt = mNow
+        end
+        state.nextGroupBeacon = max(state.nextGroupBeacon or 0, mNow + jitter(base * 0.85, base * 0.65))
     end
 end
 
@@ -988,6 +1216,7 @@ local function handlePayload(line, chan, sender)
         if tag == "B\t" then noteForeignBeacon(chan, sender, mNow) end
         return
     end
+    state.lastRxAt = mNow
     local crowd = noteChanCrowd(chan, sender, mNow)
 
     if tag == "B\t" then
@@ -1015,15 +1244,22 @@ local function handlePayload(line, chan, sender)
         if digest == myDigest then
             peer.inSync = true
             state.peerExactDigest[sender] = nil
-            if chan == "WHISPER" or chan == "BNET" then Wire.DropServeTo(Y.PeerChannel(sender)) end
+            if chan == "WHISPER" or chan == "BNET" then
+                Wire.DropServeTo(Y.PeerChannel(sender))
+                noteFriendIdleMatch(sender, myDigest, mNow)
+            end
             if state.servingPeers[sender] or state.catchUpChosen[sender] then clearCatchUp() end
             state.slottedSync[sender] = nil
             state.peerFollowUp[sender] = nil
             state.peerStalePair[sender] = nil
-            -- RFC-6206 Trickle Suppression: channel already has an up-to-date beacon, stay quiet!
-            suppressChannelTimer(chan, mNow)
+            -- RFC-6206 Trickle Suppression + interval doubling: channel already has an up-to-date beacon, back off!
+            suppressChannelTimer(chan, mNow, true)
             return
         end
+
+        -- Digest mismatch: reset channel Trickle interval to I_min!
+        if chan == "GUILD" then state.guildBeaconInt = Y.BEACON_GUILD_SEC; state.guildIntAt = mNow
+        elseif chan == "PARTY" or chan == "RAID" or chan == "INSTANCE_CHAT" then state.groupBeaconInt = Y.BEACON_GUILD_SEC; state.groupIntAt = mNow end
 
         -- Digest mismatch!
         local fullCrowd = max(crowd, crowdSize(chan, mNow))
@@ -1090,7 +1326,8 @@ local function handlePayload(line, chan, sender)
     end
 
     if tag == "S\t" then
-        local sKind, digestF, shard, bfF, addr = string.match(line, "^S\t([QA])\t([^\t]+)\t(%d+%.%d+)\t([^\t]+)\t?([^\t]*)$")
+        local sKind, digestF, shard, bfF, addr, svF =
+            string.match(line, "^S\t([QA])\t([^\t]+)\t(%d+%.%d+)\t([^\t]+)\t?([^\t]*)\t?([^\t]*)$")
         local peerDigest, bfEnc = Wire.HexFromWire(digestF, 8), Wire.BloomFromWire(bfF)
         if not sKind or not peerDigest or not bfEnc then return end
         local viaGuild = (chan == "GUILD")
@@ -1120,10 +1357,33 @@ local function handlePayload(line, chan, sender)
         end
         local bf = Crypto.BloomDecode(bfEnc)
         if not bf then return end
-        local missing, peerHasKey, _, commonDigest = Store.MissingForBloom(bf, Y.SYNC_BATCH_ITEMS, sIdx, sBits)
-        local wantReplyA = (sKind == "Q" and commonDigest ~= peerDigest and A.DB().cfg.whisperSync)
+        local missing, peerHasKey, _, commonDigest, remShardSum, remShardCnt = Store.MissingForBloom(bf, Y.SYNC_BATCH_ITEMS, sIdx, sBits)
         local pRec = A.RealmDB().peers[sender]
-        local peerCnt = (pRec and pRec.envCount) or 0
+        local peerCnt = (pRec and pRec.envCount) or nil
+        local shardSubset = (commonDigest == peerDigest) or (peerDigest == "0000000000000000") or (peerCnt == 0)
+        if not shardSubset and svF and svF ~= "" then
+            local svRaw = Wire.Unesc(svF)
+            if #svRaw == 3 then
+                local hi, lo, rc = string.byte(svRaw, 1, 3)
+                if (hi * 256 + lo) == remShardSum and rc == remShardCnt then shardSubset = true end
+            end
+        end
+        if not shardSubset and sBits > 0 and sBits <= 3 then
+            local pb = state.peerBuckets[sender]
+            if pb and pb.digest == peerDigest then
+                local pMod = 2 ^ sBits
+                local pSum, pCnt = 0, 0
+                for b = 1, 8 do
+                    if (b - 1) % pMod == sIdx then
+                        pSum = (pSum + pb.b.sums[b]) % 65521
+                        pCnt = (pCnt + pb.b.cnts[b]) % 256
+                    end
+                end
+                if pSum == remShardSum and pCnt == remShardCnt then shardSubset = true end
+            end
+        end
+        local wantReplyA = (sKind == "Q" and not shardSubset and A.DB().cfg.whisperSync)
+        peerCnt = peerCnt or 0
         pruneServingPeers(mNow, myDigest)
         if (myCount == 0 and peerCnt > 0) or (peerCnt - myCount >= Y.CATCHUP_DIFF) then
             state.catchUpUntil = state.catchUpUntil or (mNow + Y.CATCHUP_LEASE)
@@ -1146,7 +1406,7 @@ local function handlePayload(line, chan, sender)
         if needReplyA then
             local myBits = Store.BloomShardBits(0)
             local myMod = 2 ^ myBits
-            local aIdx, aDiff = pickDiffShard(sender, peerDigest, myMod, sIdx % myMod, nil)
+            local aIdx = sIdx % myMod
             state.peerShardCursor[sender] = (aIdx + 1) % myMod
             state.peerRxSinceSync[sender] = 0
             state.peerRxFramesSinceSync[sender] = 0
@@ -1158,7 +1418,8 @@ local function handlePayload(line, chan, sender)
                 peerDigest = peerDigest,
                 lastShardIdx = aIdx,
                 shardBits = myBits,
-                shardsRemaining = max(0, aDiff - 1),
+                shardsRemaining = 0,
+                sKind = "A",
                 qChan = aChan,
                 qTarget = aTarget,
                 qKey = aKey,
@@ -1198,13 +1459,14 @@ local function handlePayload(line, chan, sender)
         end
         if chan ~= "WHISPER" and chan ~= "BNET" and (not viaGuild or addr ~= A.PlayerFullName()) then return end
         Y.TouchPeer(sender, nil, chan, nil, nil)
+        local ansViaGuild = viaGuild and guildSyncPreferred(sender, mNow)
         local sent = 0
         for id in gmatch(list, "[%w_%-]+") do
             if sent >= 10 then break end
             if sub(id, 1, 2) ~= "K_" then        -- (certs are no longer requested or sent)
                 local env = Store.RawEnvelope(id)
                 if env then
-                    sendEnvelopeTo(sender, env, nil, nil, nil, viaGuild)
+                    sendEnvelopeTo(sender, env, nil, nil, nil, ansViaGuild)
                     sent = sent + 1
                 end
             end
@@ -1255,20 +1517,29 @@ local function handlePayload(line, chan, sender)
         Wire.CancelEcho("W" .. expectedId, chan)
 
         -- The envelope carries its author's key: there is no cert to wait for or to request.
+        local preDigest = Store.Digest()
         local ok, reason = Store.IngestEnvelope(env, sender)
         if ok and type(reason) == "table" then
             local stored = reason
+            local postDigest, postCount = Store.Digest()
+            local pSender = A.RealmDB().peers[sender]
+            if pSender and pSender.digest == preDigest and (pSender.lastSeen or 0) >= state.loginWallAt then
+                pSender.digest = postDigest
+                pSender.envCount = postCount
+            end
             if (chan == "WHISPER" or chan == "BNET" or chan == "GUILD") and state.servingPeers[sender] then
                 state.servingPeers[sender].untilAt = mNow + Y.SERVING_PEER_LEASE
                 if state.catchUpUntil then state.catchUpUntil = max(state.catchUpUntil, mNow + 30) end
                 local pSrv = A.RealmDB().peers[sender]
-                if pSrv and pSrv.digest and pSrv.digest == (Store.Digest()) then
+                if pSrv and pSrv.digest and pSrv.digest == postDigest then
                     clearCatchUp()
                 end
             end
-            -- Echo-cancelled guild relay for fresh unicast items (when we are NOT in newcomer backlog catch-up):
-            -- one broadcast frame on GUILD replaces N unicast Bloom syncs across guildmates.
+            -- Echo-cancelled guild relay ONLY for fresh live unicast items from OFF-GUILD peers (never re-broadcasting
+            -- items pulled from a guildmate or historical sync items onto GUILD):
+            local queuedGuildRelay = false
             if (chan == "WHISPER" or chan == "BNET") and not state.catchUpUntil and isInGuild()
+                and not guildHeard(sender, mNow)
                 and (A.Now() - (stored.ts or 0) <= Y.GUILD_RELAY_MAX_AGE)
                 and state.pendingGuildRelayCount < 24 and not state.pendingGuildRelay[stored.id] then
                 local gSpan = min(10.0, 1.5 + crowdSize("GUILD", mNow) * 0.08)
@@ -1277,18 +1548,27 @@ local function handlePayload(line, chan, sender)
                     dueAt = mNow + 0.25 + random() * gSpan,
                 }
                 state.pendingGuildRelayCount = state.pendingGuildRelayCount + 1
+                queuedGuildRelay = true
             end
-            -- Scoped cross-bridge relay: ONLY nudge bridges OTHER than the broadcast channel it arrived on,
-            -- and ONLY when we actually hold a cross-bridge link (e.g., BNet / non-guild friend / Guild)!
+            -- Scoped cross-bridge relay: ONLY nudge bridges OTHER than the channel/peer it arrived on,
+            -- and ONLY when we actually hold a cross-bridge link!
             local hasBridge = isInGuild() or (A.DB().cfg.friendBridge and (next(stateBNet.byPeer) ~= nil or #Y.ScanCharFriends() > 0))
             if hasBridge and not state.dirtyBridgeAt then
                 local wait = (stored.kind == "V") and jitter(5.0, 4.0) or jitter(2.5, 2.5)
                 state.dirtyBridgeAt = max(mNow + wait, state.lastDirtySent + 12.0)
                 state.dirtyFromChan = chan
+                state.dirtyFromPeer = sender
+                state.dirtyGuildRelayed = queuedGuildRelay
+                state.dirtySingleEnv = stored
+                state.dirtyPrevDigest = preDigest
+            elseif state.dirtyBridgeAt then
+                state.dirtySingleEnv = false
+                state.dirtyPrevDigest = nil
+                if queuedGuildRelay then state.dirtyGuildRelayed = true end
             end
             local sfu = state.peerFollowUp[sender]
             local walkingShards = sfu and not sfu.deferred and (sfu.shardsRemaining or 0) > 0
-            if not walkingShards and stored.kind == "R" and stored.data and stored.data.root and not Store.RawEnvelope(stored.data.root) then
+            if not state.catchUpUntil and not walkingShards and stored.kind == "R" and stored.data and stored.data.root and not Store.RawEnvelope(stored.data.root) then
                 Y.RequestMissing(sender, { stored.data.root }, chan == "GUILD")
             end
         end
@@ -1330,11 +1610,15 @@ function Y.Tick(mNow)
     -- Requester-driven pagination follow-up: only when the responder hit the per-S batch cap (so more pages remain
     -- in our direction) and its in-flight stream has paused. Live gossip changes are left to normal beacons + 30s floor.
     local firedFollowUps = 0
+    local streamPause = max(1.5, 1.25 / max(0.05, Wire.MSG_PER_SEC))
+    local streamWait = max(8.0, 2.5 / max(0.05, Wire.MSG_PER_SEC))
     for peerName, fu in pairs(state.peerFollowUp) do
         if mNow >= fu.dueAt then
             local p = rdb.peers[peerName]
             local rxCount = state.peerRxSinceSync[peerName] or 0
             local rxFrames = state.peerRxFramesSinceSync[peerName] or 0
+            local lastIn = state.peerLastInboundAt[peerName] or -999
+            local syncAt = state.peerSyncAt[peerName] or -999
             local hitBatchCap = (rxCount >= Y.SYNC_BATCH_ITEMS or rxFrames >= (Y.SYNC_MAX_FRAMES - 2))
             if not p or (p.offlineUntil and p.offlineUntil > now) or (p.digest and p.digest == myDigest) then
                 state.peerFollowUp[peerName] = nil
@@ -1350,12 +1634,14 @@ function Y.Tick(mNow)
                         shardIdx = fu.lastShardIdx,
                         minShardBits = fu.shardBits,
                         shardsRemaining = fu.shardsRemaining,
+                        sKind = fu.sKind,
                         sameShard = true,
                     }) then
                         firedFollowUps = firedFollowUps + 1
                     end
                 end
-            elseif not fu.deferred and (fu.shardsRemaining or 0) > 0 and mNow - (state.peerLastInboundAt[peerName] or -999) >= 1.5 then
+            elseif not fu.deferred and (fu.shardsRemaining or 0) > 0
+                and ((rxCount > 0 and mNow - lastIn >= streamPause) or (rxCount == 0 and mNow - syncAt >= streamPause * 1.5)) then
                 if firedFollowUps < 2 then
                     state.peerFollowUp[peerName] = nil
                     if Y.SendSyncSummary(peerName, p.digest or fu.peerDigest, {
@@ -1373,7 +1659,7 @@ function Y.Tick(mNow)
                         firedFollowUps = firedFollowUps + 1
                     end
                 end
-            elseif not fu.deferred and mNow - (state.peerLastInboundAt[peerName] or -999) < 2.0 then
+            elseif not fu.deferred and (mNow - lastIn < streamWait or (rxCount == 0 and mNow - syncAt < streamWait * 1.5)) then
                 fu.dueAt = mNow + 2.0
             else
                 state.peerFollowUp[peerName] = nil
@@ -1400,51 +1686,77 @@ function Y.Tick(mNow)
 
     if isInGuild() and mNow >= state.nextGuildBeacon then
         local gCrowd = crowdSize("GUILD", mNow)
-        state.nextGuildBeacon = mNow + jitter(Y.BEACON_GUILD_SEC, min(180, gCrowd * 2.5))
+        local curInt = state.guildBeaconInt or Y.BEACON_GUILD_SEC
+        if (mNow - (state.guildIntAt or 0)) >= curInt then
+            curInt = min(1800, curInt * 3)
+            state.guildBeaconInt = curInt
+            state.guildIntAt = mNow
+        end
+        state.nextGuildBeacon = mNow + jitter(curInt, min(240, gCrowd * 2.5))
         Wire.Enqueue(Y.MakeBeacon(), "GUILD", nil, Wire.PRI_LOW, "BEACON")
     end
 
     local grp = activeGroupChannel()
     if grp and mNow >= state.nextGroupBeacon then
-        state.nextGroupBeacon = mNow + jitter(Y.BEACON_GUILD_SEC, 30)
+        local curInt = state.groupBeaconInt or Y.BEACON_GUILD_SEC
+        if (mNow - (state.groupIntAt or 0)) >= curInt then
+            curInt = min(1800, curInt * 3)
+            state.groupBeaconInt = curInt
+            state.groupIntAt = mNow
+        end
+        state.nextGroupBeacon = mNow + jitter(curInt, 30)
         Wire.Enqueue(Y.MakeBeacon(), grp, nil, Wire.PRI_LOW, "BEACON")
     end
 
     if A.DB().cfg.friendBridge and mNow >= state.nextFriendsBeacon then
-        state.nextFriendsBeacon = mNow + jitter(Y.BEACON_FRIENDS_SEC, 60)
-        Y.BeaconFriends(2)
+        local active, _, _, kActive = selectBridges(mNow)
+        local fBase = (#active < kActive) and min(35, Y.BEACON_FRIENDS_SEC * 0.25) or min(65, Y.BEACON_FRIENDS_SEC * 0.4)
+        state.nextFriendsBeacon = mNow + jitter(fBase, 20)
+        Y.BeaconFriends(2, false)
     end
 
     -- Scoped Cross-Bridge Relay: forward new state only onto OTHER pipes (with probabilistic election if arriving from a broadcast channel)
     if state.dirtyBridgeAt and mNow >= state.dirtyBridgeAt then
         local fromChan = state.dirtyFromChan
+        local fromPeer = state.dirtyFromPeer
+        local gRelayed = state.dirtyGuildRelayed
+        local singleEnv = state.dirtySingleEnv or nil
+        local prevDg = state.dirtyPrevDigest
         state.dirtyBridgeAt = nil
         state.dirtyFromChan = nil
+        state.dirtyFromPeer = nil
+        state.dirtyGuildRelayed = false
+        state.dirtySingleEnv = nil
+        state.dirtyPrevDigest = nil
         state.lastDirtySent = mNow
-        local b = Y.MakeBeacon()
-        -- If envelope arrived from unicast (WHISPER / BNET), 1 player holds it -> tell GUILD (if not suppressed)!
-        if (fromChan == "WHISPER" or fromChan == "BNET") and isInGuild() then
-            Wire.Enqueue(b, "GUILD", nil, Wire.PRI_LOW, "BEACON")
+        -- Only beacon GUILD if pendingGuildRelay did not already schedule the envelope itself onto GUILD!
+        if (fromChan == "WHISPER" or fromChan == "BNET") and isInGuild() and not gRelayed then
+            Wire.Enqueue(Y.MakeBeacon(), "GUILD", nil, Wire.PRI_LOW, "BEACON")
+            state.guildBeaconInt = Y.BEACON_GUILD_SEC
+            state.guildIntAt = mNow
             state.nextGuildBeacon = mNow + jitter(Y.BEACON_GUILD_SEC, 45)
         end
-        -- Nudge up to 1 BNet + 1 non-guild Character Friend to bridge across guilds/factions
-        if fromChan == "WHISPER" or fromChan == "BNET" or random() <= min(1.0, 3.0 / crowdSize(fromChan or "GUILD", mNow)) then
-            Y.BeaconFriends(1)
+        -- Forward to confirmed Active Bridges OTHER than `fromPeer` (never echoing back to the sender!)
+        local uniFrom = (fromChan == "WHISPER" or fromChan == "BNET")
+        if uniFrom or random() <= min(1.0, 1.5 / crowdSize(fromChan or "GUILD", mNow)) then
+            local maxFwd = (uniFrom and not isInGuild()) and 2 or 1
+            forwardDirtyBridges(maxFwd, fromPeer, singleEnv, prevDg)
         end
     end
 
-    -- Lonely-node bootstrap probe
-    if A.DB().cfg.whisperSync and mNow - state.lastWhisperProbe >= 120 then
+    -- Lonely-node bootstrap probe: only for unguilded/ungrouped empty-store clients that heard nothing this session,
+    -- with exponential backoff so an idle converged mesh sends zero probe traffic.
+    local pWait = state.probeInt or 120
+    if A.DB().cfg.whisperSync and mNow - state.lastWhisperProbe >= pWait then
         state.lastWhisperProbe = mNow
         local known = A.RealmDB().peers
         for name in pairs(state.peerCerts) do
             if not known[name] then state.peerCerts[name] = nil end
         end
-        local peers = Y.Peers()
-        local anyOnline = peers[1] and peers[1].online
-        if not anyOnline then
+        if not isInGuild() and grp == nil and myCount == 0 and state.lastRxAt == nil then
+            state.probeInt = min(960, pWait * 2)
             local now = A.Now()
-            for name, p in pairs(A.RealmDB().peers) do
+            for name, p in pairs(known) do
                 if (not p.offlineUntil or p.offlineUntil <= now) and now - (p.lastSeen or 0) <= 6 * 3600 then
                     Wire.Enqueue(Y.MakeBeacon(), "WHISPER", name, Wire.PRI_LOW, "PROBE_" .. name)
                     break
@@ -1464,27 +1776,30 @@ end
 
 function A.PublishPost(opts)
     if type(opts) ~= "table" then return nil, "options table required" end
+    local prevDigest = Store.Digest()
     local env, err = Store.CreateSigned("P", opts)
     if not env then return nil, err end
-    Y.BroadcastEnvelope(env, Store.MyCert(), Wire.PRI_HIGH)
+    Y.BroadcastEnvelope(env, Store.MyCert(), Wire.PRI_HIGH, prevDigest)
     Wire.Flush()
     return Store.GetPost(env.id)
 end
 
 function A.PublishReply(opts)
     if type(opts) ~= "table" or not opts.root then return nil, "root id required" end
+    local prevDigest = Store.Digest()
     local env, err = Store.CreateSigned("R", opts)
     if not env then return nil, err end
-    Y.BroadcastEnvelope(env, Store.MyCert(), Wire.PRI_HIGH)
+    Y.BroadcastEnvelope(env, Store.MyCert(), Wire.PRI_HIGH, prevDigest)
     Wire.Flush()
     return env
 end
 
 function A.Vote(targetId, val)
     if type(targetId) ~= "string" or targetId == "" then return nil, "target id required" end
+    local prevDigest = Store.Digest()
     local env, err = Store.CreateSigned("V", { target = targetId, val = val })
     if not env then return nil, err end
-    Y.BroadcastEnvelope(env, Store.MyCert(), Wire.PRI_HIGH)
+    Y.BroadcastEnvelope(env, Store.MyCert(), Wire.PRI_HIGH, prevDigest)
     Wire.Flush()
     return Store.GetScore(targetId)
 end
@@ -1496,9 +1811,10 @@ function A.Delete(targetId)
     if target and (target.author ~= id.author or target.kid ~= id.kid) then
         return nil, "only the author can delete this post"
     end
+    local prevDigest = Store.Digest()
     local env, err = Store.CreateSigned("D", { target = targetId })
     if not env then return nil, err end
-    Y.BroadcastEnvelope(env, Store.MyCert(), Wire.PRI_HIGH)
+    Y.BroadcastEnvelope(env, Store.MyCert(), Wire.PRI_HIGH, prevDigest)
     Wire.Flush()
     return true
 end
@@ -1610,8 +1926,36 @@ if driver then
                 pcall(C_FriendList.ShowFriends)
             end
             local mNow = A.MonoTime()
+            state.loginWallAt = A.Now()
+            state.lastRxAt = nil
+            state.probeInt = nil
+            state.guildBeaconInt = Y.BEACON_GUILD_SEC
+            state.guildIntAt = mNow
+            state.groupBeaconInt = Y.BEACON_GUILD_SEC
+            state.groupIntAt = mNow
+            state.peerSeenMono = {}
+            state.guildSessionPeers = {}
+            state.dirtyBridgeAt = nil
+            state.dirtyFromChan = nil
+            state.dirtyFromPeer = nil
+            state.dirtyGuildRelayed = false
+            state.dirtySingleEnv = nil
+            state.dirtyPrevDigest = nil
+            state.friendBeacon = {}
+            state.peerSyncAt = {}
+            state.peerSyncDigest = {}
+            state.peerStalePair = {}
+            state.peerFollowUp = {}
+            state.peerShardCursor = {}
+            state.peerBuckets = {}
+            state.peerExactDigest = {}
+            clearCatchUp()
+            state.slottedSync = {}
+            state.pendingGuildRelay = {}
+            state.pendingGuildRelayCount = 0
             state.nextGuildBeacon = mNow + jitter(4.0, 16.0)
             state.nextFriendsBeacon = mNow + jitter(3.0, 10.0)
+            state.nextGroupBeacon = nil
         elseif event == "CHAT_MSG_ADDON" then
             Wire.ReceiveFrame(a1, a2, a3, a4)
         elseif event == "BN_CHAT_MSG_ADDON" then

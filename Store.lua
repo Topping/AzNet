@@ -1133,14 +1133,55 @@ function S.MissingForBloom(bf, maxItems, shardIdx, shardBits)
         for i = 1, qV do out[#out + 1] = vCands[i] end
     end
     local c1, c2, c3, c4 = idx.dg[1], idx.dg[2], idx.dg[3], idx.dg[4]
+    local missBwSum = 0
     for i = 1, #cands do
         local h = idx.hk[cands[i].id]
         if h then
             local w1, w2, w3, w4 = digestWords(h)
             c1, c2, c3, c4 = (c1 - w1) % DIGEST_MOD, (c2 - w2) % DIGEST_MOD, (c3 - w3) % DIGEST_MOD, (c4 - w4) % DIGEST_MOD
+            missBwSum = (missBwSum + bucketWord(w1, w2, w3, w4)) % DIGEST_MOD
         end
     end
-    return out, peerHasKey, #cands, string.format("%04x%04x%04x%04x", c1, c2, c3, c4)
+    local shardSum, shardCnt = 0, 0
+    for b = 1, 8 do
+        if mod == 1 or ((b - 1) % mod == shardIdx) then
+            shardSum = (shardSum + idx.bSum[b]) % DIGEST_MOD
+            shardCnt = shardCnt + idx.bCnt[b]
+        end
+    end
+    local remShardSum = (shardSum - missBwSum) % DIGEST_MOD
+    local remShardCnt = (shardCnt - #cands) % 256
+    return out, peerHasKey, #cands, string.format("%04x%04x%04x%04x", c1, c2, c3, c4), remShardSum, remShardCnt
+end
+
+function S.ShardDigest(shardIdx, shardBits)
+    ensureIndex()
+    shardBits = max(0, min(S.BLOOM_MAX_BITS, floor(tonumber(shardBits) or 0)))
+    local mod = 2 ^ shardBits
+    shardIdx = (floor(tonumber(shardIdx) or 0)) % mod
+    if mod <= 8 then
+        local sSum, sCnt = 0, 0
+        for b = 1, 8 do
+            if mod == 1 or ((b - 1) % mod == shardIdx) then
+                sSum = (sSum + idx.bSum[b]) % DIGEST_MOD
+                sCnt = sCnt + idx.bCnt[b]
+            end
+        end
+        return sSum, sCnt % 256
+    end
+    local rdb = A.RealmDB()
+    local sSum, sCnt = 0, 0
+    for id, e in pairs(rdb.envs) do
+        if envShardByte(id, e) % mod == shardIdx then
+            local h = idx.hk[id]
+            if h then
+                local w1, w2, w3, w4 = digestWords(h)
+                sSum = (sSum + bucketWord(w1, w2, w3, w4)) % DIGEST_MOD
+                sCnt = sCnt + 1
+            end
+        end
+    end
+    return sSum, sCnt % 256
 end
 
 function S.BuildBloom(salt, shardIdx, shardBits)

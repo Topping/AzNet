@@ -6,19 +6,19 @@
  },
  "sizes": {
   "B": 80,
-  "S": 155,
+  "S": 160,
   "W": 23,
   "K_base": 95,
   "V_base": 87,
-  "P_base": 90,
-  "P_ratio": 0.784,
-  "R_base": 110,
-  "R_ratio": 0.702,
+  "P_base": 94,
+  "P_ratio": 0.743,
+  "R_base": 112,
+  "R_ratio": 0.692,
   "chunkHeader": 10
  },
  "samples": {
   "P": 14,
-  "R": 20,
+  "R": 21,
   "meanNameLen": 11.2
  }
 }
