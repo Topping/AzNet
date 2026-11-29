@@ -47,7 +47,7 @@ function buildWorld(cfg) {
     const p = {
       idx: i,
       name: `P${i + 1}`,
-      full: `P${i + 1}-Forever`,
+      full: `P${i + 1} Forever`,           // Forever names are "First Last" (no realm)
       realm: 'Forever',
       faction,
       guild,

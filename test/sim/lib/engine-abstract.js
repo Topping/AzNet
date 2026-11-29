@@ -155,7 +155,9 @@ class AbstractEngine {
     this.pend = [];
     this.notFound = [];
     this.nameLen = new Uint8Array(world.N);
-    for (let i = 0; i < world.N; i++) this.nameLen[i] = `P${i}-Realm${world.realm[i]}`.length;
+    for (let i = 0; i < world.N; i++) this.nameLen[i] = `P${i} Realm${world.realm[i]}`.length;   // Forever "First Last"
+    // Rulesets (phase 3): a simulated realm is one scope (ruleset + region). Saved per client, so kept across relog:
+    this.frn = new Array(n).fill(null);    // slot -> Map peer -> toldAt: Battle.net friends known to be on another scope
     this.itemLen = [];              // wire payload length of envelope items
     this.itemRoot = [];             // for replies: root post item
     this.authorItems = new Map();   // author player -> item indexes (Store's per-author quota)
@@ -539,7 +541,9 @@ class AbstractEngine {
     let bCount = 0;
     for (let k = 0; k < bn.length && bCount < 2; k++) {
       const f = bn[k];
-      if (!w.online[f] || w.realm[f] !== w.realm[p]) continue;
+      // ScanBNetFriends leaves out known-foreign friends; a cross-scope one not yet known still gets the push
+      // (the receiver drops it: its signature does not verify there).
+      if (!w.online[f] || this._isForeign(s, f)) continue;
       notified.push(f);
       push(CH.BNET, f, 1800);
       bCount++;
@@ -814,7 +818,7 @@ class AbstractEngine {
     let bCount = 0;
     for (let k = 0; k < bn.length; k++) {
       const f = bn[k];
-      if (!w.online[f] || w.realm[f] !== w.realm[p]) continue;
+      if (!w.online[f] || this._isForeign(s, f)) continue;     // ScanBNetFriends leaves out known-foreign friends
       visited.push(f);
       if (this._friendDue(s, f, now)) {
         this._friendNote(s, f, now);
@@ -845,9 +849,30 @@ class AbstractEngine {
   }
 
   // ---------------------------------------------------------------- receive
+  // Sync's noteForeignBeacon: remember the sender as foreign; over Battle.net answer with our beacon once per
+  // FOREIGN_RETELL_SEC, unless our own beacon reached it in the last 300 s.
+  _foreignBeacon(rs, r, sp, chan, now) {
+    const m = this.frn[rs] || (this.frn[rs] = new Map());
+    if (!m.has(sp)) m.set(sp, NaN);
+    if (chan !== CH.BNET) return;
+    const told = m.get(sp);
+    if (told === told && now - told < 1800) return;
+    m.set(sp, now);
+    const rec = this._peek(rs, sp);
+    if (rec && rec.fbAt === rec.fbAt && now - rec.fbAt < 300) return;
+    const b = this._beacon(rs); b.c = CH.BNET; b.to = sp; b.kT = K_BEACON_BN; b.kR = sp;
+    this._enqueue(rs, PRI_LOW, b);
+  }
+  _isForeign(s, f) { const m = this.frn[s]; return m !== null && m.has(f); }
+
   _recv(r, rs, f, crowdBase, now) {
     const e = f.e, ss = f.s, sp = this.world.adPlayer[ss], chan = e.c;
     const unicast = f.to >= 0;
+    // Another scope (only Battle.net crosses one): its beacon marks it foreign, and nothing else is processed.
+    if (this.world.realm[sp] !== this.world.realm[r] || this._isForeign(rs, sp)) {
+      if (e.tag === TAG.B) this._foreignBeacon(rs, r, sp, chan, now);
+      return;
+    }
     this.lastRx[rs] = now;
     let rec = null;
     if (unicast) { rec = this._rec(rs, sp); rec.t = now; rec.ch = chan; rec.off = 0; }

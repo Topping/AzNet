@@ -225,11 +225,30 @@ local function hasBNetSend()
     return (C_BattleNet and type(C_BattleNet.SendGameData) == "function") or type(BNSendGameData) == "function"
 end
 
-local function sameRealm(r)
-    if type(r) ~= "string" or r == "" then return true end
-    r = string.gsub(r, "[%s%c|]+", "")
-    return r == "" or string.lower(r) == string.lower(A.RealmName())
+-- A Battle.net friend may play on another ruleset; Forever does not say which (realm fields are blank). The first
+-- beacon either way tells (it carries the scope tag), and the friend is remembered as foreign: no more beacons,
+-- pushes or syncs to it, and its frames are dropped. Bounded like the key pins.
+Y.MAX_FOREIGN = 200
+Y.FOREIGN_RETELL_SEC = 1800
+
+local function isForeign(name)
+    return name ~= nil and A.RealmDB().foreign[name] ~= nil
 end
+
+local function markForeign(name)
+    local f = A.RealmDB().foreign
+    if f[name] then return f[name] end
+    local n, oldestK, oldestAt = 0, nil, nil
+    for k, v in pairs(f) do
+        n = n + 1
+        if not oldestAt or (v.at or 0) < oldestAt then oldestK, oldestAt = k, v.at or 0 end
+    end
+    if n >= Y.MAX_FOREIGN and oldestK then f[oldestK] = nil end
+    local rec = { at = A.Now() }
+    f[name] = rec
+    return rec
+end
+Y.IsForeign = isForeign
 
 local function inspectGameAccount(ga, out)
     if type(ga) ~= "table" or A.IsSecret(ga.gameAccountID) or A.IsSecret(ga.characterName) then return end
@@ -239,12 +258,11 @@ local function inspectGameAccount(ga, out)
     local gId = A.Num(ga.gameAccountID)
     local charName = type(ga.characterName) == "string" and ga.characterName or nil
     if not (gId and gId > 0 and charName and charName ~= "") then return end
-    if not sameRealm(ga.realmName) then return end
     local full = A.NormalizeAuthor(charName)
     if not full or full == A.PlayerFullName() then return end
     stateBNet.byPeer[full] = gId
     stateBNet.byId[gId] = full
-    if out then out[full] = gId end
+    if out and not isForeign(full) then out[full] = gId end
 end
 
 function Y.ScanBNetFriends()
@@ -474,7 +492,8 @@ end
 function Y.MakeBeacon()
     local id = Store.EnsureIdentity()
     local digest, count, maxTs = Store.Digest()
-    return concat({ "B", tostring(A.VERSION), id.kid, digest, tostring(count), A.EncodeInt(maxTs), id.pub }, "\t")
+    -- version and scope tag share one field: "1N3" = protocol 1, Normal ruleset, region 3
+    return concat({ "B", tostring(A.VERSION) .. A.ScopeTag(), id.kid, digest, tostring(count), A.EncodeInt(maxTs), id.pub }, "\t")
 end
 
 local function activeGroupChannel()
@@ -525,6 +544,8 @@ function Y.BroadcastEnvelope(env, cert, priority)
     local bnetNotified = {}
     if A.DB().cfg.friendBridge and hasBNetSend() then
         local bCount = 0
+        -- ScanBNetFriends leaves out friends known to be on another ruleset. One not yet known may get this push;
+        -- its signature does not verify there, and the beacons exchanged at login mark it foreign.
         for peerName, gId in pairs(Y.ScanBNetFriends()) do
             bnetNotified[peerName] = true
             pushTo("BNET", gId, 1800, peerName)
@@ -854,15 +875,36 @@ local function suppressChannelTimer(chan, mNow)
     end
 end
 
+-- A beacon from another ruleset: remember the sender as foreign. Over Battle.net, answer with our own beacon (at
+-- most every FOREIGN_RETELL_SEC), so the friend learns it too and stops beaconing us.
+local function noteForeignBeacon(chan, sender, mNow)
+    local rec = markForeign(sender)
+    if chan ~= "BNET" then return end
+    if rec.toldAt and mNow - rec.toldAt < Y.FOREIGN_RETELL_SEC then return end
+    -- Our own beacon reached it in the last 300 s (this one may be its answer): it knows our tag already.
+    local fb = state.friendBeacon[sender]
+    if fb and fb.at and A.Now() - fb.at < 300 then rec.toldAt = mNow; return end
+    local gId = stateBNet.byPeer[sender]
+    if not gId then return end
+    rec.toldAt = mNow
+    Wire.Enqueue(Y.MakeBeacon(), "BNET", gId, Wire.PRI_LOW, "BEACON_BN_" .. tostring(gId))
+end
+
 local function handlePayload(line, chan, sender)
     local tag = sub(line, 1, 2)
     local mNow = A.MonoTime()
+
+    if isForeign(sender) then
+        if tag == "B\t" then noteForeignBeacon(chan, sender, mNow) end
+        return
+    end
     local crowd = noteChanCrowd(chan, sender, mNow)
 
     if tag == "B\t" then
-        local verS, kid, digest, cntS, maxTs64, pub =
-            string.match(line, "^B\t(%d+)\t([%w_%-]+)\t([%x]+)\t(%d+)\t([%w_%-]+)\t([%w_%-]+)$")
+        local verS, scope, kid, digest, cntS, maxTs64, pub =
+            string.match(line, "^B\t(%d+)(%u%d)\t([%w_%-]+)\t([%x]+)\t(%d+)\t([%w_%-]+)\t([%w_%-]+)$")
         if not kid or not digest then return end
+        if scope ~= A.ScopeTag() then noteForeignBeacon(chan, sender, mNow); return end
         local peerCount = tonumber(cntS) or 0
         -- The chat server authenticates `sender`: pin the key it announces (upgrades a held cert to DIRECT,
         -- refuses gossip certs that claim this name with another key) - no cert has to be sent for that.

@@ -74,32 +74,83 @@ function A.InLockdown()
     return false
 end
 
-function A.RealmName()
-    local ok, r = A.Quiet("GetRealmName", GetRealmName)
-    r = (ok and type(r) == "string" and r ~= "") and r or "Azeroth"
-    return (gsub(r, "[%s%c|]+", ""))
+-- WoW Forever has no visible realms. Realm APIs return "" (or 0), characters have a first name and a surname,
+-- and the chat server names every sender "First Last" (unique per region). Players are split into rulesets
+-- instead, and nothing crosses a ruleset: a ruleset (with the region) is the scope of every store, signature and
+-- sync. A.ScopeTag() is that scope as a short tag, for example "N3" = Normal (PvE) ruleset in region 3.
+local RULESET_CODE = { N = true, P = true, R = true, Q = true, H = true }   -- Normal, PvP, RP, RP-PvP, Hardcore
+local cachedRuleset, cachedRegion = nil, nil
+
+local function gameRule(name)
+    if not (C_GameRules and type(C_GameRules.IsGameRuleActive) == "function") then return nil end
+    local rules = Enum and Enum.GameRule
+    local rule = type(rules) == "table" and rules[name] or nil
+    if rule == nil then return nil end
+    local ok, on = A.Quiet("IsGameRuleActive", C_GameRules.IsGameRuleActive, rule)
+    if not ok then return nil end
+    return on == true
 end
 
+function A.Ruleset()
+    if cachedRuleset then return cachedRuleset end
+    local pvp, rp, hc = gameRule("PvPRuleset"), gameRule("RPRuleset"), gameRule("HardcoreRuleset")
+    local code = (hc and "H") or (pvp and rp and "Q") or (pvp and "P") or (rp and "R") or "N"
+    -- Cache only an answer the client actually gave (the API may not be ready before login).
+    if pvp ~= nil or rp ~= nil or hc ~= nil then cachedRuleset = code end
+    return code
+end
+
+function A.Region()
+    if cachedRegion then return cachedRegion end
+    local ok, r = A.Quiet("GetCurrentRegion", GetCurrentRegion)
+    r = ok and A.Num(r) or nil
+    if r then cachedRegion = floor(r) % 10 end
+    return cachedRegion or 0
+end
+
+function A.ScopeTag()
+    return A.Ruleset() .. tostring(A.Region())
+end
+
+function A.IsScopeTag(tag)
+    return type(tag) == "string" and #tag == 2 and RULESET_CODE[sub(tag, 1, 1)] == true and find(sub(tag, 2, 2), "^%d$") ~= nil
+end
+
+local function cleanName(n)
+    if type(n) ~= "string" or A.IsSecret(n) then return nil end
+    n = gsub(n, "[%c|\t~]+", "")
+    n = gsub(n, "^%s*(.-)%s*$", "%1")
+    if n == "" then return nil end
+    return n
+end
+
+-- "First Last", exactly as the chat server names this character as a sender.
 function A.PlayerFullName()
-    local ok, n = A.Quiet("UnitName", UnitName, "player")
-    n = (ok and type(n) == "string" and n ~= "") and n or "Unknown"
-    if find(n, "-", 1, true) then return n end
-    return n .. "-" .. A.RealmName()
+    local first, last
+    local ok, a, b = A.Quiet("UnitFullName", UnitFullName, "player")
+    if ok then first, last = cleanName(a), cleanName(b) end
+    if not first then
+        ok, a, b = A.Quiet("UnitName", UnitName, "player")
+        if ok then first, last = cleanName(a), cleanName(b) end
+    end
+    first = first or "Unknown"
+    if last then return first .. " " .. last end
+    return first
 end
 
+-- Display name. Forever names carry no realm part, so this is the full name.
 function A.ShortName(full)
     if type(full) ~= "string" then return "?" end
-    return (gsub(full, "%-.*$", ""))
+    return full
 end
 
+-- Canonical author / peer name: the sender name as the chat server gives it, trimmed, with inner runs of blanks
+-- collapsed to one space.
 function A.NormalizeAuthor(who)
-    if type(who) ~= "string" or A.IsSecret(who) then return nil end
-    who = gsub(who, "^%s*(.-)%s*$", "%1")
-    who = gsub(who, "[%c|\t~]+", "")
-    if who == "" or #who > 48 then return nil end
-    if not find(who, "-", 1, true) then
-        who = who .. "-" .. A.RealmName()
-    end
+    who = cleanName(who)
+    if not who then return nil end
+    who = gsub(who, "%s+", " ")
+    if #who > 48 then return nil end
     return who
 end
 
@@ -119,13 +170,14 @@ function A.DB()
     return db
 end
 
+-- One store per scope (ruleset + region): a character's data never mixes with another ruleset's.
 function A.RealmDB()
     local db = A.DB()
-    local realm = A.RealmName()
-    local r = db.realms[realm]
+    local scope = A.ScopeTag()
+    local r = db.realms[scope]
     if type(r) ~= "table" then
-        r = { certs = {}, envs = {}, peers = {}, mutes = {}, follows = {}, pins = {} }
-        db.realms[realm] = r
+        r = { certs = {}, envs = {}, peers = {}, mutes = {}, follows = {}, pins = {}, foreign = {} }
+        db.realms[scope] = r
     end
     if type(r.certs) ~= "table" then r.certs = {} end
     if type(r.envs) ~= "table" then r.envs = {} end
@@ -133,6 +185,7 @@ function A.RealmDB()
     if type(r.mutes) ~= "table" then r.mutes = {} end
     if type(r.follows) ~= "table" then r.follows = {} end
     if type(r.pins) ~= "table" then r.pins = {} end
+    if type(r.foreign) ~= "table" then r.foreign = {} end
     return r
 end
 

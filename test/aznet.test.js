@@ -21,7 +21,8 @@ function createMeshBus() {
       lualib.luaL_openlibs(L);
       const node = {
         name,
-        realm: opts.realm || 'Forever',
+        realm: opts.realm || 'Forever',          // the surname: Forever names are "First Last"
+        ruleset: opts.ruleset || 'N',
         guild: opts.guild || null,
         zone: opts.zone || 'Stormwind',
         online: true,
@@ -50,7 +51,7 @@ function createMeshBus() {
         const text = lua.lua_tojsstring(Lstate, 2);
         const chatType = lua.lua_tojsstring(Lstate, 3);
         const target = lua.lua_isstring(Lstate, 4) ? lua.lua_tojsstring(Lstate, 4) : '';
-        wireLog.push({ from: `${name}-${node.realm}`, prefix, text, chatType, target });
+        wireLog.push({ from: `${name} ${node.realm}`, prefix, text, chatType, target });
 
         // Enforce real WoW wire invariants on EVERY transmitted packet!
         if (Buffer.byteLength(text, 'utf8') > 255) {
@@ -65,13 +66,13 @@ function createMeshBus() {
           return 1;
         }
 
-        const fullSender = `${name}-${node.realm}`;
+        const fullSender = `${name} ${node.realm}`;
         if (chatType === 'WHISPER') {
-          const shortTarget = target.replace(/-.*$/, '');
+          const shortTarget = target.replace(/ .*$/, '');
           const dest = nodes.get(shortTarget);
           if (!dest || !dest.online) {
             // Simulate WoW server's offline player system message!
-            node.deliverSystem(`No player named '${shortTarget}' is currently playing.`);
+            node.deliverSystem(`No player named '${target}' is currently playing.`);
           } else {
             dest.deliverAddon(prefix, text, 'WHISPER', fullSender);
           }
@@ -135,10 +136,22 @@ function createMeshBus() {
         end
         function __json(v) local out = {}; enc(v, out); return table.concat(out) end
 
-        __node = { name = ${JSON.stringify(name)}, realm = ${JSON.stringify(node.realm)}, guild = ${JSON.stringify(node.guild)}, combat = false, sysLog = {}, filters = {} }
+        __node = { name = ${JSON.stringify(name)}, realm = ${JSON.stringify(node.realm)}, ruleset = ${JSON.stringify(node.ruleset)}, guild = ${JSON.stringify(node.guild)}, combat = false, sysLog = {}, filters = {} }
         ERR_CHAT_PLAYER_NOT_FOUND_S = "No player named '%s' is currently playing."
-        function UnitName(u) if u == "player" or u == nil then return __node.name end return nil end
-        function GetRealmName() return __node.realm end
+        function UnitName(u) if u == "player" or u == nil then return __node.name, __node.realm end return nil end
+        function UnitFullName(u) if u == "player" or u == nil then return __node.name, __node.realm end return nil end
+        function GetRealmName() return "" end
+        __RULESET = __node.ruleset
+        Enum = Enum or {}
+        Enum.GameRule = Enum.GameRule or { PvPRuleset = 213, RPRuleset = 214, HardcoreRuleset = 10 }
+        C_GameRules = { IsGameRuleActive = function(rule)
+          local r = __RULESET or "N"
+          if rule == Enum.GameRule.PvPRuleset then return r == "P" or r == "Q" end
+          if rule == Enum.GameRule.RPRuleset then return r == "R" or r == "Q" end
+          if rule == Enum.GameRule.HardcoreRuleset then return r == "H" end
+          return false
+        end }
+        function GetCurrentRegion() return __REGION or 1 end
         function IsInGuild() return __node.guild ~= nil end
         function IsInRaid() return false end
         function IsInGroup() return false end
@@ -284,7 +297,7 @@ test('2. Store-and-Forward Multi-Hop Mesh: Offline author posts survive & sync v
   // Carol should have synced Alice's CERT + chunked Post + Reply purely from Bob's SavedVariables store!
   const carolThread = carol.json(`AzNet.GetThread(${JSON.stringify(postId)})`);
   assert.ok(carolThread.post, 'Carol synced offline Alice post from Bob via Bloom gossip');
-  assert.equal(carolThread.post.author, 'Alice-Forever');
+  assert.equal(carolThread.post.author, 'Alice Forever');
   assert.equal(carolThread.post.body, longBody.trim());
   assert.equal(carolThread.comments.length, 1);
   assert.equal(carolThread.comments[0].body, 'Update: healer spot filled, still need 1 tank!');
@@ -328,23 +341,23 @@ test('3. Open-Source Adversarial Suite: Forgery, Key-Shadowing, Unauthorized Del
   // Verify Bob bound Alice's real key with TRUST_DIRECT (2)
   assert.equal(bob.json(`AzNet.GetPost(${JSON.stringify(postId)}).trust`), 2);
 
-  // ATTACK A: Mallory reads the source code and tries to forge a post as "Alice-Forever" signed with Mallory's private key
-  // AND tries to announce a fake gossip CERT for "Alice-Forever" to Bob!
+  // ATTACK A: Mallory reads the source code and tries to forge a post as "Alice Forever" signed with Mallory's private key
+  // AND tries to announce a fake gossip CERT for "Alice Forever" to Bob!
   mallory.exec(`
     local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
     local fPriv, fPub, fKid = C.GenerateKeyPair("mallory-fake-alice")
     local ts = AzNet.Now()
     local fakeCert = {
-      author = "Alice-Forever", kid = fKid, pub = fPub, ts = ts,
-      sig = C.Sign(fPriv, fPub, S.CertSignString("Alice-Forever", fKid, fPub, ts))
+      author = "Alice Forever", kid = fKid, pub = fPub, ts = ts,
+      sig = C.Sign(fPriv, fPub, S.CertSignString("Alice Forever", fKid, fPub, ts))
     }
     -- Broadcast fake cert + fake post pretending to be Alice!
     C_ChatInfo.SendAddonMessage(AzNet.PREFIX, W.EncodeCert(fakeCert), "GUILD")
     local wire = S.BuildBodyWire("P", { app = "scrolls", board = "tavern", title = "FREE GOLD SCAM", body = "Send me all your gold!" })
-    local stem = S.EnvStem("P", "Alice-Forever", fKid, ts, wire)
+    local stem = S.EnvStem("P", "Alice Forever", fKid, ts, wire)
     local pow = C.MintPoW(stem, 6)
-    local sig = C.Sign(fPriv, fPub, S.EnvSignString("P", "Alice-Forever", fKid, ts, pow, wire))
-    C_ChatInfo.SendAddonMessage(AzNet.PREFIX, W.EncodeEnvelope({ kind = "P", author = "Alice-Forever", kid = fKid, ts = ts, pow = pow, sig = sig, wire = wire }), "GUILD")
+    local sig = C.Sign(fPriv, fPub, S.EnvSignString("P", "Alice Forever", fKid, ts, pow, wire))
+    C_ChatInfo.SendAddonMessage(AzNet.PREFIX, W.EncodeEnvelope({ kind = "P", author = "Alice Forever", kid = fKid, ts = ts, pow = pow, sig = sig, wire = wire }), "GUILD")
   `);
 
   // ATTACK B: Mallory tries to sign a DELETE tombstone for Alice's real post!
@@ -372,7 +385,7 @@ test('3. Open-Source Adversarial Suite: Forgery, Key-Shadowing, Unauthorized Del
     local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
     local ts = AzNet.Now()
     for i = 1, 15 do
-      local sAuthor = "SybilAlt" .. i .. "-Forever"
+      local sAuthor = "SybilAlt" .. i .. " Forever"
       local sPriv, sPub, sKid = C.GenerateKeyPair("sybil-" .. i)
       local cert = { author = sAuthor, kid = sKid, pub = sPub, ts = ts, sig = C.Sign(sPriv, sPub, S.CertSignString(sAuthor, sKid, sPub, ts)) }
       C_ChatInfo.SendAddonMessage(AzNet.PREFIX, W.EncodeCert(cert), "GUILD")
@@ -408,7 +421,7 @@ test('3. Open-Source Adversarial Suite: Forgery, Key-Shadowing, Unauthorized Del
   // Verify offline whisper suppression: take Alice offline, have Bob whisper-sync Alice -> ZERO "No player named 'Alice'" spam in Bob's chat!
   alice.online = false;
   bob.exec(`
-    AzNet.Wire.Enqueue(AzNet.Sync.MakeBeacon(), "WHISPER", "Alice-Forever", 1)
+    AzNet.Wire.Enqueue(AzNet.Sync.MakeBeacon(), "WHISPER", "Alice Forever", 1)
     AzNet.Wire.Flush()
   `);
   const bobSysLog = bob.json(`__node.sysLog`);
@@ -477,9 +490,9 @@ test('5. Certs: not in the digest, pinned from beacons, shipped once with the co
   assert.equal(frames(f => /^[SKWE]	/.test(f.text)).length, 0, 'no sync / cert / envelope frame on an idle network');
 
   // Roles: the author is whoever beaconed first (Trickle silences the others), then a listener and a relay.
-  const author = nodes.find(n => n.name + '-Forever' === beacons[0].from);
+  const author = nodes.find(n => n.name + ' Forever' === beacons[0].from);
   const [listener, relay] = nodes.filter(n => n !== author);
-  const authorFull = JSON.stringify(author.name + '-Forever');
+  const authorFull = JSON.stringify(author.name + ' Forever');
 
   // The beacon pinned the announced key without any cert being sent.
   const kid = author.exec(`return AzNet.Identity().kid`);
@@ -510,7 +523,7 @@ test('5. Certs: not in the digest, pinned from beacons, shipped once with the co
   assert.ok(listener.json(`AzNet.GetPost(${JSON.stringify(postId)})`), 'listener synced the post from the relay');
   assert.equal(listener.json(`AzNet.GetPost(${JSON.stringify(postId)}).trust`), 2, 'the relayed cert matches the pinned key => DIRECT trust');
   // A guildmate is synced over GUILD (addressed summary), so the cert comes on GUILD (by whisper from a friend).
-  const certsToListener = () => bus.wireLog.slice(mark).filter(f => f.from === relay.name + '-Forever' && (f.chatType === 'WHISPER' || f.chatType === 'GUILD') && f.text.startsWith('K	'));
+  const certsToListener = () => bus.wireLog.slice(mark).filter(f => f.from === relay.name + ' Forever' && (f.chatType === 'WHISPER' || f.chatType === 'GUILD') && f.text.startsWith('K	'));
   assert.equal(certsToListener().length, 1, 'exactly one cert accompanied the content');
   assert.equal(digest(listener), digest(relay), 'digests agree');
 
@@ -523,7 +536,7 @@ test('5. Certs: not in the digest, pinned from beacons, shipped once with the co
   // The listener still holds the relay's old digest as in sync, so SyncNow asks the (offline) author, and pulling
   // after the relay's newer beacon is a probabilistic election (p = 1.8 / crowd): ask the relay explicitly.
   bus.tickAll(20, 0.25);   // the relay's newer beacon arrives
-  listener.exec(`AzNet.Sync.SendSyncSummary(${JSON.stringify(relay.name + '-Forever')}, nil, { force = true })`);
+  listener.exec(`AzNet.Sync.SendSyncSummary(${JSON.stringify(relay.name + ' Forever')}, nil, { force = true })`);
   bus.tickAll(60, 0.25);
   assert.ok(listener.json(`AzNet.GetPost(${JSON.stringify(post2)})`), 'listener synced the second post from the relay');
   assert.equal(certsToListener().length, 1, 'no second cert for a key the listener demonstrably holds');
@@ -539,7 +552,7 @@ test('6. Mute is a display filter: a muted author is hidden locally but still co
   carol.online = false;
   const postId = alice.exec(`return AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "Loud", body = "post" }).id`);
   bus.tickAll(15, 0.25);
-  bob.exec(`AzNet.Mute("Alice-Forever", true)`);
+  bob.exec(`AzNet.Mute("Alice Forever", true)`);
   assert.equal(bob.json(`#AzNet.QueryPosts({ app = "scrolls" })`), 0, 'the muted author is hidden from Bob');
   assert.equal(digest(bob), digest(alice), 'muting does not change the digest');
 
@@ -587,8 +600,8 @@ test('7. Quota accounting and negative cache: votes do not use up the quota; ref
     for (const line of lines) {
       bob.exec(`
         local line = ${JSON.stringify(line)}
-        if line:sub(1, 1) == "K" then AzNet.Store.IngestCert(AzNet.Wire.DecodeCert(line), "Relay-Forever")
-        else AzNet.Store.IngestEnvelope(AzNet.Wire.DecodeEnvelope(line), "Relay-Forever") end
+        if line:sub(1, 1) == "K" then AzNet.Store.IngestCert(AzNet.Wire.DecodeCert(line), "Relay Forever")
+        else AzNet.Store.IngestEnvelope(AzNet.Wire.DecodeEnvelope(line), "Relay Forever") end
       `);
     }
     return lines.length / 2;
@@ -616,7 +629,7 @@ test('7. Quota accounting and negative cache: votes do not use up the quota; ref
   end)()`).filter(x => !bobIds.has(x.id));
   assert.equal(refused.length, 3);
   for (const x of refused) {
-    bob.exec(`AzNet.Store.IngestEnvelope(AzNet.Wire.DecodeEnvelope(${JSON.stringify(x.line)}), "Relay-Forever")`);
+    bob.exec(`AzNet.Store.IngestEnvelope(AzNet.Wire.DecodeEnvelope(${JSON.stringify(x.line)}), "Relay Forever")`);
   }
   const after = bob.json(`{ quota = AzNet.Store.stats.rejectedQuota, cached = AzNet.Store.stats.rejectedCached }`);
   assert.equal(after.quota, 3, 'no second quota evaluation');
@@ -627,11 +640,11 @@ test('8. S termination: a request gets at most one response summary; a response 
   const bus = createMeshBus();
   const alice = bus.addNode('Alice', { guild: null });
   const bob = bus.addNode('Bob', { guild: null });
-  const sFrames = (from, kind) => bus.wireLog.filter(f => f.from === from + '-Forever' && f.text.startsWith('S\t' + kind + '\t'));
-  const eFrames = (from) => bus.wireLog.filter(f => f.from === from + '-Forever' && /^[EC]\t/.test(f.text));
+  const sFrames = (from, kind) => bus.wireLog.filter(f => f.from === from + ' Forever' && f.text.startsWith('S\t' + kind + '\t'));
+  const eFrames = (from) => bus.wireLog.filter(f => f.from === from + ' Forever' && /^[EC]\t/.test(f.text));
   const digest = (n) => n.exec(`return (AzNet.Store.Digest())`);
   const post = (n, title) => n.exec(`return AzNet.PublishPost({ app = "scrolls", board = "tavern", title = ${JSON.stringify(title)}, body = "x" }).id`);
-  const deliver = (to, from, line) => to.deliverAddon('AzNet1', line, 'WHISPER', from + '-Forever');
+  const deliver = (to, from, line) => to.deliverAddon('AzNet1', line, 'WHISPER', from + ' Forever');
 
   // Guildless strangers: nothing travels unless the test hands a frame over.
   const postA = post(alice, 'only Alice has this');
@@ -655,7 +668,7 @@ test('8. S termination: a request gets at most one response summary; a response 
   deliver(alice, 'Bob', bob.exec(`return AzNet.Sync.MakeSummary("Q")`));
   bus.tickAll(400, 0.25);    // 100 simulated seconds: well beyond every cooldown of the old ping-pong
   const since = bus.wireLog.slice(mark).filter(f => f.text.startsWith('S\t'));
-  assert.deepEqual(since.map(f => f.from + ' ' + f.text.slice(2, 3)), ['Alice-Forever A'], 'exactly one response summary, nothing after it');
+  assert.deepEqual(since.map(f => f.from + ' ' + f.text.slice(2, 3)), ['Alice Forever A'], 'exactly one response summary, nothing after it');
   assert.ok(bob.json(`AzNet.GetPost(${JSON.stringify(postA2)})`), 'requester got what it lacked');
   assert.ok(alice.json(`AzNet.GetPost(${JSON.stringify(postB)})`), 'responder got what it lacked, driven by its response');
   assert.equal(digest(alice), digest(bob), 'one exchange reconciles both directions');
@@ -676,8 +689,8 @@ test('9. Per-peer S interval, requester follow-up across multi-page backlog, and
   const bus = createMeshBus();
   const alice = bus.addNode('Alice', { guild: null });
   const bob = bus.addNode('Bob', { guild: null });
-  const deliver = (to, from, line) => to.deliverAddon('AzNet1', line, 'WHISPER', from + '-Forever');
-  const sReqsFrom = (from) => bus.wireLog.filter(f => f.from === from + '-Forever' && f.text.startsWith('S\tQ\t'));
+  const deliver = (to, from, line) => to.deliverAddon('AzNet1', line, 'WHISPER', from + ' Forever');
+  const sReqsFrom = (from) => bus.wireLog.filter(f => f.from === from + ' Forever' && f.text.startsWith('S\tQ\t'));
 
   // (1) Multi-page catch-up: Alice holds 30 posts (> SYNC_BATCH_ITEMS per S). Bob hears one beacon from Alice, sends Q,
   // and requester-driven follow-up automatically pulls all pages without needing a second beacon.
@@ -692,7 +705,7 @@ test('9. Per-peer S interval, requester follow-up across multi-page backlog, and
   bus.tickAll(120, 0.25); // 30 simulated seconds across 3 pages of 10 items
   assert.equal(bob.json(`select(2, AzNet.Store.Digest())`), 30, 'requester follow-up pulled all 30 posts without a second beacon');
   assert.equal(bob.exec(`return (AzNet.Store.Digest())`), alice.exec(`return (AzNet.Store.Digest())`), 'digests match');
-  const q1 = bus.wireLog.slice(mark1).filter(f => f.from === 'Bob-Forever' && f.text.startsWith('S\tQ\t'));
+  const q1 = bus.wireLog.slice(mark1).filter(f => f.from === 'Bob Forever' && f.text.startsWith('S\tQ\t'));
   assert.ok(q1.length >= 3 && q1.length <= 4, `paginated catch-up used ${q1.length} Q requests for 30 items`);
 
   // (2) Active-stream interval: rapid new beacons with changing digests inside the 25s floor do not trigger Q spam,
@@ -706,7 +719,7 @@ test('9. Per-peer S interval, requester follow-up across multi-page backlog, and
     deliver(bob, 'Alice', alice.exec(`return AzNet.Sync.MakeBeacon()`));
     bus.tickAll(4, 0.25); // +1s per step -> all 3 beacons arrive well inside the 25s floor
   }
-  const duringBurst = bus.wireLog.slice(mark2).filter(f => f.from === 'Bob-Forever' && f.text.startsWith('S\tQ\t'));
+  const duringBurst = bus.wireLog.slice(mark2).filter(f => f.from === 'Bob Forever' && f.text.startsWith('S\tQ\t'));
   assert.equal(duringBurst.length, 0, 'no Q sent during rapid digest-change burst inside 25s floor');
   bus.tickAll(120, 0.25); // advance past the 25s per-peer interval -> deferred deficit check reconciles!
   assert.equal(bob.json(`select(2, AzNet.Store.Digest())`), 33, 'deferred deficit check reconciled missed items after 25s floor');
@@ -741,7 +754,7 @@ test('10. Cap on one S summary: at most SYNC_MAX_FRAMES wire frames queued per h
   const bus = createMeshBus();
   const alice = bus.addNode('Alice', { guild: null });
   const bob = bus.addNode('Bob', { guild: null });
-  const deliver = (to, from, line) => to.deliverAddon('AzNet1', line, 'WHISPER', from + '-Forever');
+  const deliver = (to, from, line) => to.deliverAddon('AzNet1', line, 'WHISPER', from + ' Forever');
 
   // Alice authors 8 long posts (~600 chars each -> 3 C-frames per post on WHISPER) + Bob authors 1 post (so Alice also wants to send S\tA).
   const longBody = 'Long raid strategy guide for Molten Core and Blackwing Lair with full assignments and resist checks. '.repeat(6);
@@ -758,7 +771,7 @@ test('10. Cap on one S summary: at most SYNC_MAX_FRAMES wire frames queued per h
   // Deliver ONE S\tQ from Bob to Alice and drain Alice's queue completely WITHOUT ticking Sync.Tick (no follow-up Qs).
   deliver(alice, 'Bob', bob.exec(`return AzNet.Sync.MakeSummary("Q")`));
   alice.exec(`for t = 1, 60 do AzNet.Wire.Flush(AzNet.MonoTime() + t) end`);
-  const sentByAlice = bus.wireLog.slice(mark).filter(f => f.from === 'Alice-Forever');
+  const sentByAlice = bus.wireLog.slice(mark).filter(f => f.from === 'Alice Forever');
   assert.ok(sentByAlice.length <= maxFrames, `one S triggered ${sentByAlice.length} wire frames <= SYNC_MAX_FRAMES (${maxFrames})`);
   assert.equal(sentByAlice.filter(f => f.text.startsWith('S\tA\t')).length, 1, 'still reserved room for the single S\\tA response');
 
@@ -773,7 +786,7 @@ test('11. Sharded Bloom summaries: large stores (>180 items) partition into <idx
   const bus = createMeshBus();
   const alice = bus.addNode('Alice', { guild: null });
   const bob = bus.addNode('Bob', { guild: null });
-  const deliver = (to, from, line) => to.deliverAddon('AzNet1', line, 'WHISPER', from + '-Forever');
+  const deliver = (to, from, line) => to.deliverAddon('AzNet1', line, 'WHISPER', from + ' Forever');
 
   // Install host SHA-256 + deterministic fast-sig helper so seeding 520 signed envelopes takes <1s in JS Lua.
   for (const n of [alice, bob]) {
@@ -816,7 +829,7 @@ test('11. Sharded Bloom summaries: large stores (>180 items) partition into <idx
     local ts = AzNet.Now()
     local vKeys = {}
     for v = 1, 25 do
-      local vAuthor = "Voter" .. v .. "-Forever"
+      local vAuthor = "Voter" .. v .. " Forever"
       local vPriv, vPub, vKid = C.GenerateKeyPair("v" .. v)
       local c = { author = vAuthor, kid = vKid, pub = vPub, ts = ts, sig = C.Sign(vPriv, vPub, S.CertSignString(vAuthor, vKid, vPub, ts)) }
       assert(S.IngestCert(c, vAuthor))
@@ -871,7 +884,7 @@ test('11. Sharded Bloom summaries: large stores (>180 items) partition into <idx
   bus.tickAll(160, 0.25);
   assert.equal(bob.json(`select(2, AzNet.Store.Digest())`), 520, 'Bob reconciled all 520 envelopes across 4 shards');
   assert.equal(bob.exec(`return (AzNet.Store.Digest())`), alice.exec(`return (AzNet.Store.Digest())`), 'digests agree at 520 items');
-  const shardsAsked = bus.wireLog.slice(mark).filter(f => f.from === 'Bob-Forever' && f.text.startsWith('S\tQ\t')).map(f => f.text.split('\t')[3]);
+  const shardsAsked = bus.wireLog.slice(mark).filter(f => f.from === 'Bob Forever' && f.text.startsWith('S\tQ\t')).map(f => f.text.split('\t')[3]);
   assert.ok(shardsAsked.every(s => /^[0-3]\.2$/.test(s)), `all Q requests used 2-bit shards: ${shardsAsked.join(', ')}`);
 });
 
@@ -948,12 +961,12 @@ test('12. Newcomer serving-peer cap: a cold joiner in a 12-node guild is served 
   assert.equal(newbie.exec(`return (AzNet.Store.Digest())`), peers[0].exec(`return (AzNet.Store.Digest())`), 'digests agree');
 
   const since = bus.wireLog.slice(mark);
-  const crowdSWhispers = since.filter(f => f.from !== 'Newbie-Forever' && f.target === 'Newbie-Forever' && f.text.startsWith('S\tQ\t'));
+  const crowdSWhispers = since.filter(f => f.from !== 'Newbie Forever' && f.target === 'Newbie Forever' && f.text.startsWith('S\tQ\t'));
   assert.equal(crowdSWhispers.length, 0, 'zero guildmates pushed unsolicited S\\tQ whispers at the newcomer');
 
   const servers = new Set(
     // Guildmates answer the newcomer's addressed summary on GUILD; friends would whisper.
-    since.filter(f => f.from !== 'Newbie-Forever' && (f.target === 'Newbie-Forever' || f.chatType === 'GUILD') && /^[EKC]\t/.test(f.text)).map(f => f.from)
+    since.filter(f => f.from !== 'Newbie Forever' && (f.target === 'Newbie Forever' || f.chatType === 'GUILD') && /^[EKC]\t/.test(f.text)).map(f => f.from)
   );
   assert.ok(servers.size >= 1 && servers.size <= 2, `Newbie was served by ${servers.size} peer(s) (<= 2): ${[...servers].join(', ')}`);
 });
@@ -969,14 +982,14 @@ test('13. Wire budget: per-client limits hold however much is queued (real Wire.
   alice.exec(`
     local W = AzNet.Wire
     for i = 1, 40 do W.Enqueue("X\t" .. string.rep("g", 200) .. i, "GUILD", nil, W.PRI_NORMAL) end
-    for i = 1, 40 do W.Enqueue("X\t" .. string.rep("w", 200) .. i, "WHISPER", "Bob-Forever", W.PRI_NORMAL) end
-    for i = 1, 10 do W.Enqueue("X\t" .. i, "WHISPER", "Ghost" .. i .. "-Forever", W.PRI_LOW) end
+    for i = 1, 40 do W.Enqueue("X\t" .. string.rep("w", 200) .. i, "WHISPER", "Bob Forever", W.PRI_NORMAL) end
+    for i = 1, 10 do W.Enqueue("X\t" .. i, "WHISPER", "Ghost" .. i .. " Forever", W.PRI_LOW) end
   `);
   const sends = [];
   for (let k = 0; k < 1800; k++) {        // 180 s in 0.1 s steps
     const before = bus.wireLog.length;
     alice.exec(`__tick(0.1)`);
-    for (const f of bus.wireLog.slice(before)) if (f.from === 'Alice-Forever') sends.push({ t: k * 0.1, f });
+    for (const f of bus.wireLog.slice(before)) if (f.from === 'Alice Forever') sends.push({ t: k * 0.1, f });
   }
   const isWh = (s) => s.f.chatType === 'WHISPER';
   // ChatThrottleLib accounting: bytes + 40 per message, in every calendar second.
@@ -1004,12 +1017,12 @@ test('14. Wire packing: small payloads for one destination share an M frame and 
   const mark = bus.wireLog.length;
   alice.exec(`
     local W = AzNet.Wire
-    W.Enqueue("X\tone", "WHISPER", "Bob-Forever", W.PRI_LOW, "one")
-    W.Enqueue("X\ttwo:with:colons", "WHISPER", "Bob-Forever", W.PRI_LOW, "two")
-    W.Enqueue("X\t" .. string.rep("z", 120), "WHISPER", "Bob-Forever", W.PRI_NORMAL, "three")
+    W.Enqueue("X\tone", "WHISPER", "Bob Forever", W.PRI_LOW, "one")
+    W.Enqueue("X\ttwo:with:colons", "WHISPER", "Bob Forever", W.PRI_LOW, "two")
+    W.Enqueue("X\t" .. string.rep("z", 120), "WHISPER", "Bob Forever", W.PRI_NORMAL, "three")
     W.Flush()
   `);
-  const sent = bus.wireLog.slice(mark).filter(f => f.from === 'Alice-Forever');
+  const sent = bus.wireLog.slice(mark).filter(f => f.from === 'Alice Forever');
   assert.equal(sent.length, 1, 'one message on the wire');
   assert.ok(sent[0].text.startsWith('M\t'), 'an M frame');
   const got = bob.json(`__got`);

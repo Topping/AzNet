@@ -84,8 +84,10 @@ local idx = {
 -------------------------------------------------------------------------------
 --  Canonical Signing Strings & Wire Body Encoding
 -------------------------------------------------------------------------------
+-- Every signature covers the scope (ruleset + region): an envelope or cert signed on one ruleset does not verify on
+-- another, at no cost on the wire.
 function S.CertSignString(author, kid, pub, ts)
-    return concat({ "AzNet-Cert-v1", author, kid, pub, tostring(ts) }, "\n")
+    return concat({ "AzNet-Cert-v2", A.ScopeTag(), author, kid, pub, tostring(ts) }, "\n")
 end
 
 function S.EnvStem(kind, author, kid, ts, bodyWire)
@@ -93,7 +95,7 @@ function S.EnvStem(kind, author, kid, ts, bodyWire)
 end
 
 function S.EnvSignString(kind, author, kid, ts, pow, bodyWire)
-    return concat({ "AzNet-Env-v1", kind, author, kid, tostring(ts), pow, bodyWire }, "\n")
+    return concat({ "AzNet-Env-v2", A.ScopeTag(), kind, author, kid, tostring(ts), pow, bodyWire }, "\n")
 end
 
 function S.MakeEnvId(kind, author, kid, ts, bodyWire)
@@ -525,8 +527,7 @@ local function indexRemove(e)
 end
 
 function S.RebuildIndex()
-    local realm = A.RealmName()
-    idx.realm = realm
+    idx.realm = A.ScopeTag()
     idx.byId, idx.postsByApp, idx.repliesByRoot, idx.votesByTarget, idx.tombstones, idx.authorCount = {}, {}, {}, {}, {}, {}
     idx.hk, idx.dg, idx.envCount, idx.maxTs = {}, { 0, 0, 0, 0 }, 0, 0
     local rdb = A.RealmDB()
@@ -543,7 +544,7 @@ function S.RebuildIndex()
 end
 
 local function ensureIndex()
-    if not idx.ready or idx.realm ~= A.RealmName() then S.RebuildIndex() end
+    if not idx.ready or idx.realm ~= A.ScopeTag() then S.RebuildIndex() end
 end
 
 function S.Digest()

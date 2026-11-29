@@ -32,8 +32,13 @@ function preamble(p, rngMode, legacyGroupRouting, api = {}) {
       DEFAULT_CHAT_FRAME = { AddMessage = function() end }
       SlashCmdList = {}
       BNET_CLIENT_WOW = "WoW"
-      function UnitName(u) if u == "player" or u == nil then return ${JSON.stringify(p.name)} end return nil end
-      function GetRealmName() return "Forever" end
+      function UnitName(u) if u == "player" or u == nil then return ${JSON.stringify(p.name)}, "Forever" end return nil end
+      function UnitFullName(u) if u == "player" or u == nil then return ${JSON.stringify(p.name)}, "Forever" end return nil end
+      function GetRealmName() return "" end
+      Enum = Enum or {}
+      Enum.GameRule = Enum.GameRule or { PvPRuleset = 213, RPRuleset = 214, HardcoreRuleset = 10 }
+      C_GameRules = { IsGameRuleActive = function(rule) return false end }
+      function GetCurrentRegion() return 1 end
       function IsInGuild() return ${p.guild ? 'true' : 'false'} end
       function IsInRaid() return false end
       -- IsInGroup(LE_PARTY_CATEGORY_INSTANCE = 2) asks "in an instance (LFG/BG) group?": simulated parties are

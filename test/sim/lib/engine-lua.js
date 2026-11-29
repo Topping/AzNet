@@ -49,8 +49,20 @@ function ChatFrame_AddMessageEventFilter(ev, fn) __sysFilter = fn end
 function __notFound(name)
   if __sysFilter then __sysFilter(nil, "CHAT_MSG_SYSTEM", "No player named '" .. name .. "' is currently playing.") end
 end
-function UnitName(u) if u == "player" or u == nil then return __NAME end return nil end
-function GetRealmName() return __REALM end
+function UnitName(u) if u == "player" or u == nil then return __NAME, __SURNAME end return nil end
+function UnitFullName(u) if u == "player" or u == nil then return __NAME, __SURNAME end return nil end
+function GetRealmName() return "" end
+function GetNormalizedRealmName() return "" end
+Enum = Enum or {}
+Enum.GameRule = Enum.GameRule or { PvPRuleset = 213, RPRuleset = 214, HardcoreRuleset = 10 }
+C_GameRules = { IsGameRuleActive = function(rule)
+  local r = __RULESET or "N"
+  if rule == Enum.GameRule.PvPRuleset then return r == "P" or r == "Q" end
+  if rule == Enum.GameRule.RPRuleset then return r == "R" or r == "Q" end
+  if rule == Enum.GameRule.HardcoreRuleset then return r == "H" end
+  return false
+end }
+function GetCurrentRegion() return __REGION or 1 end
 function IsInGuild() return __hostState(1) end
 function IsInRaid() return __hostState(2) end
 function IsInGroup(cat) if cat == 2 then return false end return __hostState(3) end
@@ -288,9 +300,13 @@ class LuaEngine {
     this.bootMs = Date.now() - t0;
   }
 
-  fullName(i) { return `P${i}-Realm${this.world.realm[i]}`; }
-  // "P12" or "P12-Realm0" -> 12 (-1 if not a simulated player name)
-  _playerOf(name) { const m = /^P(\d+)(?:-Realm\d+)?$/.exec(name || ''); const f = m ? Number(m[1]) : -1; return f >= 0 && f < this.world.N ? f : -1; }
+  // Forever names: first name "P12", surname "Realm0" (the simulated realm stands for a ruleset; see rulesetOf).
+  fullName(i) { return `P${i} Realm${this.world.realm[i]}`; }
+  // "P12" or "P12 Realm0" -> 12 (-1 if not a simulated player name)
+  _playerOf(name) { const m = /^P(\d+)(?: Realm\d+)?$/.exec(name || ''); const f = m ? Number(m[1]) : -1; return f >= 0 && f < this.world.N ? f : -1; }
+  // Each simulated realm is its own scope: ruleset N/P/R/Q/H by realm % 5, region 1 + realm / 5.
+  static rulesetOf(realm) { return 'NPRQH'[realm % 5]; }
+  static regionOf(realm) { return 1 + Math.floor(realm / 5); }
 
   _bytesOf(map, key) { let b = map.get(key); if (!b) { b = this.rt.bytes(key); map.set(key, b); } return b; }
 
@@ -324,12 +340,12 @@ class LuaEngine {
       __hostBNetFriend(p, a) {
         const f = onlineBnet()[a.int(1) - 1];
         if (f === undefined) return a.retNil();
-        a.retInt(1000 + f); a.retStr('P' + f); a.retStr('Realm' + w.realm[f]);
+        a.retInt(1000 + f); a.retStr(self.fullName(f)); a.retStr('');
       },
       __hostBNetById(p, a) {
         const f = a.int(1) - 1000;
         if (!(f >= 0 && f < w.N)) return a.retNil();
-        a.retInt(1000 + f); a.retStr('P' + f); a.retStr('Realm' + w.realm[f]); a.retBool(w.online[f] === 1);
+        a.retInt(1000 + f); a.retStr(self.fullName(f)); a.retStr(''); a.retBool(w.online[f] === 1);
       },
       __hostNumFriends(p, a) { a.retInt(w.charFriends[i].length); },
       __hostFriendByIdx(p, a) {
@@ -365,7 +381,7 @@ class LuaEngine {
     };
     this.vms[i] = vm;
 
-    vm.exec(`__NAME = ${JSON.stringify('P' + i)}; __REALM = ${JSON.stringify('Realm' + w.realm[i])}`);
+    vm.exec(`__NAME = ${JSON.stringify('P' + i)}; __SURNAME = ${JSON.stringify('Realm' + w.realm[i])}; __RULESET = "${LuaEngine.rulesetOf(w.realm[i])}"; __REGION = ${LuaEngine.regionOf(w.realm[i])}`);
     vm.exec(SHIM, '@sim/shim.lua');
     for (const src of this.sources) {
       if (src.file === 'Crypto.lua') vm.exec(FAST_CRYPTO, '@sim/FastSimCrypto.lua');
@@ -387,7 +403,7 @@ class LuaEngine {
 
   _got(i, kind, id) {
     if (kind === 'K') {
-      const author = this.nameToPlayer.get(id.replace(/-.*$/, ''));
+      const author = this.nameToPlayer.get(id.replace(/ .*$/, ''));
       if (author !== undefined) this.m.gainCert(i, author, this.t);
       return;
     }
@@ -441,7 +457,7 @@ class LuaEngine {
     const bytes = tb.length;
     const tag = LuaEngine.tagOf(text);
     if (chatType === 'WHISPER') {
-      const dest = this.nameToPlayer.get(target.replace(/-.*$/, ''));
+      const dest = this.nameToPlayer.get(target.replace(/ .*$/, ''));
       if (dest === undefined) return 9;
       const code = this.limits.check(i, CH.WHISPER, this.t);
       if (code) return code;

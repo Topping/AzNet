@@ -303,12 +303,12 @@ class Partition {
       __hostBNetFriend(p, a) {
         const f = p.bnetFriends.filter(x => x.online)[a.int(1) - 1];
         if (!f) return a.retNil();
-        a.retInt(f.gameAccountID); a.retStr(f.name); a.retStr(f.realm);
+        a.retInt(f.gameAccountID); a.retStr(f.full); a.retStr('');
       },
       __hostBNetById(p, a) {
         const f = world.byBnet.get(a.int(1));
         if (!f) return a.retNil();
-        a.retInt(f.gameAccountID); a.retStr(f.name); a.retStr(f.realm);
+        a.retInt(f.gameAccountID); a.retStr(f.full); a.retStr('');
       },
       __hostNumFriends(p, a) { a.retInt(p.charFriends.length); },
       // i-th (1-based) character friend -> fullName, connected  (nil if none)
@@ -620,13 +620,13 @@ class Partition {
       if (!p.party) return this.undelivered(a, 'noParty', type, bytes);
       recipients = this.world.parties.get(p.party).filter(x => x.online);
     } else if (chatType === 'WHISPER') {
-      const dest = this.world.byName.get(target.replace(/-.*$/, ''));
+      const dest = this.world.byName.get(target.replace(/ .*$/, ''));
       if (!dest) return this.undelivered(a, 'whisperUnknownTarget', type, bytes);
       if (!dest.online) {
         m.whisperOfflineByType[type] = (m.whisperOfflineByType[type] || 0) + 1;
         // the game answers with a system message (delivered next step); the result code is the profile's
         if (L.offlineWhisper.systemMessage) {
-          p.rxQueue.push({ sys: `No player named '${dest.name}' is currently playing.`, ord: this.curOrd });
+          p.rxQueue.push({ sys: `No player named '${dest.full}' is currently playing.`, ord: this.curOrd });
         }
         return this.undelivered(a, 'whisperOffline', type, bytes, L.offlineWhisper.result);
       }

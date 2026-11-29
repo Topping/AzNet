@@ -19,7 +19,7 @@ function createWorld() {
   let nextGameAccountId = 100;
 
   return {
-    addPlayer(name, { faction, guild, zone, realm = 'Forever' }) {
+    addPlayer(name, { faction, guild, zone, realm = 'Forever', ruleset = 'N' }) {
       const L = lauxlib.luaL_newstate();
       lualib.luaL_openlibs(L);
       const gameAccountID = ++nextGameAccountId;
@@ -45,7 +45,7 @@ function createWorld() {
         const text = lua.lua_tojsstring(Ls, 2);
         const chatType = lua.lua_tojsstring(Ls, 3);
         const target = lua.lua_isstring(Ls, 4) ? lua.lua_tojsstring(Ls, 4) : '';
-        const sender = `${name}-${realm}`;
+        const sender = `${name} ${realm}`;
 
         if (chatType === 'GUILD') {
           if (!node.guild) { lua.lua_pushinteger(Ls, 9); return 1; }
@@ -59,7 +59,7 @@ function createWorld() {
           lua.lua_pushinteger(Ls, 4);
           return 1;
         } else if (chatType === 'WHISPER') {
-          const dest = nodes.get(target.replace(/-.*$/, ''));
+          const dest = nodes.get(target.replace(/ .*$/, ''));
           if (!dest || !dest.online || dest.faction !== node.faction) {
             // Cross-faction whisper is rejected by WoW server!
             lua.lua_pushinteger(Ls, 9);
@@ -94,8 +94,8 @@ function createWorld() {
         const list = [...bnetLinks.get(name)].map(n => nodes.get(n)).filter(Boolean);
         lua.lua_pushstring(Ls, to_luastring(JSON.stringify(list.map(p => ({
           gameAccountID: p.gameAccountID,
-          characterName: p.name,
-          realmName: p.realm,
+          characterName: `${p.name} ${p.realm}`,
+          realmName: '',
           clientProgram: 'WoW',
           isOnline: p.online,
         })))));
@@ -109,8 +109,8 @@ function createWorld() {
         if (!p) { lua.lua_pushnil(Ls); return 1; }
         lua.lua_pushstring(Ls, to_luastring(JSON.stringify({
           gameAccountID: p.gameAccountID,
-          characterName: p.name,
-          realmName: p.realm,
+          characterName: `${p.name} ${p.realm}`,
+          realmName: '',
           clientProgram: 'WoW',
           isOnline: p.online,
         })));
@@ -121,7 +121,7 @@ function createWorld() {
       lua.lua_pushcfunction(L, (Ls) => {
         const list = [...charFriends.get(name)].map(n => nodes.get(n)).filter(Boolean);
         lua.lua_pushstring(Ls, to_luastring(JSON.stringify(list.map(p => ({
-          name: `${p.name}-${p.realm}`,
+          name: `${p.name} ${p.realm}`,
           connected: p.online,
           mobile: false,
         })))));
@@ -181,8 +181,20 @@ function createWorld() {
         end
 
         BNET_CLIENT_WOW = "WoW"
-        function UnitName(u) if u == "player" or u == nil then return ${JSON.stringify(name)} end return nil end
-        function GetRealmName() return ${JSON.stringify(realm)} end
+        function UnitName(u) if u == "player" or u == nil then return ${JSON.stringify(name)}, ${JSON.stringify(realm)} end return nil end
+        function UnitFullName(u) if u == "player" or u == nil then return ${JSON.stringify(name)}, ${JSON.stringify(realm)} end return nil end
+        function GetRealmName() return "" end
+        __RULESET = ${JSON.stringify(ruleset)}
+        Enum = Enum or {}
+        Enum.GameRule = Enum.GameRule or { PvPRuleset = 213, RPRuleset = 214, HardcoreRuleset = 10 }
+        C_GameRules = { IsGameRuleActive = function(rule)
+          local r = __RULESET or "N"
+          if rule == Enum.GameRule.PvPRuleset then return r == "P" or r == "Q" end
+          if rule == Enum.GameRule.RPRuleset then return r == "R" or r == "Q" end
+          if rule == Enum.GameRule.HardcoreRuleset then return r == "H" end
+          return false
+        end }
+        function GetCurrentRegion() return __REGION or 1 end
         function IsInGuild() return ${guild ? 'true' : 'false'} end
         function IsInRaid() return false end
         function IsInGroup() return false end
@@ -304,4 +316,40 @@ test('Battle.net cross-faction bridge (Alliance <-> Horde) + Character Friends c
   assert.equal(brannThread.comments.length, 1, 'Horde reply crossed back over BNet to Brann in Winterspring!');
   assert.match(brannThread.comments[0].body, /Thunder Bluff/);
   assert.ok(brannThread.post.up >= 1, 'Horde upvote synced to Alliance author!');
+});
+
+test('Rulesets: a Battle.net friend on another ruleset is learned as foreign from one beacon, and nothing crosses', () => {
+  const world = createWorld();
+  // Forever: Battle.net friends carry no realm, so the addon cannot tell a friend's ruleset before its beacon.
+  const nina = world.addPlayer('Nina', { faction: 'Alliance', guild: 'Dawn', zone: 'Stormwind', ruleset: 'N' });
+  const pete = world.addPlayer('Pete', { faction: 'Alliance', guild: 'Dusk', zone: 'Stormwind', ruleset: 'P' });
+  const nora = world.addPlayer('Nora', { faction: 'Alliance', guild: 'Dune', zone: 'Stormwind', ruleset: 'N' });
+  world.linkBNet('Nina', 'Pete');
+  world.linkBNet('Nina', 'Nora');
+  world.tickAll(40, 0.5);
+
+  assert.equal(nina.exec('return tostring(AzNet.Sync.IsForeign("Pete Forever"))'), 'true', 'Nina learned Pete is on another ruleset');
+  assert.equal(pete.exec('return tostring(AzNet.Sync.IsForeign("Nina Forever"))'), 'true', 'Pete learned Nina is on another ruleset');
+  assert.equal(nina.exec('return tostring(AzNet.Sync.IsForeign("Nora Forever"))'), 'false', 'a same-ruleset friend is not foreign');
+  assert.equal(nina.exec('return AzNet.ScopeTag()'), 'N1');
+  assert.equal(pete.exec('return AzNet.ScopeTag()'), 'P1');
+
+  const postId = nina.exec(`
+    local p, err = AzNet.PublishPost({ app = "scrolls", board = "lore", title = "Normal ruleset only", body = "hello" })
+    assert(p, err)
+    return p.id
+  `);
+  world.tickAll(40, 0.5);
+  nina.exec('AzNet.SyncNow()');
+  world.tickAll(40, 0.5);
+  assert.ok(nora.json(`AzNet.GetPost(${JSON.stringify(postId)})`), 'the same-ruleset friend got the post');
+  assert.equal(pete.exec(`return tostring(AzNet.GetPost(${JSON.stringify(postId)}) ~= nil)`), 'false', 'the other ruleset never stores it');
+
+  // A post signed on one ruleset does not verify on another, even if a frame is handed over directly.
+  const line = nina.exec(`
+    for id, e in pairs(AzNet.RealmDB().envs) do if id == ${JSON.stringify(postId)} then return AzNet.Wire.EncodeEnvelope(e) end end
+  `);
+  assert.ok(line, 'Nina holds her post');
+  const cert = nina.exec('return AzNet.Wire.EncodeCert(AzNet.Store.MyCert())');
+  assert.equal(pete.exec(`return tostring((AzNet.Store.IngestCert(AzNet.Wire.DecodeCert(${JSON.stringify(cert)}))))`), 'false', 'cert refused across rulesets');
 });
