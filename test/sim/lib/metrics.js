@@ -70,8 +70,7 @@ class Metrics {
     this.lockAt = new Float64Array(nAd).fill(NaN);
     this.freeSessions = Array.from({ length: nAd }, () => []);
     this.lastSyncActAt = new Float64Array(nAd).fill(-Infinity);
-    this.lastBridgeSyncAt = new Float64Array(nAd).fill(-Infinity);
-    this.lastCatchupGainAt = new Float64Array(nAd).fill(-Infinity);
+    this.lateGuildGains = new Map();
 
     // ---- traffic
     this.txBytes = new Float64Array(nAd); this.txMsgs = new Float64Array(nAd);
@@ -172,14 +171,29 @@ class Metrics {
   // Node `player` stored `item` at time t. Returns true if it was new to the node.
   gain(player, item, t) {
     const w = this.world, s = w.slot[player];
-    const wi = s * this.W + (item >>> 5), bit = 1 << (item & 31);
+    const wOff = item >>> 5, wi = s * this.W + wOff, bit = 1 << (item & 31);
     if (this.hold[wi] & bit) return false;
     this.hold[wi] |= bit;
     this.holdersAll[item]++;
     const it0 = this.items[item], cls0 = this.itemCls[item];
     if (player !== it0.author && this.firstRelay[item] !== this.firstRelay[item]) this.firstRelay[item] = t;
-    if (t > 0 && cls0 !== CLS.K && t - Math.max(0, it0.t) > 200) {
-      this.lastCatchupGainAt[s] = t;
+    if (t > 0 && cls0 !== CLS.K && t >= this.sc.duration - 240) {
+      const g = w.guild[player];
+      if (g >= 0) {
+        const key = g * 1048576 + item;
+        const existing = this.lateGuildGains.get(key);
+        if (existing) {
+          existing.push(s, t);
+        } else {
+          const gm = w.guilds[g].members;
+          let guildHad = false;
+          for (let k = 0; k < gm.length; k++) {
+            const mp = gm[k], ms = w.slot[mp];
+            if (ms >= 0 && ms !== s && w.online[mp] && (this.hold[ms * this.W + wOff] & bit)) { guildHad = true; break; }
+          }
+          if (!guildHad) this.lateGuildGains.set(key, [s, t]);
+        }
+      }
     }
     if (w.online[player]) {
       const h = ++this.holdersOnline[item];
@@ -306,10 +320,7 @@ class Metrics {
 
   _tx(sender, chan, tag, bytes, t = 0) {
     const s = this.world.slot[sender];
-    if (tag === TAG.S) {
-      this.lastSyncActAt[s] = t;
-      if (chan === CH.WHISPER || chan === CH.BNET) this.lastBridgeSyncAt[s] = t;
-    }
+    if (tag === TAG.S) this.lastSyncActAt[s] = t;
     this.txBytes[s] += bytes; this.txMsgs[s]++;
     this.curTx[s] += bytes; this.curTxM[s]++;
     this._touch(s);
@@ -977,6 +988,32 @@ class Metrics {
     const evalSlots = (steadyConn >= Math.max(2, Math.ceil(baseConn * 0.04)) && steadySlots.length > 0)
       ? steadySlots
       : (baseSteadySlots.length ? baseSteadySlots : Array.from(w.onlineAd, p => w.slot[p]));
+    const guildRelaySec = Math.min(40, D * 0.08);
+    const guildMidRelayCache = new Map();
+    const isGuildMidRelay = (g, item) => {
+      if (g < 0 || g >= G) return false;
+      const key = g * 1048576 + item;
+      const gains = this.lateGuildGains.get(key);
+      if (!gains) return false;
+      const cached = guildMidRelayCache.get(key);
+      if (cached !== undefined) return cached;
+      let maxUnlocked = 0;
+      for (let k = 0; k < gains.length; k += 2) {
+        const gs = gains[k], gt = gains[k + 1];
+        const fs = useFree ? this.freeSessions[gs] : this.sessions[gs];
+        let uSec = 0;
+        for (let m = 0; m < fs.length; m += 2) {
+          if (fs[m + 1] <= gt) continue;
+          const lo = fs[m] > gt ? fs[m] : gt;
+          const hi = fs[m + 1] < D ? fs[m + 1] : D;
+          if (hi > lo) uSec += hi - lo;
+        }
+        if (uSec > maxUnlocked) maxUnlocked = uSec;
+      }
+      const res = maxUnlocked < guildRelaySec;
+      guildMidRelayCache.set(key, res);
+      return res;
+    };
     const voteNewer = engine && engine.voteNewer;
     const authorPRCount = new Map();
     const itemUnderQuota = new Uint8Array(this.items.length).fill(1);
@@ -1005,7 +1042,7 @@ class Metrics {
           if (fr < 0) {
             if (clusComp[sc2] !== clusComp[aClus]) continue;
           } else {
-            if (D - arr[sc2] < settleBase) continue;
+            if (D - arr[sc2] < settleBase || (sc2 < G && isGuildMidRelay(sc2, i))) continue;
           }
           sTot++;
           if ((this.hold[s * this.W + (i >>> 5)] >>> (i & 31)) & 1) sHeld++;
@@ -1034,9 +1071,13 @@ class Metrics {
           if (fr !== fr && !(w.online[it.author] && !w.combat[it.author] && slots.length === 1 && slots[0] === aSlot && D - it.t >= settleBase)) continue;
           if (fr >= 0) {
             const arr = earliestArrival(steadyDirIvs, true, aClus, fr, hopSecSteady);
-            let latestArr = 0;
-            for (let c = 0; c < nClus; c++) { if (clusComp[c] === comp && arr[c] > latestArr) latestArr = arr[c]; }
-            if (D - latestArr < settleBase) continue;
+            let latestArr = 0, midRelay = false;
+            for (let c = 0; c < nClus; c++) {
+              if (clusComp[c] !== comp) continue;
+              if (arr[c] > latestArr) latestArr = arr[c];
+              if (c < G && isGuildMidRelay(c, i)) { midRelay = true; break; }
+            }
+            if (midRelay || D - latestArr < settleBase) continue;
           }
           mask[i >>> 5] |= 1 << (i & 31);
         }
