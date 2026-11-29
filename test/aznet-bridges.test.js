@@ -9,6 +9,7 @@ const path = require('node:path');
 
 const harness = require('./harness-env');
 const { lua, lauxlib, lualib, to_luastring } = harness.fengari;
+const { latin1, luaStr, fire } = harness;
 const AZNET_FILES = ['Base.lua', 'Crypto.lua', 'Store.lua', 'Wire.lua', 'Sync.lua'];
 
 function createWorld() {
@@ -32,7 +33,7 @@ function createWorld() {
         if (st !== lua.LUA_OK) { const m = lua.lua_tojsstring(L, -1); lua.lua_pop(L, 1); throw new Error(m); }
         const r = lua.lua_pcall(L, 0, 1, 0);
         if (r !== lua.LUA_OK) { const m = lua.lua_tojsstring(L, -1); lua.lua_pop(L, 1); throw new Error(`[${name}] ${m}`); }
-        const out = lua.lua_type(L, -1) === lua.LUA_TSTRING ? lua.lua_tojsstring(L, -1) : undefined;
+        const out = lua.lua_type(L, -1) === lua.LUA_TSTRING ? latin1(lua.lua_tostring(L, -1)) : undefined;
         lua.lua_pop(L, 1);
         return out;
       };
@@ -42,7 +43,7 @@ function createWorld() {
       // Standard SendAddonMessage: strictly enforces SAME-FACTION barrier on WHISPER (YELL/SAY are refused)!
       lua.lua_pushcfunction(L, (Ls) => {
         const prefix = lua.lua_tojsstring(Ls, 1);
-        const text = lua.lua_tojsstring(Ls, 2);
+        const text = latin1(lua.lua_tostring(Ls, 2));            // raw bytes
         const chatType = lua.lua_tojsstring(Ls, 3);
         const target = lua.lua_isstring(Ls, 4) ? lua.lua_tojsstring(Ls, 4) : '';
         const sender = `${name} ${realm}`;
@@ -51,7 +52,7 @@ function createWorld() {
           if (!node.guild) { lua.lua_pushinteger(Ls, 9); return 1; }
           for (const p of nodes.values()) {
             if (p.online && p.faction === node.faction && p.guild === node.guild) {
-              p.exec(`__fire("CHAT_MSG_ADDON", ${JSON.stringify(prefix)}, ${JSON.stringify(text)}, "GUILD", ${JSON.stringify(sender)})`);
+              fire(p.L, 'CHAT_MSG_ADDON', prefix, text, 'GUILD', sender);
             }
           }
         } else if (chatType === 'YELL' || chatType === 'SAY') {
@@ -65,7 +66,7 @@ function createWorld() {
             lua.lua_pushinteger(Ls, 9);
             return 1;
           }
-          dest.exec(`__fire("CHAT_MSG_ADDON", ${JSON.stringify(prefix)}, ${JSON.stringify(text)}, "WHISPER", ${JSON.stringify(sender)})`);
+          fire(dest.L, 'CHAT_MSG_ADDON', prefix, text, 'WHISPER', sender);
         }
         lua.lua_pushinteger(Ls, 0);
         return 1;
@@ -76,11 +77,11 @@ function createWorld() {
       lua.lua_pushcfunction(L, (Ls) => {
         const targetGid = lua.lua_tointeger(Ls, 1);
         const prefix = lua.lua_tojsstring(Ls, 2);
-        const text = lua.lua_tojsstring(Ls, 3);
-        assert.ok(Buffer.byteLength(text, 'utf8') <= 4078, 'BNet frame within 4078B');
+        const text = latin1(lua.lua_tostring(Ls, 3));            // raw bytes
+        assert.ok(text.length <= 4078, 'BNet frame within 4078B');
         const dest = byBnetId.get(targetGid);
         if (dest && dest.online && bnetLinks.get(name).has(dest.name)) {
-          dest.exec(`__fire("BN_CHAT_MSG_ADDON", ${JSON.stringify(prefix)}, ${JSON.stringify(text)}, "WHISPER", ${node.gameAccountID})`);
+          fire(dest.L, 'BN_CHAT_MSG_ADDON', prefix, text, 'WHISPER', node.gameAccountID);
           lua.lua_pushboolean(Ls, 1);
         } else {
           lua.lua_pushboolean(Ls, 0);
@@ -140,7 +141,7 @@ function createWorld() {
           if v == nil then out[#out + 1] = "null"
           elseif t == "boolean" then out[#out + 1] = tostring(v)
           elseif t == "number" then out[#out + 1] = string.format("%.17g", v)
-          elseif t == "string" then out[#out + 1] = '"' .. v:gsub('[%c"\\\\]', function(c) return string.format("\\\\u%04x", c:byte()) end) .. '"'
+          elseif t == "string" then out[#out + 1] = '"' .. v:gsub('[%c"\\\\\\128-\\255]', function(c) return string.format("\\\\u%04x", c:byte()) end) .. '"'
           elseif t == "table" then
             local n = #v
             local isArr = n > 0 or next(v) == nil
@@ -351,5 +352,5 @@ test('Rulesets: a Battle.net friend on another ruleset is learned as foreign fro
   `);
   assert.ok(line, 'Nina holds her post');
   const cert = nina.exec('return AzNet.Wire.EncodeCert(AzNet.Store.MyCert())');
-  assert.equal(pete.exec(`return tostring((AzNet.Store.IngestCert(AzNet.Wire.DecodeCert(${JSON.stringify(cert)}))))`), 'false', 'cert refused across rulesets');
+  assert.equal(pete.exec(`return tostring((AzNet.Store.IngestCert(AzNet.Wire.DecodeCert(${luaStr(cert)}))))`), 'false', 'cert refused across rulesets');
 });

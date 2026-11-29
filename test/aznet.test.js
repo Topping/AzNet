@@ -7,6 +7,7 @@ const fs = require('node:fs');
 
 const harness = require('./harness-env');
 const { lua, lauxlib, lualib, to_luastring } = harness.fengari;
+const { latin1, luaStr, fire } = harness;
 const AZNET_FILES = ['Base.lua', 'Crypto.lua', 'Store.lua', 'Wire.lua', 'Sync.lua'];
 
 // Virtual multi-node WoW network bus!
@@ -38,7 +39,7 @@ function createMeshBus() {
         const r = lua.lua_pcall(L, 0, 1, 0);
         if (r !== lua.LUA_OK) { const m = lua.lua_tojsstring(L, -1); lua.lua_pop(L, 1); throw new Error(`[${name}] runtime: ${m}`); }
         let out;
-        if (lua.lua_type(L, -1) === lua.LUA_TSTRING) out = lua.lua_tojsstring(L, -1);
+        if (lua.lua_type(L, -1) === lua.LUA_TSTRING) out = latin1(lua.lua_tostring(L, -1));   // raw bytes
         lua.lua_pop(L, 1);
         return out;
       };
@@ -48,17 +49,18 @@ function createMeshBus() {
       // Install JS bridge for SendAddonMessage so packets route across virtual WoW players!
       lua.lua_pushcfunction(L, (Lstate) => {
         const prefix = lua.lua_tojsstring(Lstate, 1);
-        const text = lua.lua_tojsstring(Lstate, 2);
+        const text = latin1(lua.lua_tostring(Lstate, 2));        // raw bytes, one char per byte
         const chatType = lua.lua_tojsstring(Lstate, 3);
         const target = lua.lua_isstring(Lstate, 4) ? lua.lua_tojsstring(Lstate, 4) : '';
         wireLog.push({ from: `${name} ${node.realm}`, prefix, text, chatType, target });
 
         // Enforce real WoW wire invariants on EVERY transmitted packet!
-        if (Buffer.byteLength(text, 'utf8') > 255) {
-          throw new Error(`Frame > 255 bytes (${Buffer.byteLength(text, 'utf8')}B): ${text.slice(0, 40)}`);
+        if (text.length > 255) {
+          throw new Error(`Frame > 255 bytes (${text.length}B): ${text.slice(0, 40)}`);
         }
-        if (text.includes('\0') || text.includes('|')) {
-          throw new Error(`Unsafe byte (NUL or pipe) on wire: ${JSON.stringify(text)}`);
+        // Addon messages carry bytes 1-255 (checked in WoW Forever); only NUL is unsafe.
+        if (text.includes('\0')) {
+          throw new Error(`Unsafe byte (NUL) on wire: ${JSON.stringify(text)}`);
         }
 
         if (!node.online) {
@@ -110,7 +112,7 @@ function createMeshBus() {
           if v == nil then out[#out + 1] = "null"
           elseif t == "boolean" then out[#out + 1] = tostring(v)
           elseif t == "number" then out[#out + 1] = string.format("%.17g", v)
-          elseif t == "string" then out[#out + 1] = '"' .. v:gsub('[%c"\\\\]', function(c) return string.format("\\\\u%04x", c:byte()) end) .. '"'
+          elseif t == "string" then out[#out + 1] = '"' .. v:gsub('[%c"\\\\\\128-\\255]', function(c) return string.format("\\\\u%04x", c:byte()) end) .. '"'
           elseif t == "table" then
             local n = #v
             local isArr = n > 0 or next(v) == nil
@@ -183,7 +185,7 @@ function createMeshBus() {
       exec(`__fire("PLAYER_LOGIN")`);
 
       node.deliverAddon = (prefix, text, chan, sender) => {
-        exec(`__fire("CHAT_MSG_ADDON", ${JSON.stringify(prefix)}, ${JSON.stringify(text)}, ${JSON.stringify(chan)}, ${JSON.stringify(sender)})`);
+        fire(L, 'CHAT_MSG_ADDON', prefix, text, chan, sender);
       };
       node.deliverSystem = (msg) => {
         exec(`__deliverSys(${JSON.stringify(msg)})`);
@@ -599,7 +601,7 @@ test('7. Quota accounting and negative cache: votes do not use up the quota; ref
     end)()`);
     for (const line of lines) {
       bob.exec(`
-        local line = ${JSON.stringify(line)}
+        local line = ${luaStr(line)}
         if line:sub(1, 1) == "K" then AzNet.Store.IngestCert(AzNet.Wire.DecodeCert(line), "Relay Forever")
         else AzNet.Store.IngestEnvelope(AzNet.Wire.DecodeEnvelope(line), "Relay Forever") end
       `);
@@ -629,7 +631,7 @@ test('7. Quota accounting and negative cache: votes do not use up the quota; ref
   end)()`).filter(x => !bobIds.has(x.id));
   assert.equal(refused.length, 3);
   for (const x of refused) {
-    bob.exec(`AzNet.Store.IngestEnvelope(AzNet.Wire.DecodeEnvelope(${JSON.stringify(x.line)}), "Relay Forever")`);
+    bob.exec(`AzNet.Store.IngestEnvelope(AzNet.Wire.DecodeEnvelope(${luaStr(x.line)}), "Relay Forever")`);
   }
   const after = bob.json(`{ quota = AzNet.Store.stats.rejectedQuota, cached = AzNet.Store.stats.rejectedCached }`);
   assert.equal(after.quota, 3, 'no second quota evaluation');
@@ -851,8 +853,8 @@ test('11. Sharded Bloom summaries: large stores (>180 items) partition into <idx
   assert.equal(seeded.bits, 2, '520 items select 2 shard bits (4 shards of ~130 items, < 180/shard)');
 
   // Seed Bob with all 26 certs + the first 500 envelopes (20 posts + 480 votes).
-  const luaCerts = seeded.certs.map(s => JSON.stringify(s)).join(',');
-  const luaEnvs = seeded.envs.slice(0, 500).map(s => JSON.stringify(s)).join(',');
+  const luaCerts = seeded.certs.map(s => luaStr(s)).join(',');
+  const luaEnvs = seeded.envs.slice(0, 500).map(s => luaStr(s)).join(',');
   bob.exec(`
     local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
     C.VerifyPoW = function() return true end
@@ -868,7 +870,7 @@ test('11. Sharded Bloom summaries: large stores (>180 items) partition into <idx
   const parts = summaryLine.split('\t');
   assert.match(parts[3], /^[0-3]\.2$/, 'summary advertises a 2-bit shard');
   const setBits = bob.json(`(function()
-    local bf = AzNet.Crypto.BloomDecode(${JSON.stringify(parts[4])})
+    local bf = AzNet.Crypto.BloomDecode(AzNet.Wire.BloomFromWire(${luaStr(parts[4])}))
     local ones = 0
     for i = 1, 128 do
       local b = bf.bytes[i]
@@ -1028,4 +1030,36 @@ test('14. Wire packing: small payloads for one destination share an M frame and 
   const got = bob.json(`__got`);
   assert.deepEqual(got.sort(), ['X\tone', 'X\ttwo:with:colons', 'X\t' + 'z'.repeat(120)].sort(), 'every part delivered intact');
   assert.equal(alice.json(`AzNet.Wire.QueueDepth()`), 0, 'all three entries left the queue');
+});
+
+test('15. Binary-safe fields: every byte value survives Wire.Esc / Unesc, and a frame never carries NUL or TAB inside a field', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: 'G' });
+  const r = alice.json(`(function()
+    local W = AzNet.Wire
+    local t = {}
+    for b = 0, 255 do t[#t + 1] = string.char(b) end
+    local all = table.concat(t)
+    local enc = W.Esc(all)
+    local zeros = W.Esc(string.rep(string.char(0), 64))
+    local env = { kind = "V", author = "Alice Forever", kid = AzNet.Identity().kid, ts = 1700000000, pow = "A",
+      sig = string.rep("A", 42) .. "Q", wire = "P_target\t1" }
+    local back = W.DecodeEnvelope(W.EncodeEnvelope(env))
+    return {
+      roundTrip = W.Unesc(enc) == all,
+      encHasNul = enc:find(string.char(0), 1, true) ~= nil,
+      encHasTab = enc:find("\t", 1, true) ~= nil,
+      encLen = #enc,
+      zerosLen = #zeros,
+      envKid = back and back.kid == env.kid, envSig = back and back.sig == env.sig, envWire = back and back.wire == env.wire,
+      badLen = W.B64FromWire(W.Esc("12345"), 6) == nil,
+    }
+  end)()`);
+  assert.equal(r.roundTrip, true, 'all 256 byte values round-trip');
+  assert.equal(r.encHasNul, false, 'no NUL in an escaped field');
+  assert.equal(r.encHasTab, false, 'no TAB in an escaped field');
+  assert.equal(r.encLen, 259, '256 bytes + 3 escapes');
+  assert.equal(r.zerosLen, 64, 'zero bytes (sparse Bloom filters) cost one byte each');
+  assert.ok(r.envKid && r.envSig && r.envWire, 'an envelope round-trips through the raw-field codec');
+  assert.equal(r.badLen, true, 'a raw field of the wrong length is refused');
 });

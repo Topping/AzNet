@@ -4,8 +4,9 @@
 --
 --  Constraints honored:
 --    * Max 255 bytes per SendAddonMessage payload (`AzNet1` prefix).
---    * Tab-delimited printable ASCII: ZERO NUL bytes, ZERO raw `|` pipe chars
---      (so WoW never rejects invalid chat escape sequences).
+--    * Tab-delimited frames. Addon messages on GUILD and Battle.net carry every byte 1-255 unchanged (checked in
+--      WoW Forever), so high-entropy fields (signatures, keys, key ids, digests, Bloom bits) travel as raw bytes
+--      with NUL, TAB and the escape byte \1 escaped (W.Esc): about 25% smaller than Base64. ZERO NUL bytes.
 --    * Fixed outbound budget, independent of how many peers run AzNet: one byte
 --      bucket (140 B/s, 600 B burst, counting ChatThrottleLib's 40 B per
 --      message, so no second ever exceeds 800 B), message buckets for broadcast
@@ -21,7 +22,7 @@ local A = AzNet
 local W = {}
 A.Wire = W
 
-local sub, find, format = string.sub, string.find, string.format
+local sub, find, format, gsub, byte, char = string.sub, string.find, string.format, string.gsub, string.byte, string.char
 local floor, min, max = math.floor, math.min, math.max
 local concat, remove = table.concat, table.remove
 
@@ -66,33 +67,107 @@ local reassembly = {}        -- sender..":"..msgId -> { tot, got, parts, at }
 local msgSeq = 0
 
 -------------------------------------------------------------------------------
---  Envelope <-> Wire Serialization
+--  Binary-safe fields
+--    Every byte is sent with its top bit flipped (b XOR 0x80), so the zero bytes that dominate sparse Bloom
+--    filters and small digests go out as one byte. Three results are escaped (\1 is the escape byte): NUL -> \1\2,
+--    \1 -> \1\3, TAB -> \1\4, which costs 3/256 on random data. A field never contains NUL or TAB, so frames stay
+--    tab-separated. Inside the addon these values stay Base64 / hex strings; only the wire form is raw.
 -------------------------------------------------------------------------------
+local NUL = string.char(0)
+local ESC_IN = { ["\2"] = NUL, ["\3"] = "\1", ["\4"] = "\t" }
+local MAP_OUT, MAP_IN = {}, {}
+for b = 0, 255 do
+    local x = (b + 128) % 256
+    local o = char(x)
+    if x == 0 then o = "\1\2" elseif x == 1 then o = "\1\3" elseif x == 9 then o = "\1\4" end
+    MAP_OUT[char(b)] = o
+    MAP_IN[char(x)] = char(b)
+end
+
+function W.Esc(raw)
+    return (gsub(raw, ".", MAP_OUT))
+end
+
+function W.Unesc(s)
+    if find(s, "\1", 1, true) then s = gsub(s, "\1(.)", ESC_IN) end
+    return (gsub(s, ".", MAP_IN))
+end
+
+-- Base64 text <-> raw wire field; FromWire returns nil unless the raw value has exactly nbytes bytes.
+function W.B64ToWire(b64)
+    return W.Esc(A.B64Decode(b64) or "")
+end
+
+function W.B64FromWire(f, nbytes)
+    if type(f) ~= "string" then return nil end
+    local raw = W.Unesc(f)
+    if nbytes and #raw ~= nbytes then return nil end
+    return A.B64Encode(raw)
+end
+
+-- Store digest: 16 hex digits <-> 8 raw bytes
+function W.HexToWire(hex)
+    local t = {}
+    for i = 1, #hex - 1, 2 do t[#t + 1] = char(tonumber(sub(hex, i, i + 1), 16) or 0) end
+    return W.Esc(concat(t))
+end
+
+function W.HexFromWire(f, nbytes)
+    if type(f) ~= "string" then return nil end
+    local raw = W.Unesc(f)
+    if nbytes and #raw ~= nbytes then return nil end
+    local t = {}
+    for i = 1, #raw do t[i] = format("%02x", byte(raw, i)) end
+    return concat(t)
+end
+
+-- Crypto.BloomEncode text ("salt:<Base64 of 128 bytes>") <-> wire ("salt:<128 raw bytes>")
+function W.BloomToWire(enc)
+    local salt, b64 = string.match(enc or "", "^([%w_%-]+):([%w_%-]+)$")
+    if not salt then return enc end
+    return salt .. ":" .. W.B64ToWire(b64)
+end
+
+function W.BloomFromWire(f)
+    local salt, raw = string.match(f or "", "^([%w_%-]+):(.+)$")
+    if not salt then return nil end
+    local b64 = W.B64FromWire(raw, 128)
+    return b64 and (salt .. ":" .. b64) or nil
+end
+
+-------------------------------------------------------------------------------
+--  Envelope <-> Wire Serialization
+--    kid 6 raw bytes, pub 24, sig 32 (Base64 inside the addon: 8, 32 and 43 characters)
+-------------------------------------------------------------------------------
+W.KID_BYTES, W.PUB_BYTES, W.SIG_BYTES = 6, 24, 32
+
 function W.EncodeCert(c)
     -- K \t author \t kid \t ts64 \t pub \t sig
-    return concat({ "K", c.author, c.kid, A.EncodeInt(c.ts), c.pub, c.sig }, "\t")
+    return concat({ "K", c.author, W.B64ToWire(c.kid), A.EncodeInt(c.ts), W.B64ToWire(c.pub), W.B64ToWire(c.sig) }, "\t")
 end
 
 function W.DecodeCert(line)
-    local author, kid, ts64, pub, sig = string.match(line, "^K\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)$")
+    local author, kidF, ts64, pubF, sigF = string.match(line, "^K\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)$")
     local ts = A.DecodeInt(ts64)
     if ts then ts = floor(ts) end   -- an integer on Lua 5.3+ too, so ids built from it match (tostring)
+    local kid, pub, sig = W.B64FromWire(kidF, W.KID_BYTES), W.B64FromWire(pubF, W.PUB_BYTES), W.B64FromWire(sigF, W.SIG_BYTES)
     if not (author and kid and ts and pub and sig) then return nil end
     return { author = author, kid = kid, ts = ts, pub = pub, sig = sig }
 end
 
 function W.EncodeEnvelope(e)
     -- E \t kind \t author \t kid \t ts64 \t pow \t sig \t wire
-    return concat({ "E", e.kind, e.author, e.kid, A.EncodeInt(e.ts), e.pow or "A", e.sig, e.wire }, "\t")
+    return concat({ "E", e.kind, e.author, W.B64ToWire(e.kid), A.EncodeInt(e.ts), e.pow or "A", W.B64ToWire(e.sig), e.wire }, "\t")
 end
 
 function W.DecodeEnvelope(line)
-    local kind, author, kid, ts64, pow, sig, wire =
+    local kind, author, kidF, ts64, pow, sigF, wire =
         string.match(line, "^E\t([PRVD])\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t(.*)$")
     -- DecodeInt accumulates in a float; floor it so MakeEnvId(..., env.ts, ...) hashes "1234", not "1234.0"
     -- (Lua 5.1 prints both alike; 5.3+ does not, and the echo / guild-relay cancels then never match)
     local ts = A.DecodeInt(ts64)
     if ts then ts = floor(ts) end
+    local kid, sig = W.B64FromWire(kidF, W.KID_BYTES), W.B64FromWire(sigF, W.SIG_BYTES)
     if not (kind and author and kid and ts and pow and sig and wire) then return nil end
     return { kind = kind, author = author, kid = kid, ts = ts, pow = pow, sig = sig, wire = wire }
 end

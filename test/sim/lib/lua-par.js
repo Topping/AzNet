@@ -28,7 +28,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { CH_NAMES } = require('./world');
 const { CLS, REPLAY_OPS: O } = require('./metrics');
-const { LuaEngine, CHAN_BY_NAME } = require('./engine-lua');
+const { LuaEngine, CHAN_BY_NAME, luaLit } = require('./engine-lua');
 
 const CLASS_D = 0, CLASS_T = 1, CLASS_A = 2;   // delivery < tick < world advance (next step's batch order)
 const SPAN = 2 ** 44;                            // causes per class (delivery cause = rank * 65536 + recipient)
@@ -330,7 +330,7 @@ class PartLuaEngine extends LuaEngine {
         vm.exec('__net(true)');
         const created = this.created;
         this.created = null;
-        if (item >= 0) [kline, eline] = vm.exec(`return __lines(${JSON.stringify(this.itemId[item])})`).split('\n');
+        if (item >= 0) [kline, eline] = vm.exec(`return __lines(${JSON.stringify(this.itemId[item])})`).split('\0');
         this.m.pub(item, it.kind, 0, 0);
         this.sync.write({ c: created, item, k: kline, e: eline });
       } else {
@@ -342,7 +342,7 @@ class PartLuaEngine extends LuaEngine {
       if (item < 0) continue;
       it.item = item;
       this._rememberLine(item, eline);
-      const k = JSON.stringify(kline), e = JSON.stringify(eline);
+      const k = luaLit(kline), e = luaLit(eline);
       for (const p of targets) {
         if (p === author) continue;
         this._activate();

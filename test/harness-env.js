@@ -42,6 +42,35 @@ function resolveWowMock() {
 const { mod: fengari, from: FENGARI_DIR } = loadFengari();
 const WOW_MOCK_PATH = resolveWowMock();
 
+// Frames carry raw bytes (Wire.Esc). Tests hold them as latin1 strings: one character per byte.
+const latin1 = (u8) => Buffer.from(u8).toString('latin1');
+const bytesOf = (s) => (typeof s === 'string' ? Buffer.from(s, 'latin1') : s);
+
+// A latin1 string as a Lua string literal: decimal escapes for anything outside printable ASCII.
+function luaStr(s) {
+  let o = '"';
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    o += (c >= 32 && c < 127 && c !== 34 && c !== 92) ? s[i] : '\\' + String(c).padStart(3, '0');
+  }
+  return o + '"';
+}
+
+// Calls the global __fire(event, ...) in state L; string arguments are latin1 (raw bytes), numbers integers.
+function fire(L, event, ...args) {
+  const { lua, to_luastring } = fengari;
+  lua.lua_getglobal(L, to_luastring('__fire'));
+  lua.lua_pushstring(L, to_luastring(event));
+  for (const a of args) {
+    if (typeof a === 'number') lua.lua_pushinteger(L, a);
+    else lua.lua_pushstring(L, bytesOf(a));
+  }
+  if (lua.lua_pcall(L, 1 + args.length, 0, 0) !== lua.LUA_OK) {
+    const m = lua.lua_tojsstring(L, -1); lua.lua_pop(L, 1);
+    throw new Error('__fire ' + event + ': ' + m);
+  }
+}
+
 function readAddonFile(name) {
   return fs.readFileSync(path.join(ADDON_DIR, name), 'utf8');
 }
@@ -50,6 +79,6 @@ module.exports = {
   REPO_DIR, ADDON_DIR, TRANSIT_DIR, AZNET_FILES,
   fengari, FENGARI_DIR, WOW_MOCK_PATH,
   TEST_SEED: Number(process.env.AZNET_TEST_SEED || 2),
-  readAddonFile,
+  readAddonFile, latin1, bytesOf, luaStr, fire,
   readWowMock: () => fs.readFileSync(WOW_MOCK_PATH, 'utf8'),
 };

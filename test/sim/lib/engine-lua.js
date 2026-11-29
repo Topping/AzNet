@@ -19,6 +19,17 @@ const { createFengariRuntime, FAST_CRYPTO, CRYPTO_HOST_FNS } = require('./lua-ho
 
 const REPO_ROOT = process.env.AZNET_ADDON_DIR ? path.resolve(process.env.AZNET_ADDON_DIR) : path.join(__dirname, '..', '..', '..');
 
+// Frames carry raw bytes (Wire.Esc); JS holds them as latin1 strings. luaLit makes a Lua string literal of one
+// (decimal escapes), so a frame can be embedded in exec'd code; NUL never occurs in a frame and separates two.
+function luaLit(s) {
+  let o = '"';
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    o += (c >= 32 && c < 127 && c !== 34 && c !== 92) ? s[i] : '\\' + String(c).padStart(3, '0');
+  }
+  return o + '"';
+}
+
 const CHAN_BY_NAME = { GUILD: CH.GUILD, PARTY: CH.PARTY, RAID: CH.RAID, YELL: CH.YELL, WHISPER: CH.WHISPER, BNET: CH.BNET };
 
 const SHIM = `
@@ -164,7 +175,7 @@ end
 function __digest() return (A.Store.Digest()) end
 function __lines(id)
   local env = A.Store.RawEnvelope(id)
-  return A.Wire.EncodeCert(A.Store.MyCert()) .. "\\n" .. A.Wire.EncodeEnvelope(env)
+  return A.Wire.EncodeCert(A.Store.MyCert()) .. "\\0" .. A.Wire.EncodeEnvelope(env)
 end
 function __seed(kline, eline)
   A.Store.IngestCert(A.Wire.DecodeCert(kline), nil)
@@ -532,9 +543,9 @@ class LuaEngine {
       vm.exec('__net(true)');
       if (item < 0) continue;
       it.item = item;
-      const lines = vm.exec(`return __lines(${JSON.stringify(this.itemId[item])})`).split('\n');
+      const lines = vm.exec(`return __lines(${JSON.stringify(this.itemId[item])})`).split('\0');
       this._rememberLine(item, lines[1]);
-      const k = JSON.stringify(lines[0]), e = JSON.stringify(lines[1]);
+      const k = luaLit(lines[0]), e = luaLit(lines[1]);
       for (const p of targets) if (p !== author) this._vm(p).exec(`__seed(${k}, ${e})`);
     }
     this.seeding = false;
@@ -627,4 +638,4 @@ class LuaEngine {
   }
 }
 
-module.exports = { LuaEngine, REPO_ROOT, CHAN_BY_NAME };
+module.exports = { LuaEngine, REPO_ROOT, CHAN_BY_NAME, luaLit };

@@ -5,20 +5,20 @@
   "seed": 1
  },
  "sizes": {
-  "B": 73,
-  "S": 204,
+  "B": 55,
+  "S": 158,
   "W": 20,
-  "K_base": 95,
-  "V_base": 81,
-  "P_base": 87,
-  "P_ratio": 0.763,
-  "R_base": 103,
-  "R_ratio": 0.732,
+  "K_base": 75,
+  "V_base": 69,
+  "P_base": 76,
+  "P_ratio": 0.756,
+  "R_base": 93,
+  "R_ratio": 0.708,
   "chunkHeader": 10
  },
  "samples": {
   "P": 14,
-  "R": 18,
+  "R": 19,
   "meanNameLen": 11.2
  }
 }

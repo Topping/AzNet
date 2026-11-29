@@ -493,7 +493,9 @@ function Y.MakeBeacon()
     local id = Store.EnsureIdentity()
     local digest, count, maxTs = Store.Digest()
     -- version and scope tag share one field: "1N3" = protocol 1, Normal ruleset, region 3
-    return concat({ "B", tostring(A.VERSION) .. A.ScopeTag(), id.kid, digest, tostring(count), A.EncodeInt(maxTs), id.pub }, "\t")
+    -- kid, digest and pub travel raw (Wire.Esc)
+    return concat({ "B", tostring(A.VERSION) .. A.ScopeTag(), Wire.B64ToWire(id.kid), Wire.HexToWire(digest), tostring(count),
+        A.EncodeInt(maxTs), Wire.B64ToWire(id.pub) }, "\t")
 end
 
 local function activeGroupChannel()
@@ -602,7 +604,8 @@ function Y.MakeSummary(kind, shardIdx, shardBits, addressee)
     local idxShard = floor((shardIdx or 0) % mod)
     local bf = Store.BuildBloom(salt, idxShard, bits)
     local digest = Store.Digest()
-    local line = concat({ "S", kind == "A" and "A" or "Q", digest, format("%d.%d", idxShard, bits), Crypto.BloomEncode(bf) }, "\t")
+    local line = concat({ "S", kind == "A" and "A" or "Q", Wire.HexToWire(digest), format("%d.%d", idxShard, bits),
+        Wire.BloomToWire(Crypto.BloomEncode(bf)) }, "\t")
     if addressee then line = line .. "\t" .. addressee end
     return line, idxShard, bits
 end
@@ -905,9 +908,11 @@ local function handlePayload(line, chan, sender)
     local crowd = noteChanCrowd(chan, sender, mNow)
 
     if tag == "B\t" then
-        local verS, scope, kid, digest, cntS, maxTs64, pub =
-            string.match(line, "^B\t(%d+)(%u%d)\t([%w_%-]+)\t([%x]+)\t(%d+)\t([%w_%-]+)\t([%w_%-]+)$")
-        if not kid or not digest then return end
+        local verS, scope, kidF, digestF, cntS, maxTs64, pubF =
+            string.match(line, "^B\t(%d+)(%u%d)\t([^\t]+)\t([^\t]+)\t(%d+)\t([%w_%-]+)\t([^\t]+)$")
+        local kid, digest = Wire.B64FromWire(kidF, Wire.KID_BYTES), Wire.HexFromWire(digestF, 8)
+        local pub = Wire.B64FromWire(pubF, Wire.PUB_BYTES)
+        if not kid or not digest or not pub then return end
         if scope ~= A.ScopeTag() then noteForeignBeacon(chan, sender, mNow); return end
         local peerCount = tonumber(cntS) or 0
         -- The chat server authenticates `sender`: pin the key it announces (upgrades a held cert to DIRECT,
@@ -980,8 +985,9 @@ local function handlePayload(line, chan, sender)
     end
 
     if tag == "S\t" then
-        local sKind, peerDigest, shard, bfEnc, addr = string.match(line, "^S\t([QA])\t(%x+)\t(%d+%.%d+)\t([^\t]+)\t?([^\t]*)$")
-        if not sKind then return end
+        local sKind, digestF, shard, bfF, addr = string.match(line, "^S\t([QA])\t([^\t]+)\t(%d+%.%d+)\t([^\t]+)\t?([^\t]*)$")
+        local peerDigest, bfEnc = Wire.HexFromWire(digestF, 8), Wire.BloomFromWire(bfF)
+        if not sKind or not peerDigest or not bfEnc then return end
         local viaGuild = (chan == "GUILD")
         if chan ~= "WHISPER" and chan ~= "BNET" then
             -- On a broadcast channel only the addressee answers (and only GUILD is used for this).
