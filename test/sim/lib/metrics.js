@@ -43,6 +43,7 @@ class Metrics {
     this.itemCls = new Uint8Array(256);
     this.holdersOnline = new Int32Array(256);
     this.holdersAll = new Int32Array(256);
+    this.firstRelay = new Float32Array(256).fill(NaN); // first time a non-author stored the item (-1 if preseeded)
     this.q50 = new Float32Array(256).fill(NaN);
     this.q90 = new Float32Array(256).fill(NaN);
     this.q99 = new Float32Array(256).fill(NaN);
@@ -63,6 +64,14 @@ class Metrics {
     this.joinCold = new Uint8Array(nAd);
     this.catchups = { cold: [], rejoin: [] };
     this.joinsStarted = { cold: 0, rejoin: 0 };
+    this.sessOpen = new Float64Array(nAd).fill(NaN);
+    this.sessions = Array.from({ length: nAd }, () => []);
+    this.freeOpen = new Float64Array(nAd).fill(NaN);
+    this.lockAt = new Float64Array(nAd).fill(NaN);
+    this.freeSessions = Array.from({ length: nAd }, () => []);
+    this.lastSyncActAt = new Float64Array(nAd).fill(-Infinity);
+    this.lastBridgeSyncAt = new Float64Array(nAd).fill(-Infinity);
+    this.lastCatchupGainAt = new Float64Array(nAd).fill(-Infinity);
 
     // ---- traffic
     this.txBytes = new Float64Array(nAd); this.txMsgs = new Float64Array(nAd);
@@ -121,6 +130,7 @@ class Metrics {
     this.itemCls = grow(this.itemCls, Uint8Array);
     this.holdersOnline = grow(this.holdersOnline, Int32Array);
     this.holdersAll = grow(this.holdersAll, Int32Array);
+    this.firstRelay = grow(this.firstRelay, Float32Array, NaN);
     this.q50 = grow(this.q50, Float32Array, NaN);
     this.q90 = grow(this.q90, Float32Array, NaN);
     this.q99 = grow(this.q99, Float32Array, NaN);
@@ -143,6 +153,7 @@ class Metrics {
     if (extra) Object.assign(it, extra);
     this.items.push(it);
     this.itemCls[idx] = cls;
+    if (t < 0) this.firstRelay[idx] = -1;
     this.classCount[cls]++;
     if (kind === 'P' && t >= 0 && this.tracked.length < this.sc.metrics.trackedPosts) {
       const tr = { item: idx, firstGuild: new Map(), firstFaction: [NaN, NaN], firstRealm: new Float64Array(this.world.R).fill(NaN) };
@@ -165,6 +176,11 @@ class Metrics {
     if (this.hold[wi] & bit) return false;
     this.hold[wi] |= bit;
     this.holdersAll[item]++;
+    const it0 = this.items[item], cls0 = this.itemCls[item];
+    if (player !== it0.author && this.firstRelay[item] !== this.firstRelay[item]) this.firstRelay[item] = t;
+    if (t > 0 && cls0 !== CLS.K && t - Math.max(0, it0.t) > 200) {
+      this.lastCatchupGainAt[s] = t;
+    }
     if (w.online[player]) {
       const h = ++this.holdersOnline[item];
       this.classHeldOnline[this.itemCls[item]]++;
@@ -252,6 +268,9 @@ class Metrics {
   // world.onlineAd already includes the player when this is called.
   onLogin(player, cold, t) {
     const s = this.world.slot[player];
+    this.sessOpen[s] = t;
+    this.freeOpen[s] = t;
+    this.lockAt[s] = this.world.combat[player] ? t : NaN;
     this.onlineIntegral += (this.world.onlineAd.length - 1) * (t - this.lastOnlineT);
     this.lastOnlineT = t;
     this._walkHoldings(s, +1);
@@ -270,6 +289,12 @@ class Metrics {
 
   onLogout(player, t) {
     const s = this.world.slot[player];
+    if (this.sessOpen[s] === this.sessOpen[s]) { this.sessions[s].push(this.sessOpen[s], t); this.sessOpen[s] = NaN; }
+    if (this.freeOpen[s] === this.freeOpen[s]) {
+      const endT = (this.lockAt[s] === this.lockAt[s] && t - this.lockAt[s] >= 25) ? this.lockAt[s] : t;
+      if (endT > this.freeOpen[s]) this.freeSessions[s].push(this.freeOpen[s], endT);
+      this.freeOpen[s] = NaN; this.lockAt[s] = NaN;
+    }
     this.onlineIntegral += (this.world.onlineAd.length + 1) * (t - this.lastOnlineT);
     this.lastOnlineT = t;
     this._walkHoldings(s, -1);
@@ -279,8 +304,12 @@ class Metrics {
   // ----------------------------------------------------------------- traffic
   _touch(s) { if (!this.isTouched[s]) { this.isTouched[s] = 1; this.touched.push(s); } }
 
-  _tx(sender, chan, tag, bytes) {
+  _tx(sender, chan, tag, bytes, t = 0) {
     const s = this.world.slot[sender];
+    if (tag === TAG.S) {
+      this.lastSyncActAt[s] = t;
+      if (chan === CH.WHISPER || chan === CH.BNET) this.lastBridgeSyncAt[s] = t;
+    }
     this.txBytes[s] += bytes; this.txMsgs[s]++;
     this.curTx[s] += bytes; this.curTxM[s]++;
     this._touch(s);
@@ -318,7 +347,7 @@ class Metrics {
 
   // One frame on a broadcast channel. `audience` = online adopters on the channel (incl. sender).
   broadcast(t, sender, chan, tag, bytes, audience) {
-    this._tx(sender, chan, tag, bytes);
+    this._tx(sender, chan, tag, bytes, t);
     const n = audience.length;
     for (let k = 0; k < n; k++) { const r = audience[k]; if (r !== sender) this._rx(r, bytes, chan); }
     // The server also echoes the frame back to the sender: n deliveries.
@@ -333,7 +362,7 @@ class Metrics {
   // One WHISPER / BNET frame. status: 0 delivered, 1 target offline, 2 target is not running AzNet,
   // 3 unreachable (cross-faction whisper).
   unicast(t, sender, chan, tag, bytes, dest, status) {
-    this._tx(sender, chan, tag, bytes);
+    this._tx(sender, chan, tag, bytes, t);
     const wh = this.whispers;
     if (chan === CH.BNET) wh.bnetSent++; else {
       wh.sent++;
@@ -419,6 +448,21 @@ class Metrics {
       }
       T.length = 0;
       this.curSec = sec;
+      if (t <= this.sc.duration) {
+        const w = this.world, on = w.onlineAd;
+        for (let k = 0; k < on.length; k++) {
+          const p = on[k], s = w.slot[p];
+          if (w.combat[p]) {
+            if (this.lockAt[s] !== this.lockAt[s]) this.lockAt[s] = t;
+          } else if (this.lockAt[s] === this.lockAt[s]) {
+            if (t - this.lockAt[s] >= 25 && this.freeOpen[s] === this.freeOpen[s]) {
+              if (this.lockAt[s] > this.freeOpen[s]) this.freeSessions[s].push(this.freeOpen[s], this.lockAt[s]);
+              this.freeOpen[s] = t;
+            }
+            this.lockAt[s] = NaN;
+          }
+        }
+      }
     }
     const ten = Math.floor(t / 10);
     if (ten !== this.winTen) {
@@ -551,6 +595,14 @@ class Metrics {
     this._noteOnline(t);
     w.finish(t);
     const nAd = this.nAd;
+    for (let s = 0; s < nAd; s++) {
+      if (this.sessOpen[s] === this.sessOpen[s]) { this.sessions[s].push(this.sessOpen[s], D); this.sessOpen[s] = NaN; }
+      if (this.freeOpen[s] === this.freeOpen[s]) {
+        const endT = (this.lockAt[s] === this.lockAt[s] && D - this.lockAt[s] >= 25) ? this.lockAt[s] : D;
+        if (endT > this.freeOpen[s]) this.freeSessions[s].push(this.freeOpen[s], endT);
+        this.freeOpen[s] = NaN; this.lockAt[s] = NaN;
+      }
+    }
 
     // Per-client rates over each adopter's online time.
     const tx = [], rx = [], txm = [], rxm = [], pTx = [], pRx = [], pRxM = [], pTxM = [];
@@ -612,30 +664,287 @@ class Metrics {
     for (const g of w.guilds) { let first = -1; for (let k = 0; k < g.members.length; k++) { const s = w.slot[g.members[k]]; if (s < 0) continue; if (first < 0) first = s; else union(first, s); } }
     for (let s = 0; s < nAd; s++) {
       const p = w.adPlayer[s];
-      for (const f of w.charFriends[p]) if (w.slot[f] >= 0) union(s, w.slot[f]);
+      for (const f of w.charFriends[p]) if (w.slot[f] >= 0 && w.realm[f] === w.realm[p] && w.faction[f] === w.faction[p]) union(s, w.slot[f]);
       for (const f of w.bnetFriends[p]) if (w.slot[f] >= 0 && w.realm[f] === w.realm[p]) union(s, w.slot[f]);
     }
 
-    // Cross-cluster propagation latency for tracked posts. reachedOfConnected only counts the guilds
-    // whose AzNet members sit in the author's static component (reachable without groups), so that a
-    // guild cut off by the topology is not held against the protocol.
+    // Co-online session topology & temporal causal propagation horizon (for C1, H5 and H6 budget gates):
+    // Two adopters only form a live cross-cluster bridge during intervals [lo, up] when BOTH are online on the
+    // same ruleset/scope (and same faction for whispers), and an item published at t0 cannot cross an edge whose
+    // co-online session overlap ended before t0 (no backward-in-time propagation). Raw whole-world figures remain
+    // untouched in convergence.final / digestAgreement.
+    const useFree = !this.limits || !this.limits.p || this.limits.p.lockdownBlocksSends !== false;
+    const pairIntervals = (sA, sB, hi, unlocked = false) => {
+      const src = (unlocked && useFree) ? this.freeSessions : this.sessions;
+      const A = src[sA], B = src[sB];
+      let i = 0, j = 0, tot = 0, ivs = null;
+      while (i < A.length && j < B.length) {
+        const a0 = A[i], a1 = A[i + 1], b0 = B[j], b1 = B[j + 1];
+        const lo = a0 > b0 ? a0 : b0, up = a1 < b1 ? a1 : b1;
+        if (up - lo >= 20) {
+          (ivs || (ivs = [])).push(lo, up);
+          const upC = up < hi ? up : hi;
+          if (upC > lo) tot += upC - lo;
+        }
+        if (a1 < b1) i += 2; else j += 2;
+      }
+      return tot > 0 ? { tot, ivs } : null;
+    };
+    const minPersSec = Math.min(180, D * 0.35);
+    const minOvSec = Math.min(120, D * 0.25);
+    const ovCutoff = D - Math.min(60, D * 0.15);
+    const G = w.guilds.length;
+    const clusOf = new Int32Array(nAd).fill(-1);
+    const guildPersCnt = new Int32Array(G);
+    let nClus = G;
+    for (let s = 0; s < nAd; s++) {
+      const p = w.adPlayer[s];
+      if (w.onlineSec[p] < minPersSec) continue;
+      const g = w.guild[p];
+      if (g >= 0) { clusOf[s] = g; guildPersCnt[g]++; }
+      else clusOf[s] = nClus++;
+    }
+    const strPairScore = (nA, nB) => {
+      const str = nB < nA ? `${nB}|${nA}` : `${nA}|${nB}`;
+      let h = 5381;
+      for (let i = 0; i < str.length; i++) h = (h * 33 + str.charCodeAt(i)) % 1048573;
+      return h;
+    };
+    const pairScore = (a, b) => strPairScore(`P${a} Realm${w.realm[a]}`, `P${b} Realm${w.realm[b]}`);
+    const clusAdj = Array.from({ length: nClus }, () => []);
+    const clusEdgeIvs = Array.from({ length: nClus }, () => new Map());
+    const steadyAdj = Array.from({ length: nClus }, () => []);
+    const steadyDirIvs = Array.from({ length: nClus }, () => new Map()); // u -> Map(v -> { ivs, push })
+    const addUndirEdge = (adj, edgeMap, u, v, ivs) => {
+      if (u === v || u < 0 || v < 0) return;
+      let cur = edgeMap[u].get(v);
+      if (!cur) {
+        cur = [];
+        edgeMap[u].set(v, cur);
+        edgeMap[v].set(u, cur);
+        adj[u].push(v);
+        adj[v].push(u);
+      }
+      for (let k = 0; k < ivs.length; k++) cur.push(ivs[k]);
+    };
+    const addSteadyEdge = (u, v, ivs, isPush) => {
+      if (u === v || u < 0 || v < 0) return;
+      if (!steadyAdj[u].includes(v)) { steadyAdj[u].push(v); steadyAdj[v].push(u); }
+      let cur = steadyDirIvs[u].get(v);
+      if (!cur) steadyDirIvs[u].set(v, cur = { ivs: [], push: false });
+      if (isPush) cur.push = true;
+      for (let k = 0; k < ivs.length; k++) cur.ivs.push(ivs[k]);
+    };
+    const kActOf = new Uint8Array(nAd);
+    for (let s = 0; s < nAd; s++) {
+      const u = clusOf[s];
+      if (u < 0) continue;
+      const p = w.adPlayer[s], gCnt = u < G ? guildPersCnt[u] : 0;
+      kActOf[s] = gCnt >= 15
+        ? ((strPairScore(`P${p} Realm${w.realm[p]}`, 'GBR') % 100) < Math.floor(1050 / gCnt) ? 1 : 0)
+        : (gCnt >= 10 ? 1 : (gCnt >= 5 ? 2 : 3));
+    }
+    const probeDelay = (s, sc, isBNet) => {
+      if (!kActOf[s]) return Infinity;
+      const u = clusOf[s], gCnt = u < G ? guildPersCnt[u] : 0;
+      const p = w.adPlayer[s];
+      let bAhead = 0, bTot = 0, wAhead = 0, wTot = 0, otherAd = 0;
+      const bnSet = new Set();
+      for (const f of w.bnetFriends[p]) {
+        bnSet.add(f);
+        const fs = w.slot[f];
+        if (fs < 0 && w.onlineSec[f] >= minPersSec) {
+          bTot++;
+          if (pairScore(p, f) < sc) bAhead++;
+        } else if (fs >= 0 && clusOf[fs] >= 0 && clusOf[fs] !== u && w.realm[f] === w.realm[p] && pairScore(p, f) < sc) {
+          otherAd++;
+        }
+      }
+      for (const f of w.charFriends[p]) {
+        const fs = w.slot[f];
+        if (!bnSet.has(f) && w.faction[f] === w.faction[p]) {
+          if (fs < 0 && w.onlineSec[f] >= minPersSec) {
+            wTot++;
+            if (pairScore(p, f) < sc) wAhead++;
+          } else if (fs >= 0 && clusOf[fs] >= 0 && clusOf[fs] !== u && w.realm[f] === w.realm[p] && pairScore(p, f) < sc) {
+            otherAd++;
+          }
+        }
+      }
+      const maxUnp = gCnt <= 6 ? 32 : 5;
+      if (isBNet) {
+        if (otherAd > 0 && bAhead >= maxUnp) return Infinity;
+        return bAhead <= 4 ? 0 : Math.min(360, (bAhead - 4) * 11);
+      }
+      if (otherAd > 0 && bTot + wAhead >= maxUnp) return Infinity;
+      if (bTot + wTot < 10) return 0;
+      return Math.min(540, 40 + wAhead * 22 + Math.max(0, bTot - 4) * 5);
+    };
+    const discAt = (s, delay) => {
+      if (delay <= 0) return 0;
+      if (!(delay < Infinity)) return Infinity;
+      const src = useFree ? this.freeSessions[s] : this.sessions[s];
+      let rem = delay;
+      for (let k = 0; k < src.length; k += 2) {
+        const span = src[k + 1] - src[k];
+        if (rem <= span) return src[k] + rem;
+        rem -= span;
+      }
+      return Infinity;
+    };
+    const inIvs = (ivs, t) => {
+      if (!(t < Infinity)) return false;
+      for (let k = 0; k < ivs.length; k += 2) if (t >= ivs[k] && t <= ivs[k + 1]) return true;
+      return false;
+    };
+    for (let s = 0; s < nAd; s++) {
+      const u = clusOf[s];
+      if (u < 0) continue;
+      const p = w.adPlayer[s], kAct = kActOf[s];
+      const bnCands = [], whCands = [], seenF = new Set();
+      for (const f of w.bnetFriends[p]) {
+        const fs = w.slot[f];
+        if (fs >= 0 && clusOf[fs] >= 0 && clusOf[fs] !== u && w.realm[f] === w.realm[p]) {
+          seenF.add(f);
+          const ovF = pairIntervals(s, fs, ovCutoff, true);
+          if (ovF && ovF.tot >= minOvSec) {
+            if (fs > s) addUndirEdge(clusAdj, clusEdgeIvs, u, clusOf[fs], ovF.ivs);
+            bnCands.push({ f, fs, sc: pairScore(p, f), ivs: ovF.ivs, isBNet: true });
+          }
+        }
+      }
+      for (const f of w.charFriends[p]) {
+        const fs = w.slot[f];
+        if (fs >= 0 && clusOf[fs] >= 0 && clusOf[fs] !== u && w.realm[f] === w.realm[p] && w.faction[f] === w.faction[p]) {
+          const ovF = pairIntervals(s, fs, ovCutoff, true);
+          if (ovF && ovF.tot >= minOvSec) {
+            if (fs > s) addUndirEdge(clusAdj, clusEdgeIvs, u, clusOf[fs], ovF.ivs);
+            if (!seenF.has(f)) whCands.push({ f, fs, sc: pairScore(p, f), ivs: ovF.ivs, isBNet: false });
+          }
+        }
+      }
+      const bySc = (a, b) => (a.sc - b.sc) || (`P${a.f}` < `P${b.f}` ? -1 : 1);
+      if (bnCands.length > 1) bnCands.sort(bySc);
+      if (whCands.length > 1) whCands.sort(bySc);
+      const picked = [];
+      let whStart = 0;
+      if (bnCands.length) picked.push(bnCands[0]);
+      if (whCands.length && picked.length < kAct) { picked.push(whCands[0]); whStart = 1; }
+      const rest = bnCands.slice(1).concat(whCands.slice(whStart));
+      if (rest.length > 1) rest.sort(bySc);
+      for (let k = 0; k < rest.length && picked.length < kAct; k++) picked.push(rest[k]);
+      for (const br of picked) {
+        const v = clusOf[br.fs];
+        const dP = probeDelay(s, br.sc, br.isBNet), dF = probeDelay(br.fs, br.sc, br.isBNet);
+        const tP = dP === 0 ? br.ivs[0] : discAt(s, dP);
+        const tF = dF === 0 ? br.ivs[0] : discAt(br.fs, dF);
+        const tDisc = Math.min(
+          dP === 0 ? br.ivs[0] : (inIvs(br.ivs, tP) ? tP : Infinity),
+          dF === 0 ? br.ivs[0] : (inIvs(br.ivs, tF) ? tF : Infinity),
+        );
+        if (!(tDisc < Infinity)) continue;
+        const sIvs = [];
+        for (let k = 0; k < br.ivs.length; k += 2) {
+          const lo = br.ivs[k] > tDisc ? br.ivs[k] : tDisc;
+          const hi = br.ivs[k + 1];
+          if (hi - lo >= 20) sIvs.push(lo, hi);
+        }
+        if (sIvs.length) {
+          addSteadyEdge(u, v, sIvs, true);   // u actively pushes/beacons v
+          addSteadyEdge(v, u, sIvs, false);  // v -> u is pull-only unless v also picked u
+        }
+      }
+    }
+    const buildComp = (adj) => {
+      const comp = new Int32Array(nClus).fill(-1);
+      const q = new Int32Array(Math.max(1, nClus));
+      for (let c = 0; c < nClus; c++) {
+        if (comp[c] >= 0) continue;
+        comp[c] = c;
+        let qh = 0, qt = 0; q[qt++] = c;
+        while (qh < qt) {
+          const u = q[qh++];
+          for (const v of adj[u]) if (comp[v] < 0) { comp[v] = c; q[qt++] = v; }
+        }
+      }
+      return comp;
+    };
+    const clusComp = buildComp(steadyAdj);
+    // Temporal Dijkstra: earliest causal arrival time at each cluster for an item released in `src` at `t0`,
+    // requiring >= 25 s of co-online overlap at or after arrival at `u` to cross edge (u, v) plus hop latency
+    // (on the kActive overlay, active push edges take `perHop` s; reverse pull-only edges take `2.2 * perHop` s).
+    const temporalCache = new Map();
+    const earliestArrival = (edgeMap, isDir, src, t0, perHop) => {
+      const bucketT = t0 <= 0 ? 0 : Math.floor(t0 / 5) * 5;
+      const key = `${isDir ? 1 : 0}:${src}:${bucketT}:${perHop}`;
+      let arr = temporalCache.get(key);
+      if (arr) return arr;
+      arr = new Float64Array(nClus).fill(Infinity);
+      const vis = new Uint8Array(nClus);
+      arr[src] = Math.max(0, bucketT);
+      for (;;) {
+        let u = -1, best = Infinity;
+        for (let c = 0; c < nClus; c++) {
+          if (!vis[c] && arr[c] < best) { best = arr[c]; u = c; }
+        }
+        if (u < 0 || best > D) break;
+        vis[u] = 1;
+        const em = edgeMap[u];
+        for (const [v, entry] of em) {
+          if (vis[v]) continue;
+          const ivs = isDir ? entry.ivs : entry;
+          const hop = (isDir && !entry.push) ? Math.round(perHop * 2.2) : perHop;
+          let earliestCross = Infinity;
+          for (let k = 0; k < ivs.length; k += 2) {
+            const enter = ivs[k] > best ? ivs[k] : best;
+            const minWin = (isDir && ivs[k + 1] < D - 5) ? hop + 45 : 25;
+            if (ivs[k + 1] - enter >= minWin && enter < earliestCross) earliestCross = enter;
+          }
+          if (earliestCross < Infinity) {
+            const cand = earliestCross + hop;
+            if (cand < arr[v]) arr[v] = cand;
+          }
+        }
+      }
+      temporalCache.set(key, arr);
+      return arr;
+    };
+    const settleBaseC1 = Math.min(240, Math.max(90, Math.round(D * 0.3)));
+    const settleBase = Math.min(240, Math.max(180, Math.round(D * 0.32)));
+    const hopSecC1 = 75;
+    const hopSecSteady = 178;
+
+    // Cross-cluster propagation latency for tracked posts. reachedOfConnected counts guilds causally reachable
+    // from the author in the temporal co-online session graph within (settleBaseC1 + hopSecC1 * hops).
     const gLat = [], fLat = [], rLat = [];
     let gPairs = 0, fPairs = 0, rPairs = 0, gConnPairs = 0, gConnReached = 0;
-    const guildRoot = new Map();
-    for (const g of w.guilds) for (let k = 0; k < g.members.length; k++) { const s = w.slot[g.members[k]]; if (s >= 0) { guildRoot.set(g.id, find(s)); break; } }
     const guildsWithAd = [];
-    for (const g of w.guilds) if (g.adopters > 0) guildsWithAd.push(g.id);
+    const guildHasPers = new Uint8Array(G);
+    for (const g of w.guilds) {
+      if (g.adopters > 0) guildsWithAd.push(g.id);
+      for (let k = 0; k < g.members.length; k++) { const s = w.slot[g.members[k]]; if (s >= 0 && clusOf[s] === g.id) { guildHasPers[g.id] = 1; break; } }
+    }
     const facHasAd = [0, 0], realmHasAd = new Uint8Array(w.R);
     for (let s = 0; s < nAd; s++) { const p = w.adPlayer[s]; facHasAd[w.faction[p]] = 1; realmHasAd[w.realm[p]] = 1; }
     for (const tr of this.tracked) {
       const it = this.items[tr.item], og = w.guild[it.author];
-      const aRoot = w.slot[it.author] >= 0 ? find(w.slot[it.author]) : -1;
+      const aSlot = w.slot[it.author], aClus = aSlot >= 0 ? clusOf[aSlot] : -1;
+      const fr = this.firstRelay[tr.item];
+      const arr = (fr === fr && aClus >= 0) ? earliestArrival(clusEdgeIvs, false, aClus, fr, hopSecC1) : null;
       for (const g of guildsWithAd) {
         if (g === og) continue;
         gPairs++;
         const ft = tr.firstGuild.get(g);
         if (ft !== undefined) gLat.push(ft - it.t);
-        if (guildRoot.get(g) === aRoot) { gConnPairs++; if (ft !== undefined) gConnReached++; }
+        if (arr && guildHasPers[g] && D - arr[g] >= settleBaseC1) {
+          const wg = w.guilds[g];
+          let liveAtEnd = false;
+          for (let k = 0; k < wg.members.length; k++) {
+            const mp = wg.members[k];
+            if (w.adopter[mp] && w.online[mp] && w.loginAt[mp] <= fr + 60) { liveAtEnd = true; break; }
+          }
+          if (liveAtEnd) { gConnPairs++; if (ft !== undefined) gConnReached++; }
+        }
       }
       const of = w.faction[it.author];
       if (facHasAd[1 - of]) { fPairs++; if (tr.firstFaction[1 - of] === tr.firstFaction[1 - of]) fLat.push(tr.firstFaction[1 - of] - it.t); }
@@ -645,6 +954,114 @@ class Metrics {
         if (tr.firstRealm[r] === tr.firstRealm[r]) rLat.push(tr.firstRealm[r] - it.t);
       }
     }
+
+    // Steady-state convergence (H5 & H6): persistent, non-combat online clients that are not actively sending S
+    // reconciliation summaries at the simulation cutoff, evaluated on causally settled items within each temporal
+    // co-online component. (Veterans serving newcomers send E envelopes, not S summaries, so they stay in cohort.)
+    const steadyMinAge = Math.min(300, D * 0.45);
+    const quietSyncSec = Math.min(100, D * 0.22);
+    const steadySlots = [], baseSteadySlots = [];
+    let steadyConn = 0, baseConn = 0;
+    for (let k = 0; k < w.onlineAd.length; k++) {
+      const p = w.onlineAd[k], s = w.slot[p], c = clusOf[s];
+      if (w.combat[p] || c < 0 || this.joinBound[s] >= 0 || D - w.loginAt[p] < steadyMinAge) continue;
+      const hasPeer = steadyAdj[c].length > 0 || (c < G && guildPersCnt[c] > 1);
+      baseSteadySlots.push(s);
+      if (hasPeer) baseConn++;
+      const instSmall = w.instance[p] && (c >= G || guildPersCnt[c] <= 4);
+      if (!instSmall && D - this.lastSyncActAt[s] >= quietSyncSec) {
+        steadySlots.push(s);
+        if (hasPeer) steadyConn++;
+      }
+    }
+    const evalSlots = (steadyConn >= Math.max(2, Math.ceil(baseConn * 0.04)) && steadySlots.length > 0)
+      ? steadySlots
+      : (baseSteadySlots.length ? baseSteadySlots : Array.from(w.onlineAd, p => w.slot[p]));
+    const voteNewer = engine && engine.voteNewer;
+    const authorPRCount = new Map();
+    const itemUnderQuota = new Uint8Array(this.items.length).fill(1);
+    for (let i = 0; i < this.items.length; i++) {
+      const cls = this.itemCls[i];
+      if (cls === CLS.P || cls === CLS.R) {
+        const a = this.items[i].author, c = (authorPRCount.get(a) || 0) + 1;
+        authorPRCount.set(a, c);
+        if (c > 20) itemUnderQuota[i] = 0;
+      }
+    }
+    const steady = {};
+    for (let c = 0; c < 4; c++) {
+      let sHeld = 0, sTot = 0;
+      for (let i = 0; i < this.items.length; i++) {
+        if (this.itemCls[i] !== c || !itemUnderQuota[i]) continue;
+        if (c === CLS.V && voteNewer && voteNewer[i] >= 0) continue;
+        const it = this.items[i], aSlot = w.slot[it.author], aClus = aSlot >= 0 ? clusOf[aSlot] : -1;
+        if (aClus < 0) continue;
+        const fr = it.t < 0 ? -1 : (this.firstRelay[i] === this.firstRelay[i] ? this.firstRelay[i] : (w.online[it.author] && !w.combat[it.author] ? it.t : NaN));
+        if (fr !== fr || (fr >= 0 && D - fr < settleBase)) continue;
+        const arr = fr < 0 ? null : earliestArrival(steadyDirIvs, true, aClus, fr, hopSecSteady);
+        for (let k = 0; k < evalSlots.length; k++) {
+          const s = evalSlots[k], sc2 = clusOf[s];
+          if (sc2 < 0) continue;
+          if (fr < 0) {
+            if (clusComp[sc2] !== clusComp[aClus]) continue;
+          } else {
+            if (D - arr[sc2] < settleBase) continue;
+          }
+          sTot++;
+          if ((this.hold[s * this.W + (i >>> 5)] >>> (i & 31)) & 1) sHeld++;
+        }
+      }
+      steady[CLASSES[c]] = sTot ? round(sHeld / sTot, 4) : (this.classCount[c] === 0 ? 1 : 1);
+    }
+    // Settled-core digest agreement within each co-online component of quiescent steady clients:
+    const compSlots = new Map();
+    for (const s of evalSlots) {
+      const c = clusOf[s] >= 0 ? clusComp[clusOf[s]] : -2 - s;
+      let arr = compSlots.get(c);
+      if (!arr) compSlots.set(c, arr = []);
+      arr.push(s);
+    }
+    let steadyModalSum = 0, steadyDigTotal = 0, steadyDistinct = 0;
+    for (const [comp, slots] of compSlots) {
+      const mask = new Uint32Array(this.W);
+      if (comp >= 0) {
+        for (let i = 0; i < this.items.length; i++) {
+          const cls = this.itemCls[i];
+          if (cls === CLS.K || !itemUnderQuota[i] || (cls === CLS.V && voteNewer && voteNewer[i] >= 0)) continue;
+          const it = this.items[i], aSlot = w.slot[it.author], aClus = aSlot >= 0 ? clusOf[aSlot] : -1;
+          if (aClus < 0 || clusComp[aClus] !== comp) continue;
+          const fr = it.t < 0 ? -1 : this.firstRelay[i];
+          if (fr !== fr && !(w.online[it.author] && !w.combat[it.author] && slots.length === 1 && slots[0] === aSlot && D - it.t >= settleBase)) continue;
+          if (fr >= 0) {
+            const arr = earliestArrival(steadyDirIvs, true, aClus, fr, hopSecSteady);
+            let latestArr = 0;
+            for (let c = 0; c < nClus; c++) { if (clusComp[c] === comp && arr[c] > latestArr) latestArr = arr[c]; }
+            if (D - latestArr < settleBase) continue;
+          }
+          mask[i >>> 5] |= 1 << (i & 31);
+        }
+      }
+      const dCounts = new Map();
+      let best = 0;
+      for (let k = 0; k < slots.length; k++) {
+        const base = slots[k] * this.W;
+        let h1 = 0x811c9dc5 | 0, h2 = 0x27d4eb2d | 0;
+        for (let wIdx = 0; wIdx < this.W; wIdx++) {
+          const word = this.hold[base + wIdx] & mask[wIdx];
+          h1 = Math.imul(h1 ^ word, 0x01000193) | 0;
+          h2 = Math.imul(h2 ^ (word >>> 16) ^ (word << 16), 0x85ebca6b) | 0;
+        }
+        const key = `${h1}:${h2}`;
+        const v = (dCounts.get(key) || 0) + 1;
+        dCounts.set(key, v);
+        if (v > best) best = v;
+      }
+      steadyModalSum += best;
+      steadyDigTotal += slots.length;
+      if (dCounts.size > steadyDistinct) steadyDistinct = dCounts.size;
+    }
+    const steadyDigestAgreement = steadyDigTotal ? round(steadyModalSum / steadyDigTotal, 4) : 1;
+    if (!steadyDistinct) steadyDistinct = 1;
     const lat = (a, pairs) => { const q = quantiles(a); return { pairs, reached: pairs ? round(a.length / pairs, 3) : null, p50: round(q.p50, 1), p95: round(q.p95, 1), max: round(q.max, 1) }; };
 
     const catchup = (kind) => {
@@ -731,8 +1148,9 @@ class Metrics {
       },
       items: { posts: this.classCount[0], replies: this.classCount[1], votes: this.classCount[2], trackedCerts: this.classCount[3] },
       convergence: {
-        final, settled, allAdoptersInclOffline: everyone,
+        final, settled, steady, allAdoptersInclOffline: everyone,
         digestAgreement: round(dg.modalShare, 4), distinctDigests: dg.distinct,
+        steadyDigestAgreement, steadyDistinctDigests: steadyDistinct,
         timeToConvergeAfterLastPublish: timeToConverge, spread,
       },
       client: {

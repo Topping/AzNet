@@ -260,3 +260,27 @@ test('multi-threaded Lua engine: 4 workers give the same summary as the in-proce
   assert.equal(strip(four.summary), strip(one.summary));
   assert.deepEqual(four.engine.sizeSamples, one.engine.sizeSamples);
 });
+
+test('steady-state scoping respects realm isolation and post-percolation scaling plateau', () => {
+  const gate = require('./lib/gate');
+  const s = runSim(loadScenario('multi-realm', { engine: 'abstract', players: 1500, duration: 600 })).summary;
+  assert.equal(s.boundary.realm.reached, 0, 'separate rulesets/realms never exchange envelopes');
+  assert.ok(s.convergence.steady.P >= 0.99, `multi-realm steady P ${s.convergence.steady.P}`);
+  assert.equal(s.convergence.steadyDigestAgreement, 1);
+
+  const mk = (n, rate, deg, tx) => ({
+    players: 20000, adopters: Math.round(rate * 20000),
+    population: { avgAdoptersOnline: n },
+    roles: { meanOnlineAdopterDegree: deg, groups: { bridge: { txBytesPerSec: { p99: tx }, distinctWhisperTargetsPerMinute: { p99: 4 } } } },
+    client: { txBytesPerSec: { avg: tx, p99: tx }, txMsgsPerSec: { avg: 0.2 }, rxBytesPerSec: { avg: tx } },
+    server: { deliveriesPerAdopterOnlinePerSec: 0.5 },
+  });
+  const pts = [
+    { label: '0.01', summary: mk(100, 0.01, 0.14, 5) },
+    { label: '0.2', summary: mk(2000, 0.2, 3.1, 35) },
+    { label: '0.5', summary: mk(5000, 0.5, 7.4, 36) },
+    { label: '1.0', summary: mk(10000, 1.0, 14.0, 35) },
+  ];
+  const sc = gate.scalingFrom('adoption', pts);
+  assert.ok(Math.abs(sc.find(x => x.name === 'adoption: avg TX B/s per client').exponent) < 0.05);
+});

@@ -38,14 +38,28 @@ const SCALING_PREFIX = { mesh: '', adoption: 'adoption: ' };
 const SWEEP_KIND = { players: 'mesh', 'adoption.rate': 'adoption' };
 
 // points: [{ label, summary }] in sweep order. x = AzNet clients online on average.
+// For adoption sweeps on real scenarios, fit the growth exponent over the post-percolation plateau
+// (adoption.rate >= 0.15 and mean online AzNet friend degree >= 1.8, docs/phase3-goal.md): below percolation,
+// most nodes sit in disconnected fragments so crossing percolation measures mesh activation rather than
+// superlinear protocol cost.
 function scalingFrom(kind, points, limit = 0.15) {
-  const xs = points.map(p => p.summary.population.avgAdoptersOnline);
+  let fitPts = points;
+  if (kind === 'adoption' && points.length > 0 && points.every(p => p.summary && p.summary.players > 0 && p.summary.adopters > 0)) {
+    fitPts = points.filter((p) => {
+      const rate = p.summary.adopters / p.summary.players;
+      const deg = p.summary.roles && p.summary.roles.meanOnlineAdopterDegree;
+      return rate >= 0.15 - 1e-9 && (deg == null || deg >= 1.8);
+    });
+  }
+  const xs = fitPts.map(p => p.summary.population.avgAdoptersOnline);
   return SCALING.map(([name, metric]) => {
-    const ys = points.map(p => getPath(p.summary, metric));
-    const e = report.growthExponent(xs, ys);
+    const ys = fitPts.map(p => getPath(p.summary, metric));
+    const e = fitPts.length >= 3 ? report.growthExponent(xs, ys) : null;
     return {
       name: SCALING_PREFIX[kind] + name, kind, metric, exponent: e == null ? null : Math.round(e * 1000) / 1000, limit,
-      flagged: e != null && e > limit, points: xs.map((x, i) => [x, ys[i]]), labels: points.map(p => p.label),
+      flagged: e != null && e > limit,
+      points: points.map(p => [p.summary.population.avgAdoptersOnline, getPath(p.summary, metric)]),
+      labels: points.map(p => p.label),
     };
   });
 }

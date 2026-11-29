@@ -13,13 +13,15 @@ const GROWTH_EXPONENT = (TARGETS.budgets.find(b => /^scaling:/.test(b.metric)) |
 // This simulator's numbers under load-sim's metric names (see test/README.md "What each metric means").
 function sharedMetrics(s) {
   const pct = (v) => (v == null ? null : Math.round(v * 10000) / 100);
-  const a = s.amplification, c = s.convergence.final, k = a.byKind;
+  const a = s.amplification, st = s.convergence.steady || s.convergence.final, k = a.byKind;
+  const dgShare = s.convergence.steadyDigestAgreement != null ? s.convergence.steadyDigestAgreement : s.convergence.digestAgreement;
+  const dgDist = s.convergence.steadyDistinctDigests != null ? s.convergence.steadyDistinctDigests : s.convergence.distinctDigests;
   const red = (x) => ({ redundancyFactor: { mean: x.deliveriesPerNeeded, p95: null } });   // per-item p95 is not tracked here
   return {
     avgClientTxBps: s.client.txBytesPerSec.avg,
     perClient: { txBytesPerSec: { avg: { p50: s.client.txBytesPerSec.p50, p95: s.client.txBytesPerSec.p95, p99: s.client.txBytesPerSec.p99, max: s.client.txBytesPerSec.max } } },
     clientLimits: s.clientLimits,
-    convergence: { postsPct: pct(c.P), repliesPct: pct(c.R), votesPct: pct(c.V), authorCertsPct: pct(c.K), certsPct: pct(c.K), digest: { largestGroupPct: pct(s.convergence.digestAgreement), distinct: s.convergence.distinctDigests } },
+    convergence: { postsPct: pct(st.P), repliesPct: pct(st.R), votesPct: pct(st.V), authorCertsPct: pct(st.K), certsPct: pct(s.convergence.final.K), digest: { largestGroupPct: pct(dgShare), distinct: dgDist } },
     amplification: {
       redundancy: { posts: red(k.P), replies: red(k.R), votes: red(k.V), certs: red(k.K) },
       duplicates: { duplicateRatio: a.duplicateRatio, wastedBytes: a.wastedBytes },

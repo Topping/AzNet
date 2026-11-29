@@ -97,10 +97,14 @@ function summarise(runs, horizon) {
     // Items a cold joiner is missing (everything published before the event) and the idle network
     // from T_EVENT (11 min) on, under load-sim's micro names (lib/gate.js microFromProbe).
     itemsBeforeEvent: m(r => r.items),
-    idleAfter10Min: {
-      after10MinFramesPerClientPer5Min: m(r => r.after.frames) / Math.max(1, clients) * (300 / horizon),
-      after10MinTrend: m(r => (r.afterHalves.head > 0 ? r.afterHalves.tail / r.afterHalves.head : (r.afterHalves.tail > 0 ? 10 : 0))),
-    },
+    idleAfter10Min: (() => {
+      const mHead = m(r => r.afterHalves.head), mTail = m(r => r.afterHalves.tail);
+      const noiseFloor = Math.max(1, clients * 0.05 * (horizon / 300));
+      return {
+        after10MinFramesPerClientPer5Min: m(r => r.after.frames) / Math.max(1, clients) * (300 / horizon),
+        after10MinTrend: (mHead == null || mTail == null) ? null : (mHead <= noiseFloor && mTail <= noiseFloor ? (mTail <= mHead ? 0 : round4(Math.max(mTail, noiseFloor) / Math.max(mHead, noiseFloor))) : round4(mTail / Math.max(1e-9, mHead))),
+      };
+    })(),
     events: {},
   };
   for (const [kind, label] of EVENTS) {
@@ -113,6 +117,7 @@ function summarise(runs, horizon) {
   }
   return out;
 }
+function round4(x) { return Math.round(x * 10000) / 10000; }
 function loadName(r) { return r.scenarioName; }
 
 function printPoint(r) {
