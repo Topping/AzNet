@@ -7,18 +7,18 @@
  "sizes": {
   "B": 55,
   "S": 158,
-  "W": 20,
-  "K_base": 75,
-  "V_base": 69,
-  "P_base": 76,
-  "P_ratio": 0.756,
-  "R_base": 93,
-  "R_ratio": 0.708,
+  "W": 24,
+  "K_base": 95,
+  "V_base": 87,
+  "P_base": 92,
+  "P_ratio": 0.769,
+  "R_base": 109,
+  "R_ratio": 0.736,
   "chunkHeader": 10
  },
  "samples": {
   "P": 14,
-  "R": 19,
+  "R": 18,
   "meanNameLen": 11.2
  }
 }

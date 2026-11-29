@@ -186,14 +186,6 @@ local function certChanKey(chan, target, kid)
     return chan .. ":" .. tostring(target or "") .. ":" .. tostring(kid or "")
 end
 
-local function shouldSendCert(destKey, ttl)
-    local mNow = A.MonoTime()
-    local prev = state.certSentAt[destKey]
-    if prev and mNow - prev < (ttl or 600) then return false end
-    state.certSentAt[destKey] = mNow
-    return true
-end
-
 -- Certs a peer demonstrably holds: it announced the key itself, sent us the cert or an envelope signed by it,
 -- its Bloom summary contains an envelope signed by it, or we already sent it the cert. Bounded per peer.
 local PEER_CERT_CAP = 256
@@ -211,10 +203,6 @@ local function notePeerCert(peer, kid)
     rec.n = rec.n + 1
 end
 
-local function peerHasCert(peer, kid)
-    local rec = state.peerCerts[peer]
-    return rec ~= nil and rec.kids[kid] == true
-end
 
 -------------------------------------------------------------------------------
 --  Battle.net (`C_BattleNet.SendGameData` / `BNSendGameData`) & `C_FriendList`
@@ -520,21 +508,16 @@ local function guildHeard(peer, mNow)
     return at ~= nil and (mNow - at) <= 300 and isInGuild()
 end
 
+-- (cert is unused: an envelope carries its key, so no cert travels with it.)
 function Y.BroadcastEnvelope(env, cert, priority)
     priority = priority or Wire.PRI_NORMAL
     local eLine = Wire.EncodeEnvelope(env)
-    local cLine = cert and Wire.EncodeCert(cert) or nil
     local sent = {}
 
     local function pushTo(chan, target, certTtl, peerName)
         local dest = chan .. ":" .. tostring(target or "")
         if sent[dest] then return end
         sent[dest] = true
-        if cLine and not (peerName and peerHasCert(peerName, cert.kid))
-            and shouldSendCert(certChanKey(chan, target, cert.kid), certTtl) then
-            Wire.Enqueue(cLine, chan, target, priority, "K_" .. cert.kid)
-            if peerName then notePeerCert(peerName, cert.kid) end
-        end
         Wire.Enqueue(eLine, chan, target, priority, env.id)
     end
 
@@ -727,31 +710,16 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
     return Y.EnqueueToPeer(targetPeer, summary, Wire.PRI_LOW, "SQ_" .. targetPeer)
 end
 
--- Queue one stored envelope for a peer, preceded by its cert only if the peer cannot be shown to hold it.
--- peerHasKey: optional set of author:kid keys the peer's Bloom summary proves it holds an envelope of.
+-- Queue one stored envelope for a peer (it carries its key: no cert goes with it).
 -- frameCap: optional remaining wire-frame budget; returns the number of wire frames queued (0 if skipped).
--- viaGuild: answer on GUILD (the request came in there). The cert goes with it unless the requester can be shown
--- to hold it: a guildmate that asks may well have missed the cert's last appearance on GUILD.
+-- viaGuild: answer on GUILD (the request came in there).
 local function sendEnvelopeTo(peer, env, peerHasKey, allowOverflow, frameCap, viaGuild)
-    if peerHasKey and peerHasKey[env.author .. ":" .. env.kid] then notePeerCert(peer, env.kid) end
     local chan, target
     if viaGuild then chan, target = "GUILD", nil else chan, target = Y.PeerChannel(peer) end
-    local needCert = nil
-    local certFrames = 0
-    if env.author ~= peer and not peerHasCert(peer, env.kid) then
-        needCert = Store.GetCert(env.author, env.kid)
-        if needCert then certFrames = 1 end
-    end
     local eLine = Wire.EncodeEnvelope(env)
-    local envFrames = Wire.FrameCount(eLine, chan)
-    local totalFrames = certFrames + envFrames
+    local totalFrames = Wire.FrameCount(eLine, chan)
     if frameCap and not allowOverflow and totalFrames > frameCap then
         return 0, true
-    end
-    if needCert then
-        Wire.Enqueue(Wire.EncodeCert(needCert), chan, target, Wire.PRI_LOW, "K_" .. env.kid, true)
-        notePeerCert(peer, env.kid)
-        if viaGuild then state.certSentAt[certChanKey("GUILD", nil, env.kid)] = A.MonoTime() end
     end
     Wire.Enqueue(eLine, chan, target, Wire.PRI_LOW, env.id, true)
     return totalFrames, false
@@ -1087,22 +1055,7 @@ local function handlePayload(line, chan, sender)
         local sent = 0
         for id in gmatch(list, "[%w_%-]+") do
             if sent >= 10 then break end
-            if sub(id, 1, 2) == "K_" then
-                local wantKid = sub(id, 3)
-                for _, c in pairs(A.RealmDB().certs) do
-                    if c.kid == wantKid then
-                        if viaGuild then
-                            Wire.Enqueue(Wire.EncodeCert(c), "GUILD", nil, Wire.PRI_LOW, id)
-                            state.certSentAt[certChanKey("GUILD", nil, wantKid)] = mNow
-                        else
-                            Y.EnqueueToPeer(sender, Wire.EncodeCert(c), Wire.PRI_LOW, id)
-                        end
-                        notePeerCert(sender, wantKid)
-                        sent = sent + 1
-                        break
-                    end
-                end
-            else
+            if sub(id, 1, 2) ~= "K_" then        -- (certs are no longer requested or sent)
                 local env = Store.RawEnvelope(id)
                 if env then
                     sendEnvelopeTo(sender, env, nil, nil, nil, viaGuild)
@@ -1154,17 +1107,9 @@ local function handlePayload(line, chan, sender)
         end
         Wire.CancelEcho(expectedId, chan)
         Wire.CancelEcho("W" .. expectedId, chan)
-        notePeerCert(sender, env.kid)   -- whoever relays an envelope holds the cert it was verified with
 
-        local ok, reason, missAuthor, missKid = Store.IngestEnvelope(env, sender)
-        if not ok and reason == "missing cert" and missAuthor and missKid then
-            local ck = missAuthor .. ":" .. missKid
-            local q = state.pendingCertQueue[ck]
-            if not q then q = {}; state.pendingCertQueue[ck] = q end
-            if #q < 6 then q[#q + 1] = env end
-            Y.RequestMissing(sender, { "K_" .. missKid }, chan == "GUILD")
-            return
-        end
+        -- The envelope carries its author's key: there is no cert to wait for or to request.
+        local ok, reason = Store.IngestEnvelope(env, sender)
         if ok and type(reason) == "table" then
             local stored = reason
             if (chan == "WHISPER" or chan == "BNET" or chan == "GUILD") and state.servingPeers[sender] then
@@ -1292,10 +1237,6 @@ function Y.Tick(mNow)
                 state.pendingGuildRelayCount = max(0, state.pendingGuildRelayCount - 1)
                 local e = item.env
                 if e then
-                    local cert = Store.GetCert(e.author, e.kid)
-                    if cert and shouldSendCert(certChanKey("GUILD", nil, e.kid), 600) then
-                        Wire.Enqueue(Wire.EncodeCert(cert), "GUILD", nil, Wire.PRI_LOW, "K_" .. e.kid)
-                    end
                     Wire.Enqueue(Wire.EncodeEnvelope(e), "GUILD", nil, Wire.PRI_LOW, e.id)
                 end
                 relayed = relayed + 1

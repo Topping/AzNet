@@ -137,7 +137,8 @@ end
 
 -------------------------------------------------------------------------------
 --  Envelope <-> Wire Serialization
---    kid 6 raw bytes, pub 24, sig 32 (Base64 inside the addon: 8, 32 and 43 characters)
+--    kid 6 raw bytes, pub 24, sig 32 (Base64 inside the addon: 8, 32 and 43 characters). An envelope carries its
+--    author's public key, not the key id: the receiver derives kid = KeyId(pub), and no cert has to travel.
 -------------------------------------------------------------------------------
 W.KID_BYTES, W.PUB_BYTES, W.SIG_BYTES = 6, 24, 32
 
@@ -155,21 +156,38 @@ function W.DecodeCert(line)
     return { author = author, kid = kid, ts = ts, pub = pub, sig = sig }
 end
 
+local kidOfPub, kidOfPubN = {}, 0
+
+local function keyIdOf(pub)
+    local kid = kidOfPub[pub]
+    if kid then return kid end
+    kid = A.Crypto.KeyId(pub)
+    if kidOfPubN >= 2000 then kidOfPub, kidOfPubN = {}, 0 end
+    kidOfPub[pub], kidOfPubN = kid, kidOfPubN + 1
+    return kid
+end
+
 function W.EncodeEnvelope(e)
-    -- E \t kind \t author \t kid \t ts64 \t pow \t sig \t wire
-    return concat({ "E", e.kind, e.author, W.B64ToWire(e.kid), A.EncodeInt(e.ts), e.pow or "A", W.B64ToWire(e.sig), e.wire }, "\t")
+    -- E \t kind \t author \t pub \t ts64 \t pow \t sig \t wire
+    local pub = e.pub
+    if not pub and A.Store then
+        local c = A.Store.GetCert(e.author, e.kid)
+        pub = c and c.pub
+    end
+    return concat({ "E", e.kind, e.author, W.B64ToWire(pub or ""), A.EncodeInt(e.ts), e.pow or "A", W.B64ToWire(e.sig), e.wire }, "\t")
 end
 
 function W.DecodeEnvelope(line)
-    local kind, author, kidF, ts64, pow, sigF, wire =
+    local kind, author, pubF, ts64, pow, sigF, wire =
         string.match(line, "^E\t([PRVD])\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t(.*)$")
     -- DecodeInt accumulates in a float; floor it so MakeEnvId(..., env.ts, ...) hashes "1234", not "1234.0"
     -- (Lua 5.1 prints both alike; 5.3+ does not, and the echo / guild-relay cancels then never match)
     local ts = A.DecodeInt(ts64)
     if ts then ts = floor(ts) end
-    local kid, sig = W.B64FromWire(kidF, W.KID_BYTES), W.B64FromWire(sigF, W.SIG_BYTES)
+    local pub, sig = W.B64FromWire(pubF, W.PUB_BYTES), W.B64FromWire(sigF, W.SIG_BYTES)
+    local kid = pub and keyIdOf(pub)
     if not (kind and author and kid and ts and pow and sig and wire) then return nil end
-    return { kind = kind, author = author, kid = kid, ts = ts, pow = pow, sig = sig, wire = wire }
+    return { kind = kind, author = author, kid = kid, pub = pub, ts = ts, pow = pow, sig = sig, wire = wire }
 end
 
 -------------------------------------------------------------------------------

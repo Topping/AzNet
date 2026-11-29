@@ -523,12 +523,7 @@ class AbstractEngine {
   _broadcastEnvelope(s, p, item, now) {
     const w = this.world;
     const push = (chan, to, ttl) => {
-      const rec = to >= 0 ? this._rec(s, to) : null;
-      // A unicast peer that demonstrably holds our cert gets none (fb309e0).
-      if (!(rec && this._peerHasCert(rec, p)) && this._certMemo(s, chan, rec, ttl, now)) {
-        const k = this._certEntry(p); k.c = chan; k.to = to; this._enqueue(s, PRI_HIGH, k);
-        if (rec) this._notePeerCert(rec, p);
-      }
+      // Self-certifying envelopes (phase 3): the envelope carries its key, no cert goes with it.
       const e = this._envEntry(item); e.c = chan; e.to = to;
       this._enqueue(s, PRI_HIGH, e);
     };
@@ -1030,17 +1025,8 @@ class AbstractEngine {
         if (!rec) rec = this._peek(rs, sp);
         if (rec) { this._notePeerCert(rec, author); rec.lastIn = now; if (unicast || this._syncingOnGuild(rs, sp, chan)) { rec.rx++; rec.rxF += e.nf; } }
         if (this._rejHas(rs, item, now)) { this.st.rejectedCached++; this.m.itemRx(this.m.itemCls[item], 2, e.len, chan); return; }
-        if (!this.m.hasCert(r, author)) {
-          let pc = this.pendCert[rs];
-          if (!pc) pc = this.pendCert[rs] = new Map();
-          let list = pc.get(author);
-          if (!list) { list = []; pc.set(author, list); }
-          if (list.length < 6) list.push(item);
-          this.st.pendingCert++;
-          this.m.itemRx(this.m.itemCls[item], 2, e.len, chan);
-          this._want(rs, r, sp, { tag: TAG.W, len: this.cal.W, reqCert: author, reqItem: -1 }, chan);
-          return;
-        }
+        // Self-certifying envelope: the author's key comes with it (Store.AdmitKey), there is no cert to wait for.
+        if (!this.m.hasCert(r, author)) this.m.gainCert(r, author, now);
         if (this.m.has(r, item)) {
           this.st.duplicate++;
           if (this.gone[rs] && this.gone[rs].has(item)) this._rejRemember(rs, item, now);   // an older version of a vote we hold
@@ -1263,20 +1249,10 @@ class AbstractEngine {
   // positives) contains an envelope signed by that key. Returns the wire frames queued, or -1 if they would
   // not fit in `frameCap`.
   _sendEnvelopeTo(rs, r, sp, rec, item, snap, fpItems, frameCap = Infinity, viaG = false, now = 0) {
-    const a = this.m.items[item].author;
-    if (snap && !this._peerHasCert(rec, a) && this._bloomHasAuthor(rs, a, snap, fpItems)) this._notePeerCert(rec, a);
-    // Answering on GUILD (phase 3): the cert goes unless the requester can be shown to hold it.
-    const needCert = a !== sp && !this._peerHasCert(rec, a);
+    // Self-certifying envelopes (phase 3): the envelope carries its key, no cert goes with it.
     const len = this.itemLen[item], limit = 250;
-    const frames = (needCert ? 1 : 0) + (len <= limit ? 1 : Math.ceil(len / 215));
+    const frames = len <= limit ? 1 : Math.ceil(len / 215);
     if (frames > frameCap) return -1;
-    if (needCert) {
-      this.st.sAnswerCerts++;
-      const k = this._certEntry(a); k.serve = true;
-      if (viaG) { k.c = CH.GUILD; k.to = -1; this._enqueue(rs, PRI_LOW, k); this._guildCertMark(rs, r, a, now); }
-      else this._toPeer(rs, r, sp, k, PRI_LOW);
-      this._notePeerCert(rec, a);
-    }
     this.st.sAnswerEnvs++;
     const en = this._envEntry(item); en.serve = true;
     if (viaG) { en.c = CH.GUILD; en.to = -1; this._enqueue(rs, PRI_LOW, en); }
@@ -1332,10 +1308,6 @@ class AbstractEngine {
       for (const [item, due] of rq) {
         if (now < due) continue;
         rq.delete(item);
-        const a = this.m.items[item].author;
-        if (a === p ? this._certMemo(s, CH.GUILD, null, 600, now) : this._relayCertMemo(s, p, a, now)) {
-          const k = this._certEntry(a); k.c = CH.GUILD; k.to = -1; this._enqueue(s, PRI_LOW, k);
-        }
         const e = this._envEntry(item); e.c = CH.GUILD; e.to = -1; this._enqueue(s, PRI_LOW, e);
         this.st.guildRelayed++;
         if (++relayed >= 2) break;

@@ -95,7 +95,9 @@ test('calibration gate: tolerance is the loosest of rel, k x Lua sd and abs; the
 test('amplification accounting is consistent and budgets are scored', () => {
   const s = runSim(loadScenario('single-guild', { engine: 'abstract' })).summary;
   const a = s.amplification;
-  for (const k of ['P', 'R', 'V', 'K']) {
+  // Self-certifying envelopes (phase 3): an author's key travels inside its envelopes, so no K (cert) frame goes out.
+  assert.equal((s.server.byFrameType.K && s.server.byFrameType.K.frames) || 0, 0, 'no cert frame on the wire');
+  for (const k of ['P', 'R', 'V']) {
     const v = a.byKind[k];
     assert.ok(v.neededDeliveries > 0, k);
     assert.ok(v.deliveriesPerNeeded >= 1, `${k} ${v.deliveriesPerNeeded}`);

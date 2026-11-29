@@ -393,7 +393,7 @@ test('3. Open-Source Adversarial Suite: Forgery, Key-Shadowing, Unauthorized Del
       C_ChatInfo.SendAddonMessage(AzNet.PREFIX, W.EncodeCert(cert), "GUILD")
       local wire = ${JSON.stringify(malloryPostId)} .. "\\t1"
       local sig = C.Sign(sPriv, sPub, S.EnvSignString("V", sAuthor, sKid, ts, "A", wire))
-      C_ChatInfo.SendAddonMessage(AzNet.PREFIX, W.EncodeEnvelope({ kind = "V", author = sAuthor, kid = sKid, ts = ts, pow = "A", sig = sig, wire = wire }), "GUILD")
+      C_ChatInfo.SendAddonMessage(AzNet.PREFIX, W.EncodeEnvelope({ kind = "V", author = sAuthor, kid = sKid, pub = sPub, ts = ts, pow = "A", sig = sig, wire = wire }), "GUILD")
     end
   `);
   bus.tickAll(15, 0.25);
@@ -478,7 +478,7 @@ test('4. Vote-update reconciliation: a changed vote (same slot id, newer ts) is 
   assert.equal(bob.exec(`return (AzNet.Store.Digest())`), alice.exec(`return (AzNet.Store.Digest())`), 'digests agree afterwards');
 });
 
-test('5. Certs: not in the digest, pinned from beacons, shipped once with the content that needs them', () => {
+test('5. Keys: not in the digest, pinned from beacons, carried by every envelope (no cert frame is sent)', () => {
   const bus = createMeshBus();
   const nodes = ['Alice', 'Bob', 'Carol'].map(n => bus.addNode(n, { guild: 'Vanguard' }));
   const digest = (n) => n.exec(`return (AzNet.Store.Digest())`);
@@ -513,6 +513,21 @@ test('5. Certs: not in the digest, pinned from beacons, shipped once with the co
   bus.tickAll(8, 0.25);
   assert.equal(listener.exec(`return tostring(AzNet.Store.GetCert(${authorFull}, ${JSON.stringify(fakeKid)}) ~= nil)`), 'false', 'forged cert refused by the beacon pin');
 
+  // The same forgery as a self-certifying envelope: a vote signed by another key that claims the author's name.
+  const shadowedBefore = listener.json(`AzNet.Store.stats.rejectedQuota`);
+  relay.exec(`
+    local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
+    local fPriv, fPub, fKid = C.GenerateKeyPair("fake-author-key-2")
+    local ts = AzNet.Now()
+    local wire = "P_none\\t1"
+    local sig = C.Sign(fPriv, fPub, S.EnvSignString("V", ${authorFull}, fKid, ts, "A", wire))
+    C_ChatInfo.SendAddonMessage(AzNet.PREFIX, W.EncodeEnvelope({ kind = "V", author = ${authorFull}, kid = fKid, pub = fPub, ts = ts, pow = "A", sig = sig, wire = wire }), "GUILD")
+  `);
+  bus.tickAll(8, 0.25);
+  assert.equal(listener.json(`(function() local n = 0 for _, e in pairs(AzNet.RealmDB().envs) do if e.kind == "V" then n = n + 1 end end return n end)()`), 0,
+    'a forged envelope with another key for the author is refused by the beacon pin');
+  assert.equal(listener.json(`AzNet.Store.stats.rejectedQuota`), shadowedBefore + 1, 'refused as shadowed by the pinned key, not for another reason');
+
   // The author posts while the listener is away, then leaves: the relay is the only source of cert and post.
   listener.online = false;
   const postId = author.exec(`return AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "First", body = "one" }).id`);
@@ -523,10 +538,9 @@ test('5. Certs: not in the digest, pinned from beacons, shipped once with the co
   listener.exec(`AzNet.SyncNow()`);
   bus.tickAll(60, 0.25);
   assert.ok(listener.json(`AzNet.GetPost(${JSON.stringify(postId)})`), 'listener synced the post from the relay');
-  assert.equal(listener.json(`AzNet.GetPost(${JSON.stringify(postId)}).trust`), 2, 'the relayed cert matches the pinned key => DIRECT trust');
-  // A guildmate is synced over GUILD (addressed summary), so the cert comes on GUILD (by whisper from a friend).
+  assert.equal(listener.json(`AzNet.GetPost(${JSON.stringify(postId)}).trust`), 2, 'the key the relayed envelope carries matches the pinned key => DIRECT trust');
   const certsToListener = () => bus.wireLog.slice(mark).filter(f => f.from === relay.name + ' Forever' && (f.chatType === 'WHISPER' || f.chatType === 'GUILD') && f.text.startsWith('K	'));
-  assert.equal(certsToListener().length, 1, 'exactly one cert accompanied the content');
+  assert.equal(certsToListener().length, 0, 'no cert frame: the envelope carries its key');
   assert.equal(digest(listener), digest(relay), 'digests agree');
 
   // More content of the same author: the cert is not sent to the listener again.
@@ -541,7 +555,7 @@ test('5. Certs: not in the digest, pinned from beacons, shipped once with the co
   listener.exec(`AzNet.Sync.SendSyncSummary(${JSON.stringify(relay.name + ' Forever')}, nil, { force = true })`);
   bus.tickAll(60, 0.25);
   assert.ok(listener.json(`AzNet.GetPost(${JSON.stringify(post2)})`), 'listener synced the second post from the relay');
-  assert.equal(certsToListener().length, 1, 'no second cert for a key the listener demonstrably holds');
+  assert.equal(certsToListener().length, 0, 'still no cert frame');
 });
 
 test('6. Mute is a display filter: a muted author is hidden locally but still counted, summarised and relayed', () => {

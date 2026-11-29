@@ -2,7 +2,8 @@
 --  AzNet Store.lua - Cryptographically Verified Envelope Store & CRDT Engine.
 --
 --  Envelope Kinds:
---    K (CERT)   : Self-signed identity key announcement (author, kid, pub).
+--    K (CERT)   : Self-signed identity key announcement (author, kid, pub). Kept as the key record; no longer
+--                 sent: every envelope carries its public key (self-certifying, see IngestEnvelope).
 --                 Trust levels: 2 = DIRECT (WoW server verified sender==author),
 --                               1 = WITNESSED, 0 = GOSSIP (multi-hop TOFU).
 --    P (POST)   : Root document { app, board, title, body, tags }.
@@ -11,7 +12,8 @@
 --    D (DELETE) : Author-signed tombstone { target }.
 --
 --  Sybil & Spam Defenses:
---    * Every envelope requires a valid Schnorr signature from a known CERT.
+--    * Every envelope requires a valid Schnorr signature by the key it carries (kid = KeyId(pub)); the key is
+--      admitted under the cert trust rules (pins, direct sender, shadowing).
 --    * Posts/Replies require a 6-bit Hashcash PoW stamp (0-bit for votes/certs).
 --    * Unverified multi-hop keys (trust == 0) have capped vote weight (+2 max
 --      net boost per post) and strict per-author storage quotas (20 vs 80
@@ -43,7 +45,7 @@ local sub, find, gmatch, gsub = string.sub, string.find, string.gmatch, string.g
 local concat, sort = table.concat, table.sort
 
 S.MAX_ENVS = 1500
-S.MAX_CERTS = 500
+S.MAX_CERTS = 1500             -- author keys (one per author of a stored envelope at most)
 S.TTL_SECONDS = 14 * 86400
 S.MAX_SKEW = 300
 S.POW_POST_BITS = 6
@@ -333,7 +335,12 @@ function S.IngestCert(cert, directSender)
         S.stats.rejectedSig = S.stats.rejectedSig + 1
         return false, "bad cert signature"
     end
+    return S.AdmitKey(author, kid, pub, ts, sig, directSender)
+end
 
+-- Admits (author, kid, pub) as the author's key under the cert trust rules, once its holder's signature checked out
+-- (a cert's, or a self-certifying envelope's). sig is the cert signature, nil for a key learned from an envelope.
+function S.AdmitKey(author, kid, pub, ts, sig, directSender)
     local incomingTrust = S.TRUST_GOSSIP
     if directSender and A.NormalizeAuthor(directSender) == author then
         incomingTrust = S.TRUST_DIRECT
@@ -664,16 +671,37 @@ function S.IngestEnvelope(env, directSender)
 
     local ak = author .. ":" .. kid
     local cert = S.GetCert(author, kid)
+    local pub = type(env.pub) == "string" and env.pub or nil
+    local verified = false
+    if cert and pub and cert.pub ~= pub then
+        S.stats.rejectedSig = S.stats.rejectedSig + 1
+        return false, "key mismatch"
+    end
     if not cert then
         if cacheHas(idx.rejKeys, "rejKeyCount", ak) then
-            -- signed by a key whose cert we refused (shadowed by a pinned / direct key): asking for the cert
-            -- again cannot help
+            -- signed by a key we refused (shadowed by a pinned / direct key)
             S.stats.rejectedCached = S.stats.rejectedCached + 1
             rejectRemember(rejKey)
             return false, "rejected key"
         end
-        S.stats.rejectedSig = S.stats.rejectedSig + 1
-        return false, "missing cert", author, kid
+        -- Self-certifying envelope: it carries its public key, kid = KeyId(pub), and its signature covers author and
+        -- kid - so a valid one proves what a self-signed cert proved: the key holder claims this author. Verify it
+        -- first, then admit the key under the same rules a cert met (pins, direct sender, shadowing).
+        if not pub or Crypto.KeyId(pub) ~= kid or not Crypto.ValidatePubKey(pub) then
+            S.stats.rejectedSig = S.stats.rejectedSig + 1
+            return false, "missing key"
+        end
+        if not Crypto.Verify(pub, S.EnvSignString(kind, author, kid, ts, pow, wire), sig) then
+            S.stats.rejectedSig = S.stats.rejectedSig + 1
+            return false, "invalid signature"
+        end
+        verified = true
+        local _, why = S.AdmitKey(author, kid, pub, ts, nil, directSender)
+        cert = S.GetCert(author, kid)
+        if not cert then
+            rejectRemember(rejKey)
+            return false, why or "key refused"
+        end
     end
     if directSender and A.NormalizeAuthor(directSender) == author and (cert.trust or 0) < S.TRUST_DIRECT then
         cert.trust = S.TRUST_DIRECT
@@ -734,7 +762,7 @@ function S.IngestEnvelope(env, directSender)
 
     -- Schnorr signature verification
     local signMsg = S.EnvSignString(kind, author, kid, ts, pow, wire)
-    if not Crypto.Verify(cert.pub, signMsg, sig) then
+    if not verified and not Crypto.Verify(cert.pub, signMsg, sig) then
         S.stats.rejectedSig = S.stats.rejectedSig + 1
         return false, "invalid signature"
     end
@@ -744,6 +772,7 @@ function S.IngestEnvelope(env, directSender)
         kind = kind,
         author = author,
         kid = kid,
+        pub = cert.pub,
         ts = ts,
         pow = pow,
         sig = sig,
@@ -791,7 +820,7 @@ function S.CreateSigned(kind, data)
     local sig = Crypto.Sign(id.priv, id.pub, S.EnvSignString(kind, id.author, id.kid, ts, pow, wire))
     if not sig then return nil, "signing failed" end
     local envId = S.MakeEnvId(kind, id.author, id.kid, ts, wire)
-    local env = { id = envId, kind = kind, author = id.author, kid = id.kid, ts = ts, pow = pow, sig = sig, wire = wire }
+    local env = { id = envId, kind = kind, author = id.author, kid = id.kid, pub = id.pub, ts = ts, pow = pow, sig = sig, wire = wire }
     local ok, res = S.IngestEnvelope(env, id.author)
     if not ok then return nil, res end
     return res
