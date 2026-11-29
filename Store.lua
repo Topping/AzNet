@@ -1071,8 +1071,7 @@ function S.MissingForBloom(bf, maxItems, shardIdx, shardBits)
     local mod = 2 ^ shardBits
     shardIdx = (floor(tonumber(shardIdx) or 0)) % mod
     local rdb = A.RealmDB()
-    local now = A.Now()
-    local cands = {}
+    local cands, pCands, rCands, vCands = {}, {}, {}, {}
     local peerHasKey = {}     -- author:kid of every envelope the summary contains => the peer holds that cert
     for id, e in pairs(rdb.envs) do
         if mod == 1 or (envShardByte(id, e) % mod == shardIdx) then
@@ -1082,12 +1081,43 @@ function S.MissingForBloom(bf, maxItems, shardIdx, shardBits)
                 -- Muted authors are served too: a mute is a local display filter (queries, scores), while the
                 -- store, its digest and what is relayed must be the same on every peer.
                 cands[#cands + 1] = e
+                if e.kind == "P" or e.kind == "D" then
+                    pCands[#pCands + 1] = e
+                elseif e.kind == "R" then
+                    rCands[#rCands + 1] = e
+                else
+                    vCands[#vCands + 1] = e
+                end
             end
         end
     end
-    sort(cands, function(a, b) return retentionPriority(a, now) > retentionPriority(b, now) end)
+    local function byNewest(a, b)
+        local ta, tb = a.ts or 0, b.ts or 0
+        if ta ~= tb then return ta > tb end
+        return a.id < b.id
+    end
+    if #pCands > 1 then sort(pCands, byNewest) end
+    if #rCands > 1 then sort(rCands, byNewest) end
+    if #vCands > 1 then sort(vCands, byNewest) end
     local out = {}
-    for i = 1, min(maxItems, #cands) do out[i] = cands[i] end
+    if #cands <= maxItems then
+        for i = 1, #pCands do out[#out + 1] = pCands[i] end
+        for i = 1, #rCands do out[#out + 1] = rCands[i] end
+        for i = 1, #vCands do out[#out + 1] = vCands[i] end
+    else
+        -- Stratified sync batch: keep root posts moving (40%), serve replies after roots (20%), and never starve votes
+        -- (40%, an even count so contiguous votes pack 2-per-frame in Wire.Flush). Trust/score stay in GarbageCollect.
+        local qP = min(#pCands, max(1, floor(maxItems * 0.4 + 0.5)))
+        local qR = min(#rCands, max(1, floor(maxItems * 0.2 + 0.5)))
+        local qV = min(#vCands, max(0, maxItems - qP - qR))
+        local rem = maxItems - qP - qR - qV
+        if rem > 0 then local add = min(#pCands - qP, rem); qP = qP + add; rem = rem - add end
+        if rem > 0 then local add = min(#rCands - qR, rem); qR = qR + add; rem = rem - add end
+        if rem > 0 then local add = min(#vCands - qV, rem); qV = qV + add; rem = rem - add end
+        for i = 1, qP do out[#out + 1] = pCands[i] end
+        for i = 1, qR do out[#out + 1] = rCands[i] end
+        for i = 1, qV do out[#out + 1] = vCands[i] end
+    end
     local c1, c2, c3, c4 = idx.dg[1], idx.dg[2], idx.dg[3], idx.dg[4]
     for i = 1, #cands do
         local h = idx.hk[cands[i].id]

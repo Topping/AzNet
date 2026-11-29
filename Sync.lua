@@ -38,13 +38,16 @@ Y.SYNC_BATCH_ITEMS = 10
 Y.SYNC_MAX_FRAMES = 14
 Y.MAX_SERVING_PEERS = 2
 Y.SERVING_PEER_LEASE = 90
+Y.CATCHUP_DIFF = 20
+Y.CATCHUP_LEASE = 45
+Y.MAX_INFLIGHT_SYNC = 2
 Y.SYNC_PEER_MIN_INTERVAL = 25
 Y.SYNC_PEER_FOLLOWUP_SEC = 3.0
 Y.SYNC_PEER_COOLDOWN = 90
 Y.SYNC_STALE_COOLDOWN = 300
 Y.PEER_ONLINE_TTL = 600
 Y.MAX_PEERS = 120
-Y.GUILD_RELAY_MAX_AGE = 300    -- an item that came in by unicast is relayed to GUILD up to this age (was 90 s)
+Y.GUILD_RELAY_MAX_AGE = 120    -- fresh unicast items relayed to GUILD when not in backlog catch-up
 
 local state = {
     nextGuildBeacon = nil,
@@ -134,14 +137,13 @@ local function pruneServingPeers(mNow, myDigest)
     local activeN = 0
     for name, rec in pairs(state.servingPeers) do
         local p = rdb.peers[name]
+        local lastIn = state.peerLastInboundAt[name] or rec.startedAt or -999
         if p and p.digest and p.digest == myDigest then
             clearCatchUp()
             return 0, 0
-        elseif mNow >= rec.untilAt or (p and p.offlineUntil and p.offlineUntil > now) then
+        elseif mNow >= rec.untilAt or (mNow - lastIn >= 25.0) or (p and p.offlineUntil and p.offlineUntil > now) then
             state.servingPeers[name] = nil
-            if p and p.offlineUntil and p.offlineUntil > now then
-                state.catchUpChosen[name] = nil
-            end
+            state.catchUpChosen[name] = nil
         else
             activeN = activeN + 1
         end
@@ -322,9 +324,9 @@ function Y.PeerChannel(peerName)
     return "WHISPER", peerName
 end
 
--- Whisper only to a player the client can see online right now: a character friend marked connected, or a
--- connected member of our group. Wire asks this for every whisper frame at send time (H2: no whisper may reach
--- an offline player). Without either API (old clients) whispers are not filtered.
+-- Whisper only to a player the client can see online right now: a character friend marked connected, an online
+-- guildmate on the guild roster, or a connected member of our group. Wire asks this for every whisper frame at
+-- send time (H2: no whisper may reach an offline player). Without any roster API (old clients) whispers are not filtered.
 local function whisperReachable(target)
     if type(target) ~= "string" or target == "" then return false end
     local p = A.RealmDB().peers[target]
@@ -345,6 +347,28 @@ local function whisperReachable(target)
             local okC, c = A.Quiet("UnitIsConnected", UnitIsConnected, short)
             if okC and c then return true end
         end
+    end
+    if type(GetNumGuildMembers) == "function" and type(GetGuildRosterInfo) == "function" then
+        checked = true
+        local mNow = A.MonoTime()
+        if state.guildOnlineAt ~= mNow then
+            local g = {}
+            local okN, total = pcall(GetNumGuildMembers)
+            total = (okN and A.Num(total)) or 0
+            for i = 1, min(500, total) do
+                local okM, name, _, _, _, _, _, _, _, online = pcall(GetGuildRosterInfo, i)
+                if okM and online and type(name) == "string" and not A.IsSecret(name) then
+                    local full = A.NormalizeAuthor(name)
+                    if full then
+                        g[full] = true
+                        g[A.ShortName(full)] = true
+                    end
+                end
+            end
+            state.guildOnline = g
+            state.guildOnlineAt = mNow
+        end
+        if state.guildOnline and (state.guildOnline[target] or state.guildOnline[short]) then return true end
     end
     return not checked
 end
@@ -501,11 +525,21 @@ local function isInGuild()
     return ok and g and true or false
 end
 
--- A guildmate heard on GUILD in the last 300 s is synced over GUILD itself: the summary is addressed to it, but
--- the answer reaches every guildmate that lacks the same items, and echo cancellation keeps it to one copy.
+-- A guildmate heard on GUILD in the last 300 s is synced unicast (BNET / WHISPER) in larger guilds so historical
+-- catch-up does not duplicate-deliver to every already-synced guildmate, falling back to GUILD broadcast for tiny
+-- guilds (<= 2 other adopters) or when our per-minute whisper target slots are busy (mass guild cold-join).
 local function guildHeard(peer, mNow)
     local at = peer and state.chanPeers.GUILD[peer]
     return at ~= nil and (mNow - at) <= 300 and isInGuild()
+end
+
+local function guildSyncPreferred(peer, mNow)
+    if not guildHeard(peer, mNow) then return false end
+    local pChan = Y.PeerChannel(peer)
+    if pChan == "BNET" then return false end
+    if crowdSize("GUILD", mNow) <= 2 then return true end
+    if not whisperReachable(peer) then return true end
+    return not Wire.CanWhisperTarget(peer, mNow)
 end
 
 -- (cert is unused: an envelope carries its key, so no cert travels with it.)
@@ -616,8 +650,8 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
     local force = opts and opts.force or false
     local isFollowUp = opts and opts.followUp or false
     pruneServingPeers(mNow, myDigest)
-    if (myCount == 0 and knownPeerCount > 0) or (knownPeerCount - myCount >= Y.SYNC_BATCH_ITEMS) then
-        state.catchUpUntil = state.catchUpUntil or (mNow + 120)
+    if (myCount == 0 and knownPeerCount > 0) or (knownPeerCount - myCount >= Y.CATCHUP_DIFF) then
+        state.catchUpUntil = state.catchUpUntil or (mNow + Y.CATCHUP_LEASE)
     end
     if state.catchUpUntil then
         local okSlot, _, _, retrySlotWait = acquireServingSlot(targetPeer, mNow, myDigest, force)
@@ -626,6 +660,29 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
             if knownPeerDigest and not state.peerFollowUp[targetPeer] then
                 state.peerFollowUp[targetPeer] = {
                     dueAt = mNow + (retrySlotWait or 8.0),
+                    peerDigest = knownPeerDigest,
+                    deferred = true,
+                }
+            end
+            return false
+        end
+    elseif not force and not isFollowUp then
+        -- Bound concurrent steady-state Q syncs so 5 friends advertising a new digest do not all serve duplicates.
+        local now = A.Now()
+        local inFlight = 0
+        for other, at in pairs(state.peerSyncAt) do
+            if other ~= targetPeer and mNow - at < 10.0 then
+                local op = rdb.peers[other]
+                if not op or (op.digest ~= myDigest and not (op.offlineUntil and op.offlineUntil > now)) then
+                    inFlight = inFlight + 1
+                end
+            end
+        end
+        if inFlight >= Y.MAX_INFLIGHT_SYNC then
+            state.slottedSync[targetPeer] = nil
+            if knownPeerDigest and not state.peerFollowUp[targetPeer] then
+                state.peerFollowUp[targetPeer] = {
+                    dueAt = mNow + 5.0,
                     peerDigest = knownPeerDigest,
                     deferred = true,
                 }
@@ -670,7 +727,11 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
 
     local sIdx = opts and opts.shardIdx
     if sIdx == nil then
-        sIdx = (state.peerShardCursor[targetPeer] or 0) % mod
+        local cur = state.peerShardCursor[targetPeer]
+        if cur == nil then
+            cur = (string.byte(targetPeer, 1) or 0) * 31 + (string.byte(targetPeer, 2) or 0) * 7 + #targetPeer
+        end
+        sIdx = cur % mod
         if not (opts and opts.sameShard) then
             state.peerShardCursor[targetPeer] = (sIdx + 1) % mod
         end
@@ -695,25 +756,32 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
     end
     local prevRem = opts and opts.shardsRemaining
     local shardsRem = (prevRem ~= nil) and prevRem or (mod - 1)
+    local qKey = "SQ_" .. targetPeer .. ":" .. tostring(sIdx)
+    local viaG = guildSyncPreferred(targetPeer, mNow)
+    local qChan, qTarget
+    if viaG then qChan, qTarget = "GUILD", nil else qChan, qTarget = Y.PeerChannel(targetPeer) end
     state.peerFollowUp[targetPeer] = {
         dueAt = mNow + Y.SYNC_PEER_FOLLOWUP_SEC,
         peerDigest = knownPeerDigest,
         lastShardIdx = sIdx,
         shardBits = bits,
         shardsRemaining = shardsRem,
+        qChan = qChan,
+        qTarget = qTarget,
+        qKey = qKey,
     }
 
-    if guildHeard(targetPeer, mNow) then
-        return Wire.Enqueue((Y.MakeSummary("Q", sIdx, bits, targetPeer)), "GUILD", nil, Wire.PRI_LOW, "SQ_" .. targetPeer)
+    if viaG then
+        return Wire.Enqueue((Y.MakeSummary("Q", sIdx, bits, targetPeer)), "GUILD", nil, Wire.PRI_LOW, qKey)
     end
     local summary = Y.MakeSummary("Q", sIdx, bits)
-    return Y.EnqueueToPeer(targetPeer, summary, Wire.PRI_LOW, "SQ_" .. targetPeer)
+    return Wire.Enqueue(summary, qChan, qTarget, Wire.PRI_LOW, qKey)
 end
 
 -- Queue one stored envelope for a peer (it carries its key: no cert goes with it).
 -- frameCap: optional remaining wire-frame budget; returns the number of wire frames queued (0 if skipped).
 -- viaGuild: answer on GUILD (the request came in there).
-local function sendEnvelopeTo(peer, env, peerHasKey, allowOverflow, frameCap, viaGuild)
+local function sendEnvelopeTo(peer, env, peerHasKey, allowOverflow, frameCap, viaGuild, serveTag)
     local chan, target
     if viaGuild then chan, target = "GUILD", nil else chan, target = Y.PeerChannel(peer) end
     local eLine = Wire.EncodeEnvelope(env)
@@ -721,7 +789,7 @@ local function sendEnvelopeTo(peer, env, peerHasKey, allowOverflow, frameCap, vi
     if frameCap and not allowOverflow and totalFrames > frameCap then
         return 0, true
     end
-    Wire.Enqueue(eLine, chan, target, Wire.PRI_LOW, env.id, true)
+    Wire.Enqueue(eLine, chan, target, Wire.PRI_LOW, env.id, serveTag or true)
     return totalFrames, false
 end
 
@@ -909,7 +977,7 @@ local function handlePayload(line, chan, sender)
 
         -- Digest mismatch!
         local fullCrowd = max(crowd, crowdSize(chan, mNow))
-        local senderIsNewcomer = (peerCount == 0) or (myCount - peerCount >= Y.SYNC_BATCH_ITEMS)
+        local senderIsNewcomer = (peerCount == 0) or (myCount - peerCount >= Y.CATCHUP_DIFF)
         if chan == "WHISPER" or chan == "BNET" then
             if senderIsNewcomer then
                 -- Do not push a 201-byte Bloom summary at a cold/backlog peer: reply with our compact beacon so the
@@ -937,8 +1005,8 @@ local function handlePayload(line, chan, sender)
             -- Broadcast peer holds at least as much as we do (and another digest): volunteer to pull.
             suppressChannelTimer(chan, mNow - 45)
             local activeSrv, chosenSrv = pruneServingPeers(mNow, myDigest)
-            if (myCount == 0 and peerCount > 0) or (peerCount - myCount >= Y.SYNC_BATCH_ITEMS) then
-                state.catchUpUntil = state.catchUpUntil or (mNow + 120)
+            if (myCount == 0 and peerCount > 0) or (peerCount - myCount >= Y.CATCHUP_DIFF) then
+                state.catchUpUntil = state.catchUpUntil or (mNow + Y.CATCHUP_LEASE)
             end
             local inCU = (state.catchUpUntil ~= nil)
             if (not inCU or (activeSrv < Y.MAX_SERVING_PEERS and chosenSrv < Y.MAX_SERVING_PEERS)) and not state.slottedSync[sender] then
@@ -964,7 +1032,9 @@ local function handlePayload(line, chan, sender)
                 return
             end
         else
-            Wire.DropServeTo(Y.PeerChannel(sender))
+            local uChan, uTarget = Y.PeerChannel(sender)
+            Wire.DropServeTo(uChan, uTarget, shard)
+            if guildSyncPreferred(sender, mNow) then viaGuild = true end
         end
         local sIdxS, sBitsS = string.match(shard, "^(%d+)%.(%d+)$")
         local sIdx, sBits = tonumber(sIdxS), tonumber(sBitsS)
@@ -986,8 +1056,8 @@ local function handlePayload(line, chan, sender)
         local pRec = A.RealmDB().peers[sender]
         local peerCnt = (pRec and pRec.envCount) or 0
         pruneServingPeers(mNow, myDigest)
-        if (myCount == 0 and peerCnt > 0) or (peerCnt - myCount >= Y.SYNC_BATCH_ITEMS) then
-            state.catchUpUntil = state.catchUpUntil or (mNow + 120)
+        if (myCount == 0 and peerCnt > 0) or (peerCnt - myCount >= Y.CATCHUP_DIFF) then
+            state.catchUpUntil = state.catchUpUntil or (mNow + Y.CATCHUP_LEASE)
         end
         local okSlot, retrySlotWait = true, nil
         if wantReplyA and state.catchUpUntil then
@@ -997,7 +1067,7 @@ local function handlePayload(line, chan, sender)
         local frameBudget = needReplyA and (Y.SYNC_MAX_FRAMES - 1) or Y.SYNC_MAX_FRAMES
         local framesUsed, sentItems = 0, 0
         for i = 1, #missing do
-            local used, capped = sendEnvelopeTo(sender, missing[i], peerHasKey, sentItems == 0, frameBudget - framesUsed, viaGuild)
+            local used, capped = sendEnvelopeTo(sender, missing[i], peerHasKey, sentItems == 0, frameBudget - framesUsed, viaGuild, shard)
             if capped then break end
             framesUsed = framesUsed + used
             sentItems = sentItems + 1
@@ -1010,17 +1080,23 @@ local function handlePayload(line, chan, sender)
             state.peerShardCursor[sender] = (aIdx + 1) % (2 ^ myBits)
             state.peerRxSinceSync[sender] = 0
             state.peerRxFramesSinceSync[sender] = 0
+            local aKey = "SA_" .. sender .. ":" .. tostring(aIdx)
+            local aChan, aTarget
+            if viaGuild then aChan, aTarget = "GUILD", nil else aChan, aTarget = Y.PeerChannel(sender) end
             state.peerFollowUp[sender] = {
                 dueAt = mNow + Y.SYNC_PEER_FOLLOWUP_SEC,
                 peerDigest = peerDigest,
                 lastShardIdx = aIdx,
                 shardBits = myBits,
                 shardsRemaining = (2 ^ myBits) - 1,
+                qChan = aChan,
+                qTarget = aTarget,
+                qKey = aKey,
             }
             if viaGuild then
-                Wire.Enqueue((Y.MakeSummary("A", aIdx, myBits, sender)), "GUILD", nil, Wire.PRI_LOW, "SA_" .. sender)
+                Wire.Enqueue((Y.MakeSummary("A", aIdx, myBits, sender)), "GUILD", nil, Wire.PRI_LOW, aKey)
             else
-                Y.EnqueueToPeer(sender, (Y.MakeSummary("A", aIdx, myBits)), Wire.PRI_LOW, "SA_" .. sender)
+                Wire.Enqueue((Y.MakeSummary("A", aIdx, myBits)), aChan, aTarget, Wire.PRI_LOW, aKey)
             end
         elseif wantReplyA and not okSlot and not state.peerFollowUp[sender] then
             state.peerFollowUp[sender] = {
@@ -1114,6 +1190,7 @@ local function handlePayload(line, chan, sender)
             local stored = reason
             if (chan == "WHISPER" or chan == "BNET" or chan == "GUILD") and state.servingPeers[sender] then
                 state.servingPeers[sender].untilAt = mNow + Y.SERVING_PEER_LEASE
+                if state.catchUpUntil then state.catchUpUntil = max(state.catchUpUntil, mNow + 30) end
                 local pSrv = A.RealmDB().peers[sender]
                 if pSrv and pSrv.digest and pSrv.digest == (Store.Digest()) then
                     clearCatchUp()
@@ -1124,9 +1201,10 @@ local function handlePayload(line, chan, sender)
             if (chan == "WHISPER" or chan == "BNET") and not state.catchUpUntil and isInGuild()
                 and (A.Now() - (stored.ts or 0) <= Y.GUILD_RELAY_MAX_AGE)
                 and state.pendingGuildRelayCount < 24 and not state.pendingGuildRelay[stored.id] then
+                local gSpan = min(10.0, 1.5 + crowdSize("GUILD", mNow) * 0.08)
                 state.pendingGuildRelay[stored.id] = {
                     env = stored,
-                    dueAt = mNow + 0.5 + random() * 3.5,
+                    dueAt = mNow + 0.25 + random() * gSpan,
                 }
                 state.pendingGuildRelayCount = state.pendingGuildRelayCount + 1
             end
@@ -1134,11 +1212,13 @@ local function handlePayload(line, chan, sender)
             -- and ONLY when we actually hold a cross-bridge link (e.g., BNet / non-guild friend / Guild)!
             local hasBridge = isInGuild() or (A.DB().cfg.friendBridge and (next(stateBNet.byPeer) ~= nil or #Y.ScanCharFriends() > 0))
             if hasBridge and not state.dirtyBridgeAt then
-                local wait = (stored.kind == "V") and jitter(12.0, 8.0) or jitter(2.5, 2.5)
+                local wait = (stored.kind == "V") and jitter(5.0, 4.0) or jitter(2.5, 2.5)
                 state.dirtyBridgeAt = max(mNow + wait, state.lastDirtySent + 12.0)
                 state.dirtyFromChan = chan
             end
-            if stored.kind == "R" and stored.data and stored.data.root and not Store.RawEnvelope(stored.data.root) then
+            local sfu = state.peerFollowUp[sender]
+            local walkingShards = sfu and not sfu.deferred and (sfu.shardsRemaining or 0) > 0
+            if not walkingShards and stored.kind == "R" and stored.data and stored.data.root and not Store.RawEnvelope(stored.data.root) then
                 Y.RequestMissing(sender, { stored.data.root }, chan == "GUILD")
             end
         end
@@ -1188,6 +1268,9 @@ function Y.Tick(mNow)
             local hitBatchCap = (rxCount >= Y.SYNC_BATCH_ITEMS or rxFrames >= (Y.SYNC_MAX_FRAMES - 2))
             if not p or (p.offlineUntil and p.offlineUntil > now) or (p.digest and p.digest == myDigest) then
                 state.peerFollowUp[peerName] = nil
+            elseif fu.qKey and Wire.HasQueued(fu.qChan, fu.qTarget, fu.qKey) then
+                -- Previous S summary has not left our outbound queue yet: wait instead of phantom-walking shards.
+                fu.dueAt = mNow + 2.0
             elseif hitBatchCap then
                 if firedFollowUps < 2 then
                     state.peerFollowUp[peerName] = nil
@@ -1213,7 +1296,7 @@ function Y.Tick(mNow)
                         firedFollowUps = firedFollowUps + 1
                     end
                 end
-            elseif fu.deferred and (p.envCount or 0) >= myCount then
+            elseif fu.deferred and (p.envCount or 0) + 4 >= myCount then
                 if firedFollowUps < 2 then
                     state.peerFollowUp[peerName] = nil
                     if Y.SendSyncSummary(peerName, p.digest or fu.peerDigest) then

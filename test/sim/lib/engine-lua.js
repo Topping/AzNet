@@ -116,10 +116,16 @@ C_FriendList = {
     return { name = full, connected = connected, mobile = false }
   end,
 }
--- Group roster by name (live): UnitInParty / UnitInRaid / UnitIsConnected.
+-- Group & guild roster by name (live): UnitInParty / UnitInRaid / UnitIsConnected / GetGuildRosterInfo.
 function UnitInParty(n) local g = __hostGroupMember(n); return g end
 function UnitInRaid(n) local g = __hostGroupMember(n); if g and __hostState(2) then return 1 end return nil end
 function UnitIsConnected(n) local g, c = __hostGroupMember(n); return (g and c) and true or false end
+function GetNumGuildMembers() local n = __hostNumGuild(); return n, n, n end
+function GetGuildRosterInfo(i)
+  local full, on = __hostGuildByIdx(i)
+  if not full then return nil end
+  return full, "", 1, 80, "", "", "", "", on
+end
 function __fire(ev, a1, a2, a3, a4)
   for i = 1, #__frames do
     local f = __frames[i]
@@ -373,6 +379,14 @@ class LuaEngine {
         const f = self._playerOf(a.str(1)), g = w.groupOf[i];
         const inG = f >= 0 && f !== i && g >= 0 && w.groupOf[f] === g;
         a.retBool(inG); a.retBool(inG && w.online[f] === 1);
+      },
+      __hostNumGuild(p, a) { const gid = w.guild[i]; a.retInt(gid >= 0 ? w.guilds[gid].members.length : 0); },
+      __hostGuildByIdx(p, a) {
+        const gid = w.guild[i];
+        if (gid < 0) return a.retNil();
+        const f = w.guilds[gid].members[a.int(1) - 1];
+        if (f === undefined) return a.retNil();
+        a.retStr(self.fullName(f)); a.retBool(w.online[f] === 1);
       },
       __hostGot(p, a) { self._got(i, a.str(1), a.str(2)); },
       __hostRx(p, a) {

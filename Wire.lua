@@ -62,6 +62,16 @@ local reachableFn = nil      -- set by Sync: may a whisper to this target go out
 -- fn(target) -> false if the client can see that a whisper would not arrive (target offline). Asked for every
 -- whisper frame at the moment it would be sent, however long it waited in the queue.
 function W.SetReachable(fn) reachableFn = fn end
+
+function W.CanWhisperTarget(target, now)
+    now = now or A.MonoTime()
+    if target and whisperTargets[target] and now - whisperTargets[target] < 60 then return true end
+    local n = 0
+    for k, at in pairs(whisperTargets) do
+        if now - at >= 60 then whisperTargets[k] = nil else n = n + 1 end
+    end
+    return n < W.WHISPER_TARGETS_PER_MIN - 1
+end
 local inboundRate = {}       -- sender -> { windowAt, bytes }
 local reassembly = {}        -- sender..":"..msgId -> { tot, got, parts, at }
 local msgSeq = 0
@@ -258,14 +268,20 @@ function W.CancelEcho(dedupKey, chan)
     end
 end
 
--- A fresh summary from a peer supersedes the batch still queued for it (the new answer is computed from the newer
--- Bloom), and a peer that announces our digest needs nothing: drop the unsent serve entries for (chatType, target).
-function W.DropServeTo(chatType, target)
+function W.HasQueued(chatType, target, dedupKey)
+    if not dedupKey then return false end
+    return queuedByKey[chatType .. ":" .. tostring(target or "") .. ":" .. dedupKey] ~= nil
+end
+
+-- A fresh summary from a peer supersedes any queued batch for that SAME shard, and a peer that announces our digest
+-- (serveTag == nil) needs nothing at all: drop matching unsent serve entries for (chatType, target).
+function W.DropServeTo(chatType, target, serveTag)
     for p = W.PRI_NORMAL, W.PRI_LOW do
         local q = queues[p]
         for i = #q, 1, -1 do
             local it = q[i]
-            if it.serve and it.idx == 1 and it.chatType == chatType and it.target == target then
+            if it.serve and (not serveTag or it.serve == true or it.serve == serveTag)
+                and it.idx == 1 and it.chatType == chatType and it.target == target then
                 if it.key then queuedByKey[it.key] = nil end
                 remove(q, i)
                 W.stats.superseded = W.stats.superseded + 1
@@ -398,17 +414,27 @@ function W.Flush(now)
     local instanced = inInstance()
     local sentThisTick = 0
 
-    -- Highest priority first; inside a queue the first of its 32 oldest entries whose message class has budget
-    -- goes (a whisper waiting for its bucket does not hold up a GUILD frame). The byte bucket is shared and never
+    -- Highest priority first; inside a queue prefer a ready broadcast frame over unicast (one GUILD message reaches
+    -- the whole guild, so BNET must not drain the shared byte bucket ahead of it). The byte bucket is shared and never
     -- skipped: if the chosen frame does not fit, nothing of lower rank goes either.
     while sentThisTick < 6 do
         local q, i, head = nil, nil, nil
         for p = W.PRI_HIGH, maxPrio do
             local qq = queues[p]
-            for k = 1, min(#qq, 32) do
+            local lim = min(#qq, 32)
+            local fbK, fbIt = nil, nil
+            for k = 1, lim do
                 local it = qq[k]
-                if msgBudgetOk(it.chatType, it.target, instanced) then q, i, head = qq, k, it; break end
+                if msgBudgetOk(it.chatType, it.target, instanced) then
+                    if it.chatType ~= "WHISPER" and it.chatType ~= "BNET" then
+                        q, i, head = qq, k, it
+                        break
+                    elseif not fbIt then
+                        fbK, fbIt = k, it
+                    end
+                end
             end
+            if not head and fbIt then q, i, head = qq, fbK, fbIt end
             if head then break end
         end
         if not head then return end
@@ -428,7 +454,7 @@ function W.Flush(now)
             local total = 1 + #frameText + 5
             for p = W.PRI_HIGH, maxPrio do
                 local qq = queues[p]
-                for k = 1, min(#qq, 32) do
+                for k = 1, min(#qq, 64) do
                     local it = qq[k]
                     if it ~= head and it.idx == 1 and #it.frames == 1 and it.chatType == head.chatType and it.target == head.target
                         and total + #it.frames[1] + 5 <= W.MAX_FRAME then
