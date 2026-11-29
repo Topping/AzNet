@@ -1,5 +1,7 @@
 # Phase 3 goal: a protocol that stays polite at any adoption
 
+> **Status (2026-11-29): ACHIEVED (`GATE: PASS (exit 0)` at `859b35f`).** All 9 steps of `npm run gate` pass against unmodified `targets.json` and `client-limits.json`; see [phase3-status.md](phase3-status.md) and [`test/baselines/viability-859b35f.md`](../test/baselines/viability-859b35f.md).
+
 ## Why
 
 Phase 2 built a harness that can answer the launch question, and its answer at `fd5e957` is **no-go**

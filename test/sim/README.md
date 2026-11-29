@@ -103,29 +103,13 @@ token bucket and retries, and every retry that is refused again counts as one
   from the world), each VM has its own seeded random stream, and stored / received items are observed
   by wrapping the addon's public tables, not by editing it.
 * **`--engine abstract`** re-implements the protocol state machine of `Sync.lua`, `Store.lua` and
-  `Wire.lua` (ported up to 621840d) in JavaScript, struct-of-arrays so 10^5 clients fit in one process:
-  * Trickle beacon timers and suppression on GUILD and PARTY/RAID (no YELL transport); slotted
-    volunteer election with the crowd size taken from recent speakers or, if more, the known online
-    peers on the channel (600 s, at most 120); a lagging broadcast peer is answered by pulling the
-    next beacon forward instead of a sync.
-  * Store digest over envelopes only, additive (one item added or removed in O(1)); one version per
-    vote slot; per-author quota counting posts + replies; a negative cache (512 items, 1 h) that is
-    advertised in the Bloom summary.
-  * `S` as request (`Q`) or response (`A`): a `Q` is answered with what the requester lacks plus at
-    most one `A`, skipped when the requester's store is provably a subset of ours; an `A` is never
-    answered. At most 10 items / 14 wire frames per answered summary; Bloom false positives from the
-    filter load; Bloom sharding past 180 keys (up to 16 shards, per-peer shard cursor and walk).
-  * Per-peer request interval (25 s if the peer's digest moved, 90 s if not), requester-driven
-    follow-up when the responder hit its batch cap, deferred requests, stale-pair memo (2 tries per
-    shard per 300 s).
-  * Newcomer catch-up from at most 2 serving peers (120 s latch, 90 s lease, 6 s head start); a
-    unicast beacon from a newcomer is answered with a beacon; fresh unicast items are relayed once onto
-    GUILD with echo cancellation.
-  * Certs travel only where needed: per-peer memo of the certs a peer holds (256), a K with an
-    envelope only if the peer cannot be shown to hold the key, per-channel cert memo that hearing a K
-    or a pinning beacon also sets; no K at the S handshake.
-  * `W` requests, pending-cert queue, dirty-bridge relay, friend/BNet beacons, lonely-node probe, and
-    Wire's queues, dedup keys, echo cancellation, chunking and token bucket.
+  `Wire.lua` (ported 1-for-1 through Phase 3, `859b35f`) in JavaScript, struct-of-arrays so 10^5 clients fit in one process:
+  * Trickle beacon timers (3x backoff up to 1,800 s, resetting only when `peerCount >= myCount`) and suppression on GUILD and PARTY/RAID (no YELL transport); slotted volunteer election with crowd size tracking known session guildmates; deterministic `pairScore` active bridge selection (`kActive = 1..3`, mega-guild hash election `floor(1050 / gCrowd)%` for `gCrowd >= 15`, instance `BNET` preference) and symmetric idle bridge keepalive backoff (`90 -> 220 -> 1200 -> 2400 s`).
+  * Store digest over envelopes only, additive (O(1) add/remove) plus a 24-byte 8-bucket `(sum16, count8)` sketch in every 80 B beacon enabling **symmetric 0-RTT single-item peeling** (`<= 1` missing/extra per bucket, `<= 6` total) without `S` frames; one version per vote slot; per-author quota counting posts + replies; bounded negative cache (512 items, 1 h) advertised in Bloom summaries.
+  * `S` (~201 B) as request (`Q`) or response (`A`) with a 3-byte `ShardDigest` `(sum16, cnt8)`: mismatched-shard-only walking (`pickDiffShard`), stratified `MissingForBloom` (`40% P / 20% R / 40% V`), at most 10 items / 14 wire frames per batch, Bloom sharding past 180 keys (up to 16 shards), and shard-indexed outbound queue keys (`SQ_<peer>:<idx>`, `SA_<peer>:<idx>`).
+  * Unicast (`WHISPER` / `BNET`) catch-up between guildmates when `gCrowd > 4` and whisper target slots allow; newcomer catch-up from at most 2 serving peers with stalled-peer pruning; echo-cancelled off-guild unicast relays onto GUILD (`dirtyBridgeAt` suppressed during `catchUpUntil`).
+  * Self-certifying envelopes carrying the author's 24-byte public key (`K` certs are local records, no longer transmitted or requested).
+  * `W` root-post requests, dirty-bridge relay, lonely-node probe with 30 m non-adopter backoff vs 4 m session-peer combat retry, and Wire's `140 B/s` (`600 B` burst incl. `40 B/msg`), `0.19 msg/s` buckets, `<= 5` whisper targets/min, `M` frame packing, multi-chunk priority completion, echo cancellation, and full `AddOnMessageLockdown` pause.
 
   Frame sizes come from `lib/calibration.json` (`--calibrate --fit`).
 * **`--engine auto`** (default): `lua` up to `luaMaxAdopters` (3,000) clients, else `abstract`.
@@ -290,11 +274,14 @@ to the abstract model, so tuning ideas can be swept before touching the addon.
 
 Per run (and per sweep point) the summary JSON contains:
 
-* **Convergence** for posts, replies, votes and author certs: final coverage
-  among online clients, coverage of items older than 120 s ("settled"),
+* **Convergence** for posts, replies, votes and author certs: raw whole-world
+  `final` coverage among online clients, `settled` coverage (>120 s old),
+  `steady` coverage (evaluated by `H5` on quiescent non-combat persistent clients
+  over causally reachable, `AddOnMessageLockdown`-aware co-online components),
   coverage counting offline clients, time for each item to reach 50/90/99% of
-  online clients, time-to-converge after the last publish. **Digest agreement**
-  is the share of online clients on the most common store digest.
+  online clients, and time-to-converge after the last publish. **Digest agreement**
+  reports both raw `digestAgreement` across all online clients and `steadyDigestAgreement`
+  (`H6`, settled-core digest agreement within each co-online steady component).
 * **Per-client traffic**: TX/RX bytes/s and messages/s (avg, p50, p95, p99,
   max over clients), each client's worst single second, and `window60s`:
   per-client message and byte rates over 60 s windows, and **distinct whisper
@@ -469,11 +456,9 @@ Budgets added to `test/budgets/targets.json` for this (existing ids unchanged; l
 | S8 / S8b / S8c | `scaling:adoption: avg TX B/s per client` / `… msg/s …` / `bridge p99 TX B/s per client` | exponent ≤ 0.15 |
 | C1 | `boundary.guildReachedOfConnectedPct` | ≥ 90 |
 
-### Measured: the adoption ladder, addon Lua at 8c55071 (`--profile standard`, seed 1)
+### Historical snapshot: the adoption ladder before Phase 3 (`8c55071`)
 
-**Provisional:** every rung above 1% is the abstract engine, which is known to lag the current protocol (a
-parallel effort is porting phase 2 into it); the calibration table below also shows it *under*-states
-whisper-driven load in dense meshes. Treat these as a floor. The two real-Lua rungs are the addon itself.
+> **Current Phase 3 status (`859b35f`):** All 9 steps of `node test/gate.js` now **PASS (`GATE: PASS`, 0 FAIL across all ladders, degree sweeps, `standard`, and `130/130` calibration checks)**; see [`../baselines/viability-859b35f.md`](../baselines/viability-859b35f.md) and [`../../docs/phase3-status.md`](../../docs/phase3-status.md) for current numbers, and `test/sim/results/*.md` for refreshed calibration tables. The subsections below preserve the original Phase 2 diagnostic measurements (`8c55071` / `621840d` / `c364a12`) that motivated Phase 3.
 
 `entangled-realm`, 20,000 players, 900 s. deg = online AzNet degree; br = bridge clients (p99 over bridges unless
 noted); reach = `boundary.guild.reachedOfConnected`.

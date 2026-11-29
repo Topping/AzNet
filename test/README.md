@@ -160,19 +160,11 @@ ChatThrottleLib's halved output after login/zoning, any aggregate disconnect thr
 Forever has one mega-realm per ruleset and region, so cross-realm whisper failure is not modelled.
 
 How the addon reacts to the result codes today (`Wire.lua`, read from the code; not changed by the harness):
-- **4**, 9, 11, 12 and any other non-zero result except 3/8: treated as a permanent failure. The queue entry
-  (with all remaining chunks of a multi-frame payload) is removed, `Wire.stats.sendErrors` is incremented, nothing
-  is retried or re-queued by `Wire`, and no tokens of its byte bucket are charged. The addon no longer sends YELL
-  at all (the YELL beacon / broadcast paths were removed from `Sync.lua`; before that every YELL copy was built,
-  queued, refused and rebuilt at the next interval).
-- **3 / 8 (throttle)**: `bucket.tokens = 0` and `Flush` returns; the entry stays at the head of its queue. The byte
-  bucket refills at 600 B/s, so the same frame is retried after ~0.4 s (2-3 attempts per second against a server
-  allowance of 1 message/s) with no backoff, and while it waits it blocks everything queued behind it, including
-  whispers that the server would not throttle, and all lower priorities.
-- During an encounter the addon pauses its NORMAL/LOW queues (`A.InLockdown` checks `InCombatLockdown` and
-  `IsEncounterInProgress`) but still sends HIGH-priority own actions, which result 11 then drops for good. It does
-  not consult `C_ChatInfo.InChatMessagingLockdown()` (keystone runs and PvP matches outside encounters).
-- Battle.net: the addon calls `C_BattleNet.SendGameData` when it exists and falls back to `BNSendGameData`.
+- **Pre-send reachability & message budgets**: `Wire.Flush` checks `reachableFn` right before sending any `WHISPER` (dropping queued whispers cleanly if the target went offline), enforces a shared `140 B/s` (`600 B` burst, charging `40 B` overhead per message) byte bucket plus `0.19 msg/s` (`3` burst) broadcast and whisper buckets (instance whispers spend both) and `<= 5` distinct whisper targets per 60 s, and packs small single-frame payloads for the same destination into `M` frames. The addon no longer sends `YELL` at all.
+- **4**, 9, 11, 12 and any other non-zero result except 3/8: treated as a permanent failure. The queue entry is removed, `Wire.stats.sendErrors` is incremented, and the attempt still charges the byte/message buckets so permanent failures cannot loop for free.
+- **3 / 8 (throttle)**: `bucket.tokens = 0` and `Flush` returns; the entry stays in its queue until tokens refill.
+- **Lockdown**: `Wire.Flush` and `Sync.Tick` return immediately during `A.InLockdown()` (`InCombatLockdown` or `IsEncounterInProgress`), holding **all** priority queues (`HIGH`, `NORMAL`, `LOW`) until the encounter ends so zero sends hit result 11 (`AddOnMessageLockdown`).
+- Battle.net: the addon calls `C_BattleNet.SendGameData` when it exists and falls back to `BNSendGameData` (`MAX_BNET_FRAME = 250`).
 
 ## What each metric means
 
@@ -302,8 +294,7 @@ budget is violated ("not measured" rows - e.g. micro budgets without `--micro` -
   `notGuarded` with its mean ± standard error, with a warning at generation time. The guard records current
   behaviour, including the tier-500 weaknesses; it catches getting worse, it is not a target. A check marks
   micro rows whose measurement is only noise with `(noise)`.
-- `budgets/targets.json` - **where the protocol has to get to.** Many of these fail today; the table in
-  `baselines/` is the work list.
+- `budgets/targets.json` - **where the protocol has to get to** (all target budgets now pass across the full 9-step launch gate; see `baselines/viability-859b35f.md` and `docs/phase3-status.md`).
 
 | Target | Limit | Rationale / source |
 |---|---|---|
@@ -364,9 +355,8 @@ Rules of thumb:
 `baselines/phase2-baseline.md`: tiers 20/80/200/500 x 10 seeds plus all micro-scenarios (3 seeds),
 default settings (wasmoon, per-vm RNG, `--client-limits forever`), with the target-budget table.
 `baselines/phase2-antientropy.md` is the same profile after the anti-entropy changes (whole-run micro deltas);
-`baselines/phase2-antientropy-windowed.md` is the current reference: windowed micro costs on 5 seeds, checked
-against the regression guard generated from the same code. `baselines/viability-<commit>.md` is the realm
-simulator's launch go/no-go (see `test/sim/README.md`).
+`baselines/phase2-antientropy-windowed.md` is the Phase 2 windowed micro-cost reference on 5 seeds.
+`baselines/viability-859b35f.md` is the current Phase 3 realm-simulator launch gate **GO** baseline (`GATE: PASS (exit 0)`, superseding `baselines/viability-fd5e957.md`; see `docs/phase3-status.md` and `test/sim/README.md`).
 
 Only the `.md` summaries are committed. The full result JSON (several MB per profile) is written next to them
 when you regenerate, and is gitignored:

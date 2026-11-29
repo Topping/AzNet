@@ -14,7 +14,9 @@ Where things are:
   `server.byChannel`, `amplification`, `clientLimits`, `boundary`.
 - `test/run-sims.js` + `test/load-sim.js` are the load-sim tiers (README: `test/README.md`).
 - `node test/gate.js [--quick]` writes every step's log and JSON to `test/gate-out/` plus `digest.txt`.
-- Budgets and their meaning: `test/budgets/targets.json`; the phase goal: `docs/phase3-goal.md`.
+- Budgets and their meaning: `test/budgets/targets.json`; the phase goal: `docs/phase3-goal.md`;
+  current Phase 3 status & launch-gate baseline (`GATE: PASS` at `859b35f`): `docs/phase3-status.md`
+  and `test/baselines/viability-859b35f.md`.
 
 How to work:
 1. Run only what the question needs; prefer reading existing output under `test/gate-out/` or a given

@@ -1,40 +1,40 @@
-# AzNet: A Serverless, Adversarial-Resistant P2P Internet Inside World of Warcraft
+# AzNet: A Serverless, Adversarial-Resistant P2P Mesh Inside World of Warcraft
 
-**Version 0.1 · Protocol Prefix `AzNet1` · Client Target `Interface: 16001` (`iZeroth` SDK v2)**
+**Protocol Prefix `AzNet1` · Client Target `Interface: 16001` (WoW Forever `1.60.1`) · `iZeroth` Layer-1 Transport**
 
 ---
 
 ## Abstract
 
-World of Warcraft addons run inside a strict, deterministic Lua 5.1 sandbox with **no HTTP sockets, no external sidecars, no central database, and a 255-byte ceiling per invisible addon packet**. Worse, every participant on the network has full read access to the addon's source code, ruling out shared secrets, API keys, or security-through-obscurity.
+World of Warcraft addons run inside a strict, deterministic Lua 5.1 sandbox with **no HTTP sockets, no external sidecars, no central database, strict per-prefix message throttles, and a 255-byte ceiling per invisible addon packet**. Worse, every participant on the network has full read access to the addon's source code, ruling out shared secrets, API keys, or security-through-obscurity.
 
-**AzNet** turns online players themselves into a decentralized, store-and-forward mesh network—combining **Secure Scuttlebutt / Nostr-style signed envelopes**, **epidemic Bloom-filter gossip**, and **Conflict-Free Replicated Data Types (CRDTs)** persisted in players' `SavedVariables`. On top of this Layer-1 transport sits iZeroth: Scrolls, a decentralized community forum with topic boards, time-decayed hot ranking, nested comment trees, and Sybil-resistant voting.
+**AzNet** turns online players themselves into a polite, decentralized, store-and-forward mesh network—combining **self-certifying Schnorr-signed envelopes**, **8-bucket IBLT-style sketch peeling + sharded Bloom-filter gossip**, **deterministic cross-guild bridge election**, and **Conflict-Free Replicated Data Types (CRDTs)** persisted in players' `SavedVariables`. On top of this Layer-1 transport sit applications such as **iZeroth: Scrolls** (boards, nested threads, Sybil-resistant voting) and **iZeroth: Yell**.
 
 ---
 
 ## 1. System Architecture
 
-AzNet cleanly separates **network transport, cryptography, and replicated storage** (Layer 1) from **social applications** (Layer 2) running inside the [iZeroth](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/iZeroth/SDK.md) smartphone OS:
+AzNet cleanly separates **network transport, cryptography, and replicated storage** (Layer 1) from **social applications** (Layer 2):
 
 ```mermaid
 flowchart TD
-    subgraph L2["Layer 2 — iZeroth Apps (SDK v2)"]
+    subgraph L2["Layer 2 — Social Apps"]
         Scrolls["iZeroth: Scrolls (Boards, Threads, Votes)"]
         Yell["iZeroth: Yell (Microblog Feed)"]
         Future["Future Apps (az:// Pages, Market)"]
     end
 
     subgraph L1["Layer 1 — AzNet Core Addon"]
-        API["Public Lua SDK (Publish, Vote, Query, Subscribe)"]
-        Sync["Sync.lua — Peer Discovery & 1024-bit Bloom Gossip"]
-        Store["Store.lua — Envelope Index, LWW Vote CRDT & Quota GC"]
+        API["Public Lua SDK (Publish, Vote, Query, On)"]
+        Sync["Sync.lua — Bridge Election, 8-Bucket Peel & Sharded Bloom Gossip"]
+        Store["Store.lua — Self-Certifying Store, LWW Vote CRDT & Quota GC"]
         Crypto["Crypto.lua — SHA-256, 189-bit Schnorr & 6-bit PoW"]
-        Wire["Wire.lua — 250B Chunker, Token Bucket & 2ms Frame Budget"]
+        Wire["Wire.lua — Raw Escaper, M-Packer, Chunker & Token Buckets"]
     end
 
-    subgraph WoW["Layer 0 — WoW Client Sandbox"]
-        SV["SavedVariables (AzNetDB Distributed Persistence)"]
-        Chans["SendAddonMessage (GUILD, PARTY/RAID, WHISPER)"]
+    subgraph WoW["Layer 0 — WoW Forever Client Sandbox"]
+        SV["SavedVariables (AzNetDB Scoped per Ruleset + Region)"]
+        Chans["SendAddonMessage (GUILD, PARTY/RAID/INSTANCE_CHAT, WHISPER)"]
         BNet["BNSendGameData & C_FriendList (Cross-Faction & Cross-Guild Bridges)"]
     end
 
@@ -52,138 +52,130 @@ flowchart TD
 ```
 
 > [!NOTE]
-> Every background subsystem in [Wire.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/AzNet/Wire.lua) and [Sync.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/AzNet/Sync.lua) checks `issecretvalue` (`A.IsSecret`) for Midnight 12.1 compatibility and suspends gossip traffic during `InCombatLockdown()`, guaranteeing **0.00 ms of CPU overhead during combat**.
+> Every background subsystem in [Wire.lua](Wire.lua) and [Sync.lua](Sync.lua) guards against Midnight 12.1 secret values (`AzNet.IsSecret`) and pauses **all** outbound queues (`HIGH`, `NORMAL`, `LOW`) and background ticks during `AzNet.InLockdown()` (`InCombatLockdown()` / `IsEncounterInProgress()`), guaranteeing **0.00 ms of combat overhead** and **zero `AddOnMessageLockdown` violations**.
 
 ---
 
-## 2. Physical Transport & Peer Discovery ("Sneakernet Mesh")
+## 2. Physical Transport, Scope Isolation & Bounded Bridges
 
-Blizzard disabled `SendAddonMessage` on custom global chat channels (`CHANNEL`) to prevent hidden mega-channels. AzNet combines **four legal client pipes** into a self-healing, cross-faction mesh:
+Blizzard disabled `SendAddonMessage` on custom global chat channels (`CHANNEL`) and `SAY`/`YELL` (`Enum.SendAddonMessageResult.InvalidChatType` on Forever `1.60.1`, verified in game). AzNet combines **four legal client pipes** into a self-healing, bounded-degree mesh:
 
-1. **Social Bridges (`GUILD` & `PARTY`/`RAID`):** Guilds and dungeon groups bridge players across continents automatically.
-2. **Character Friends List (`C_FriendList` -> `WHISPER`):** `C_FriendList.GetFriendInfoByIndex` exposes exact live `connected` status, letting AzNet link separate guilds across distant zones on login with zero offline guesswork.
-3. **Battle.net Cross-Faction "Undersea Cable" (`BNSendGameData` & `BN_CHAT_MSG_ADDON`):** Battle.net WoW friends playing on the same realm communicate over `BNSendGameData` (supporting 1,000-byte unfragmented frames and authenticating `senderGameAccountID` via `C_BattleNet.GetGameAccountInfoByID`). Because Battle.net ignores WoW's faction chat barrier, **a single cross-faction Battle.net friendship bridges the Alliance and Horde meshes together**.
-4. **Long-Haul Unicast Gossip (`WHISPER` / `BNET`):** Once two peers have discovered each other, [Sync.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/AzNet/Sync.lua) automatically prefers `BNET` when available (cross-faction safe) and falls back to `WHISPER`.
-
-> [!NOTE]
-> **No proximity transport.** `SAY`/`YELL` addon messages are not a legal pipe on the target client (World of Warcraft Forever, retail 12.x API): `C_ChatInfo.SendAddonMessage(..., "YELL")` returns `Enum.SendAddonMessageResult.InvalidChatType` and reaches nobody (verified in game). AzNet therefore has no "nearby players" discovery; strangers are bridged only through guilds, groups, friends and Battle.net.
+1. **Social Broadcasts (`GUILD` & `PARTY`/`RAID`/`INSTANCE_CHAT`):** Guilds and groups disseminate live items in a single server broadcast with echo cancellation (`Wire.CancelEcho`).
+2. **Character Friends (`C_FriendList` -> `WHISPER`):** `C_FriendList.GetFriendInfoByIndex` exposes live `connected` status, linking separate guilds across zones with zero whispers to offline players.
+3. **Battle.net Cross-Faction Bridges (`C_BattleNet.SendGameData` / `BNSendGameData`):** Same-scope Battle.net friends exchange `<= 250 B` frames across WoW's faction barrier (`BN_CHAT_MSG_ADDON`), so **even a single cross-faction Battle.net friendship bridges Alliance and Horde meshes**.
+4. **Ruleset + Region Scope Isolation (`AzNet.ScopeTag()`):** Forever characters are named `"First Last"` (no realm suffix) and partitioned into rulesets (`Normal`, `PvP`, `RP`, `RP-PvP`, `Hardcore`). Stores (`AzNetDB.realms[scope]`), signatures (`AzNet-Env-v2`), and beacons (`1<scope>`) are strictly isolated per ruleset and region.
+5. **Deterministic Active Bridge Election (`selectBridges`):** Regardless of whether a player has 3 or 50 online AzNet friends, each client elects at most `kActive = 1..3` confirmed non-guild bridges ranked by a symmetric hash `pairScore(me, peer)` (and in guilds of `>= 15` adopters, only a deterministic `floor(1050 / gCrowd)%` subset acts as cross-guild bridges). Per-client cost therefore stays **flat ($O(1)$) from 20% to 100% realm adoption**.
 
 > [!TIP]
-> **Suppressing Offline Whisper Spam:** Whispering a saved peer who has logged off normally triggers WoW's `"No player named 'X' is currently playing"` chat error. [Sync.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/AzNet/Sync.lua#L43-L68) registers a short-lived `CHAT_MSG_SYSTEM` filter scoped strictly to pending AzNet probes, intercepts that line, and marks the peer offline for 30 minutes without touching the player's chat window.
+> **Zero Offline Whisper Spam:** Before any queued whisper leaves `Wire.Flush`, `reachableFn` verifies the target is currently online in `C_FriendList` or the live guild/group roster; a scoped `CHAT_MSG_SYSTEM` filter (`Sync.lua`) also intercepts any race-condition offline notice and marks the peer offline for 30 minutes.
 
 ---
 
-## 3. Store-and-Forward Anti-Entropy Gossip
+## 3. Store-and-Forward Sketch Peeling & Sharded Bloom Gossip
 
-Because there is no central server, **online players' `SavedVariables` act as distributed seeds**. Even if an author logs off immediately after posting, any peer who heard the post relays it to players logging in hours later.
+Because there is no central server, **online players' `SavedVariables` act as distributed seeds**. Even if an author logs off immediately after posting, peers who received the envelope serve it to newcomers hours later.
 
 ```mermaid
 sequenceDiagram
-    participant A as "Alice (Stormwind, Guild)"
-    participant B as "Bob (Stormwind -> Guild)"
-    participant C as "Carol (Offline -> Tanaris)"
+    participant A as "Alice (Guild A)"
+    participant B as "Bob (Guild A Bridge)"
+    participant C as "Carol (Guild B Bridge)"
 
-    Note over A,B: Alice publishes a Scroll to her guild
-    A->>B: K (Alice Cert) + E (Signed Post, GUILD)
+    Note over A,B: Alice publishes a Scroll on GUILD
+    A->>B: E (Self-certifying Post carrying Alice's 24B pub + sig)
     Note over B: Verifies Schnorr sig + PoW, pins Alice as TRUST_DIRECT
-    Note over A: Alice logs off
 
-    Note over B,C: Hours later, Carol logs in out in Tanaris
-    C->>B: B Beacon (digest = 00000000, GUILD)
-    Note over C: Digest mismatch and Bob holds more: Carol pulls
-    C->>B: S request (Carol's empty Bloom summary, WHISPER)
-    Note over B: Computes set difference (Alice's Cert + Post missing)
-    B->>C: K (Alice Cert, LOW priority trickle)
-    B->>C: E (Alice's Post, LOW priority trickle)
-    Note over B: Carol's store is a subset of Bob's: no response summary needed
-    Note over C: Verifies Alice's original Schnorr signature!
-    C->>B: E (Signed +1 Vote CRDT on Alice's Post)
+    Note over B,C: Case 1 — Small delta (1..6 items, <= 1/bucket): 0-RTT Peel
+    C->>B: B Beacon (8B digest + 24B 8-bucket sketch)
+    Note over B: Subtracts C's bucket sketch -> isolates Alice's Post in O(1)!
+    B->>C: E (Pushes Alice's Post directly — zero S summaries!)
+
+    Note over B,C: Case 2 — Large backlog (cold joiner): Sharded Bloom Sync
+    C->>B: S_Q (1024-bit salted Bloom for mismatched shard + 3B shardDig)
+    B->>C: E batch (40% Posts / 20% Replies / 40% Votes, packed via M)
 ```
 
-### Why Sync Doesn't Flood the Server
-* **O(1) Idle Equality Check:** Every `B` beacon carries an order-independent store digest (`topDigest`): four 16-bit words, each the sum mod 65521 of a slice of `SHA-256(id:ts)` over all stored **envelopes**. It is maintained incrementally (one hash per accepted envelope). When two peers have matching digests, **zero sync packets are sent**.
-* **Request / response summaries that terminate:** an `S` frame is a request (`Q`) or a response (`A`). The receiver of a request sends the envelopes the requester lacks and then **at most one** response summary, so the requester can return what the responder lacks. A response is never answered with another summary: one exchange is `Q -> envelopes -> [A -> envelopes]` and then it is over. The response is skipped altogether when the requester provably holds nothing new: the digest is additive, so the responder subtracts the envelopes it is about to send from its own digest and, if the remainder equals the digest in the request, the requester's store is a subset of its own.
-* **Certs are not reconciled on their own.** A cert is only needed to verify an envelope, so it is not part of the digest or of the Bloom summary: a `K` frame accompanies an envelope only when the receiver cannot be shown to hold that key already (it announced the key itself, relayed the cert or an envelope signed by it, its summary contains an envelope signed by it, or the sender already gave it the cert). A receiver that still lacks a cert parks the envelope and asks for it with `W K_<kid>`. Reconciling every cert with every peer would cost N certs x N clients and could never converge beyond the cert cache (500).
-* **Key pinning without certs:** a beacon carries the sender's public key and the chat server authenticates the sender name, so every beacon pins `(name -> key)` locally. A pinned name refuses gossip certs with any other key, and the matching cert is trusted as `TRUST_DIRECT` whoever relays it.
-* **Salted, Sharded 1,024-bit Bloom Filters:** When digests differ, peers exchange a 128-byte (171 Base64 char) 3-hash Bloom filter (`S` frame). For $n = 150$ items across $m = 1024$ bits with $k = 3$ hashes, the false-positive rate is:
-
-$$p_{\text{fp}} \approx \left(1 - e^{-kn/m}\right)^k \approx 4.5\%$$
-
-  Past `180` stored/cached items, `S` automatically partitions the keyspace into $2^b$ shards (`shard = "<index>.<bits>"`, up to 16 shards selected by byte 9 of `SHA-256(id:ts)`), keeping each 1,024-bit filter below 180 keys ($p_{\text{fp}} < 6.8\%$) even at full `MAX_ENVS = 1500` capacity. Because each sync also rotates a fresh salt (`AzNet-BF:<salt>:<id>`), any rare false positive self-heals on the next sync cycle without needing multi-kilobyte ID lists.
+### Why Sync Stays Polite at 10,000+ Online Players
+* **$O(1)$ Idle Equality & Decaying Trickle:** Every `B` beacon (~80 B) carries an incremental 8-byte additive store digest (`SHA-256(id:ts)` words mod `65521`). When digests match, **zero sync packets are sent**, and broadcast Trickle intervals triple (`3x` up to `1,800 s`, `< 1` frame per client per 5 minutes when idle).
+* **Symmetric 0-RTT 8-Bucket Sketch Peeling:** Beacons include a 24-byte vector of 8 `(sum16, count8)` buckets (partitioned by byte 9 of `SHA-256(id:ts)`). Whenever two peers differ by at most 1 missing and/or 1 extra item in each differing bucket (`<= 6` total), **both sides peel and push the exact missing envelopes directly from the beacon** without spending 201-byte Bloom summaries.
+* **Targeted Sharded Bloom Reconciliation (`S` Frames):** For larger deltas, `pickDiffShard` walks **only shards whose bucket sketches differ**. Past `180` items, the store splits into $2^b$ shards (`<idx>.<bits>`, up to 16 shards), keeping false positives low ($p_{\text{fp}} < 6.8\%$) up to `MAX_ENVS = 1500`. Each `S` frame carries a 3-byte `shardDig` `(sum16, cnt8)` and `Q|A` role so one-way subset catch-ups terminate without redundant response summaries.
+* **Unicast Guild Catch-Up:** When a newcomer joins a guild with `> 4` online adopters, veteran guildmates serve historical catch-up via unicast (`WHISPER` / `BNET`) rather than broadcasting hundreds of old items to the entire guild.
+* **Self-Certifying Envelopes (Zero Cert Churn):** Every `E` frame carries its author's 24-byte public key (`pub`), eliminating `K` certificate round-trips and parked-cert stalls.
 
 ---
 
 ## 4. Open-Source Cryptography & Adversarial Defenses
 
-In an open-source Lua addon, an adversary can read every line of verification logic and craft raw `SendAddonMessage` packets. AzNet assumes **zero trust in relay peers** and enforces **Kerckhoffs's Principle** in [Crypto.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/AzNet/Crypto.lua):
+In an open-source Lua addon, an adversary can read every line of verification logic and craft raw `SendAddonMessage` packets. AzNet assumes **zero trust in relay peers** ([Crypto.lua](Crypto.lua), [Store.lua](Store.lua)):
 
 ```mermaid
 flowchart LR
-    In["Inbound Envelope (E)"] --> San["1. Frame & Escape Shield"]
-    San --> Cert["2. Cert & Direct-Pin Check"]
-    Cert --> PoW["3. 6-bit Hashcash PoW"]
-    PoW --> Sig["4. 189-bit Schnorr Verify"]
-    Sig --> CRDT["5. Quota & Sybil-Capped Store"]
+    In["Inbound Envelope (E)"] --> San["1. Frame, Scope & Rate Shield"]
+    San --> Pin["2. Direct-Pin Shadow Check"]
+    Pin --> PoW["3. 6-bit Hashcash PoW"]
+    PoW --> Sig["4. 189-bit Schnorr + Scope Verify"]
+    Sig --> CRDT["5. Quota, Neg-Cache & Sybil-Capped Store"]
 
-    San -. "Invalid | or >8KB/10s" .-> Drop["Drop"]
-    Cert -. "Shadowed by TRUST_DIRECT" .-> Drop
+    San -. "Invalid frame or >8KB/10s" .-> Drop["Drop"]
+    Pin -. "Shadowed by TRUST_DIRECT" .-> Drop
     PoW -. "Missing leading 0 bits" .-> Drop
-    Sig -. "Bad (e, s) or Subgroup" .-> Drop
+    Sig -. "Bad (e, s), Scope or Subgroup" .-> Drop
 ```
 
 ### 4.1 Asymmetric Schnorr Signatures in Pure Lua 5.1
-* **Nothing-Up-My-Sleeve Group:** Prime subgroup order $q$ (128-bit prime), modulus $p = kq + 1$ (189-bit prime), and generator $g$ ($g^q \equiv 1 \pmod p$) are deterministically derived from `SHA-256("AzNet-Schnorr-192-v1")`.
-* **Private Key Isolation:** On first login, each character generates a private scalar $x \in [1, q-1]$ saved **exclusively** in local `AzNetDB.identity[me].priv`. Only the public key $Y = g^x \bmod p$ (24 bytes = 32 Base64url chars) is broadcast.
-* **RFC-6979 Deterministic Signing & Windowed Verification:** Signing derives a deterministic nonce $k = H(\text{priv} \parallel \text{pub} \parallel m) \bmod (q-1) + 1$ (eliminating weak `math.random` key-recovery attacks), computes $R = g^k \bmod p$, challenge $e = H(R \parallel Y \parallel m) \bmod q$, and scalar $s = (k - xe) \bmod q$. Verification checks subgroup membership ($1 < Y < p-1$ and $Y^q \equiv 1 \pmod p$, cached per key) and verifies:
-
-$$R' = g^s \cdot Y^e \bmod p, \qquad e \stackrel{?}{=} H(R' \parallel Y \parallel m) \bmod q$$
-
-Using unrolled 8-limb Base-$2^{24}$ float arithmetic (exact within IEEE-754's 53-bit mantissa with zero divisions) plus a precomputed 4-bit window table on $g$, verification takes **< 1 ms** in WoW's C Lua VM.
+* **Nothing-Up-My-Sleeve Group:** 128-bit prime subgroup order $q$, 189-bit prime modulus $p = kq + 1$, and generator $g$ ($g^q \equiv 1 \pmod p$) derived deterministically from `SHA-256("AzNet-Schnorr-192-v1")`.
+* **RFC-6979 Deterministic Signing & Windowed Verification:** Nonce $k = H(\text{priv} \parallel \text{pub} \parallel m) \bmod (q-1) + 1$, $R = g^k \bmod p$, $e = H(R \parallel Y \parallel m) \bmod q$, $s = (k - xe) \bmod q$, where $m$ binds `AzNet-Env-v2` and `AzNet.ScopeTag()`. Verification checks subgroup membership ($1 < Y < p-1$ and $Y^q \equiv 1 \pmod p$, cached per key) in **< 1 ms** using unrolled 8-limb Base-$2^{24}$ exact float arithmetic.
 
 ### 4.2 Defeating Key-Shadowing, Sybil Brigades & UI Exploits
 
 | Attack Vector | How AzNet Defeats It |
 | :--- | :--- |
-| **Multi-Hop Forgery** | Relaying peer `Bob` cannot forge a post from `Alice` because `Bob` lacks `Alice`'s private scalar $x$. |
-| **Fake Key Announcement (Key Shadowing)** | Whenever `Alice` sends any direct frame (`CHAT_MSG_ADDON` `sender == "Alice-Realm"`), the WoW server authenticates her name and [Store.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/AzNet/Store.lua#L168-L185) pins her key as `TRUST_DIRECT = 2`, rejecting any unverified gossip key claiming to be `Alice`. |
-| **Sybil Vote Stuffing** | An attacker generating 50 fake keypairs in Lua has `trust == 0` (`TRUST_GOSSIP`) on those keys. [Store.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/AzNet/Store.lua#L308-L336) caps the combined net vote impact of all unverified keys on any target to `[-2, +2]`. |
-| **Unauthorized Deletion** | `D` tombstones are accepted only if signed by the exact `(author, kid)` of the target envelope. |
-| **Automated Post Floods** | Posts and replies require a **6-bit Hashcash PoW** (`SHA-256` leading zero bits: ~0.3 ms for a human clicking Post, prohibitive for 10,000-post script loops), plus per-author quotas (`20` unverified vs `80` verified) and trust-weighted LRU eviction. |
-| **Texture Bombs (`\|T...\|t`)** | [Base.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/AzNet/Base.lua#L257-L303) strips `\|T` textures, `\|A` atlases, `\|K` BNet strings, and `\|c` color overrides before storage or rendering. |
+| **Multi-Hop Forgery / Cross-Ruleset Replay** | Relaying peer `Bob` lacks `Alice`'s scalar $x$, and signatures cover `AzNet.ScopeTag()` (`Ruleset .. Region`). |
+| **Fake Key Announcement (Key Shadowing)** | Any direct frame (`sender == "First Last"`) is server-authenticated and pins `(author -> pub)` as `TRUST_DIRECT = 2` in [Store.lua](Store.lua), rejecting unverified gossip keys for that name. |
+| **Sybil Vote Stuffing** | Unverified keys (`trust == 0`) have their combined net vote impact on any target clamped to `[-2, +2]` (`UNVERIFIED_VOTE_CAP = 2`). |
+| **Unauthorized Deletion** | `D` tombstones are accepted only when signed by the exact `(author, kid)` of the target envelope. |
+| **Automated Post Floods** | Posts and replies require **6-bit Hashcash PoW**, per-author quotas (`20` unverified vs `80` verified), bounded negative caching, and trust-weighted LRU eviction. |
+| **Texture Bombs (`\|T...\|t`)** | [Base.lua](Base.lua) strips `\|T` textures, `\|A` atlases, `\|K` BNet strings, `\|H` links, and `\|c` colors before storage or rendering. |
 
 ---
 
-## 5. Wire Optimization, Chunking & Rate-Limit Physics
+## 5. Wire Encoding, Packing & Rate-Limit Physics
 
-WoW silently drops addon frames over 255 bytes, rejects invalid `|` chat-escape sequences, and disconnects clients that burst past its chat token bucket. [Wire.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/AzNet/Wire.lua) enforces strict wire invariants:
+[Wire.lua](Wire.lua) enforces strict wire budgets tailored to Forever `1.60.1`'s `SendAddonMessage` limits:
 
 ```mermaid
 flowchart LR
-    Env["Signed Envelope"] --> Dict["Dictionary Packer (~code) + Base64url"]
-    Dict --> Split{"Length <= 250B?"}
-    Split -- "Yes (Most Posts/Votes)" --> Q["3-Priority Outbound Queue"]
-    Split -- "No (Long Threads)" --> Frag["C Chunks (215B slices, max 8)"]
+    Env["Signed Envelope / Beacon"] --> Enc["Binary Esc (XOR 0x80) + Dict (~code)"]
+    Enc --> Split{"Length <= 250B?"}
+    Split -- "Yes" --> Q["3-Priority Queue + M-Frame Packer"]
+    Split -- "No (Long Posts)" --> Frag["C Chunks (215B slices, max 8)"]
     Frag --> Q
-    Q --> TB["Token Bucket (600 B/s, 1200B burst)"]
-    TB --> Echo["Echo Cancellation & Combat Pause"]
-    Echo --> Send["SendAddonMessage (AzNet1)"]
+    Q --> TB["140 B/s (600B burst, +40B/msg) + 0.19 msg/s + <=5 Whisper Targets/min"]
+    TB --> Echo["Reachability, Echo Cancel & Lockdown Pause"]
+    Echo --> Send["SendAddonMessage / SendGameData (AzNet1)"]
 ```
 
-* **Zero-Pipe Tab Framing:** Fields are separated by `\t` (ASCII 9); binary values use URL-safe Base64 (`A-Za-z0-9-_`), and English/WoW prose compresses common words (`" Stormwind"`, `" looking "`, `" guild "`, `" dungeon"`, etc.) into 2-byte `~<code>` tokens while escaping `|`, `\n`, and `\t`. Most votes, certs, comments, and short posts fit inside **a single `<= 250`-byte packet**.
-* **Echo Suppression:** If Node B has an item queued in its `LOW` gossip outbox for `GUILD` or `PARTY`/`RAID` and hears Node C broadcast that same item ID first, Node B cancels its duplicate transmission immediately ([Wire.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/AzNet/Wire.lua#L118-L132)).
-* **Frame-Time Budgeter:** Inbound bursts exceeding `2.0 ms` of verification work in a single render frame spill into a deferred queue and drain smoothly across subsequent frames, preventing FPS micro-stutters in crowded cities.
+* **Binary-Safe Field Escaping (`Wire.Esc`):** Flips bit 7 (`b XOR 0x80`) and escapes only NUL, `\1`, and TAB (`3/256` overhead on random bytes), shrinking signatures, keys, digests, and Bloom filters by ~25% vs Base64.
+* **Multi-Item Frame Packing (`M` Frames):** Small single-frame votes, replies, and beacons queued for the same destination automatically pack into a single `M\t<len>:<payload>...` message (`<= 250 B`), conserving the binding `0.19 msg/s` message bucket.
+* **Frame-Time Verification Budget:** Inbound bursts exceeding `2.0 ms` in a render frame spill into a deferred queue and drain smoothly across subsequent frames.
 
 ---
 
-## 6. CRDT Social Layer (`iZeroth: Scrolls`)
+## 6. CRDT Social Layer
 
-On top of AzNet, **[Scrolls.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/iZeroth_Scrolls/Scrolls.lua)** implements a decentralized Reddit experience using two conflict-free structures:
+Applications built on [SDK.md](SDK.md) share one mesh, store, and rate budget via the `app` slug (`"scrolls"`, `"yell"`, etc.):
 
-1. **LWW-Per-Voter Set CRDT (`V` Envelopes):**
-   Votes map deterministic slot IDs `V_<Hash(target : author : kid)>` to $v \in \{-1, 0, +1\}$ with monotonic timestamps. Out-of-order delivery, duplicate relays, and vote flips (`+1 -> -1 -> 0`) converge deterministically to the same score on every peer.
+1. **LWW-Per-Voter Set CRDT (`V` Envelopes):** Deterministic slot IDs `V_<Hash(target : author : kid)>` with monotonic timestamps converge out-of-order vote flips (`+1 -> -1 -> 0`) identically on every node.
 2. **Trust-Weighted Gravity Ranking (`Hot` Sort):**
-   Threads rank via time-decayed gravity with small boosts for direct-verified authors, followed peers, and active discussion:
 
 $$\text{Hot}(p) = \frac{S_{\text{eff}}(p) + 1 + \beta_{\text{verified}} + \beta_{\text{follow}} + \min(3,\; 0.25 \cdot N_{\text{replies}})}{\left(\text{age}_{\text{hours}}(p) + 2\right)^{1.5}}$$
 
-Because `AzNet` envelopes carry an application namespace (`app = "scrolls"`), upgrading **[Yell.lua](file:///f:/blizzard/World%20of%20Warcraft/_forever_/Interface/AddOns/iZeroth_Yell/Yell.lua)** (`app = "yell"`) or adding static **`az://` micro-sites** (`app = "web"`) reuses the exact same mesh, identity certificates, rate limiter, and `SavedVariables` store with zero duplicate network beacons.
+---
+
+## 7. Verified Scale & Launch Gate (`viability-859b35f`)
+
+Verified via the dual-engine launch gate (`npm run gate`, **130/130** abstract-vs-Lua calibration checks within tolerance; full report in [test/baselines/viability-859b35f.md](test/baselines/viability-859b35f.md) and [docs/phase3-status.md](docs/phase3-status.md)) on a 20,000-character entangled realm (~9,937 AzNet clients online at 100% adoption):
+
+* **Zero client-rule violations:** `0` throttle hits (`H1`), `0` offline whispers (`H2`), `0` encounter-lockdown sends (`H3`), peak 1s `717 B <= 800 B` incl. `40 B/msg` (`H7`).
+* **Polite flat bandwidth:** `35.1 B/s` mean TX (`R4 <= 50`), `85 B/s` p99 TX (`R3 <= 200`), `0.23/s` p99 whispers (`R5 <= 0.25`), `0.20/s` p99 non-whisper (`R1 <= 0.25`), `5/min` p99 whisper targets (`R6 <= 6`), adoption-scaling exponent `0.04 <= 0.15` (`S8`), and `< 1` idle frame per client per 5 minutes (`S7 = 0.72`).
+* **Full convergence & cross-guild reach:** `100.0%` settled post/reply/vote convergence (`H5 >= 99%`), `100.0%` shared settled digest (`H6`), and `98.2–100.0%` connected cross-guild reach (`C1 >= 90%`) from 1% to 100% adoption.

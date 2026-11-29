@@ -1,5 +1,7 @@
 # Phase 3 research: dissemination and set reconciliation under AzNet's budgets
 
+> **Status (2026-11-29):** Historical mid-Phase 3 design note (written at `8953b3b`). Phase 3 has since **completed with `GATE: PASS (exit 0)` at `859b35f`** — see [phase3-status.md](phase3-status.md) and [`test/baselines/viability-859b35f.md`](../test/baselines/viability-859b35f.md) for the shipped protocol and final numbers.
+
 This note surveys gossip, set-reconciliation, super-peer and delay-tolerant designs, and checks each against
 AzNet's constraints. Those constraints are: 255-byte frames; a per-client budget of about 140 B/s including
 40 B per message, with 0.19 msg/s per message class; cheap broadcast inside a guild and scarce unicast links
