@@ -37,7 +37,7 @@ W.MSG_BURST = 3              -- per message class (broadcast chat types / whispe
 W.MSG_PER_SEC = 0.19         -- 3 + 0.19 * 60 < 15 messages in any minute, < 5 in any 10 s
 W.WHISPER_TARGETS_PER_MIN = 5
 W.PACK = true                -- pack small queued payloads for one destination into one M frame
-W.LOW_TTL_UNICAST = 60       -- an unsent LOW (sync) entry for WHISPER / BNET is stale after this many seconds
+W.LOW_TTL_UNICAST = 90       -- an unsent LOW (sync) entry for WHISPER / BNET is stale after this many seconds
 W.LOW_TTL_BCAST = 60         -- ... and for a broadcast channel
 W.INBOUND_WINDOW = 10        -- seconds
 W.INBOUND_MAX_BYTES = 8000   -- max 8 KB / 10s accepted from any single peer
@@ -296,7 +296,8 @@ local function expireLow(now)
     for i = #q, 1, -1 do
         local it = q[i]
         local ttl = (it.chatType == "WHISPER" or it.chatType == "BNET") and W.LOW_TTL_UNICAST or W.LOW_TTL_BCAST
-        if it.idx == 1 and it.at and now - it.at > ttl then
+        local maxAge = (it.idx == 1) and ttl or max(ttl, 90)
+        if it.at and now - it.at > maxAge then
             if it.key then queuedByKey[it.key] = nil end
             remove(q, i)
             W.stats.expired = W.stats.expired + 1
@@ -421,14 +422,19 @@ function W.Flush(now)
         local q, i, head = nil, nil, nil
         for p = W.PRI_HIGH, maxPrio do
             local qq = queues[p]
-            local lim = min(#qq, 32)
+            local lim = min(#qq, 128)
             local fbK, fbIt = nil, nil
             for k = 1, lim do
                 local it = qq[k]
                 if msgBudgetOk(it.chatType, it.target, instanced) then
-                    if it.chatType ~= "WHISPER" and it.chatType ~= "BNET" then
+                    if it.idx > 1 then
                         q, i, head = qq, k, it
                         break
+                    elseif it.chatType ~= "WHISPER" and it.chatType ~= "BNET" then
+                        if not (instanced and fbIt and fbIt.chatType == "WHISPER" and fbIt.at and (now - fbIt.at) >= 15) then
+                            q, i, head = qq, k, it
+                            break
+                        end
                     elseif not fbIt then
                         fbK, fbIt = k, it
                     end
@@ -454,7 +460,7 @@ function W.Flush(now)
             local total = 1 + #frameText + 5
             for p = W.PRI_HIGH, maxPrio do
                 local qq = queues[p]
-                for k = 1, min(#qq, 64) do
+                for k = 1, min(#qq, 128) do
                     local it = qq[k]
                     if it ~= head and it.idx == 1 and #it.frames == 1 and it.chatType == head.chatType and it.target == head.target
                         and total + #it.frames[1] + 5 <= W.MAX_FRAME then

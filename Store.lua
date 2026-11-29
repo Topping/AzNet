@@ -1272,7 +1272,7 @@ function S.BucketDiffMask(peerB)
     local mask = 0
     local bitVal = 1
     local okPull = (idx.envCount > 0 and not hasRej)
-    local totalPull = 0
+    local totalPull, totalPush = 0, 0
     for b = 1, 8 do
         local ms, mc = idx.bSum[b], idx.bCnt[b] % 256
         local ps, pc = peerB.sums[b], peerB.cnts[b]
@@ -1283,6 +1283,9 @@ function S.BucketDiffMask(peerB)
                 if (dc == 1 or dc == 2) and ps ~= ms then
                     totalPull = totalPull + dc
                     if totalPull > 6 then okPull = false end
+                elseif dc == 255 and ps ~= ms then
+                    totalPush = totalPush + 1
+                    if totalPush > 6 then okPull = false end
                 else
                     okPull = false
                 end
@@ -1294,29 +1297,41 @@ function S.BucketDiffMask(peerB)
     return mask, okPull
 end
 
--- Exact O(N_bucket) solver when we hold a strict superset of `peerB` by 1..2 items per differing bucket (<= 8 total),
--- cryptographically verified against the full 64-bit `peerDigest` before returning.
+-- Exact O(N_bucket) 8-cell IBLT solver:
+--   * Pure superset (peerExtra == 0): decodes 1..2 items per differing bucket (<= 8 total), verified against the full
+--     64-bit `peerDigest`.
+--   * Symmetric live delta (1 <= peerExtra <= 6): peels single-item (+1) cells where `bw == ds` is strictly unique in
+--     that bucket and signals `peerHasExtra = true` so the caller piggybacks a compact `B` pull instead of an `S` summary.
 function S.ExactMissingForBuckets(peerB, peerDigest)
-    if type(peerB) ~= "table" or not peerB.sums or not peerB.cnts or type(peerDigest) ~= "string" then return nil end
+    if type(peerB) ~= "table" or not peerB.sums or not peerB.cnts or type(peerDigest) ~= "string" then return nil, false end
     ensureIndex()
-    local need, delta, total = {}, {}, 0
+    local need, delta, total, peerExtra = {}, {}, 0, 0
     for b = 1, 8 do
         local ms, mc = idx.bSum[b], idx.bCnt[b] % 256
         local ps, pc = peerB.sums[b], peerB.cnts[b]
         local dc = (mc - pc) % 256
         local ds = (ms - ps) % DIGEST_MOD
         if dc == 0 then
-            if ds ~= 0 then return nil end
+            if ds ~= 0 then return nil, false end
         elseif dc == 1 or dc == 2 then
             need[b] = dc
             delta[b] = ds
             total = total + dc
-            if total > 8 then return nil end
+            if total > 8 then return nil, false end
+        elseif dc == 255 or dc == 254 then
+            if ds == 0 then return nil, false end
+            peerExtra = peerExtra + (256 - dc)
+            if peerExtra > 6 then return nil, false end
         else
-            return nil
+            return nil, false
         end
     end
-    if total == 0 then return nil end
+    if total == 0 then return nil, false end
+    if peerExtra > 0 then
+        for b = 1, 8 do
+            if need[b] and need[b] > 1 then return nil, false end
+        end
+    end
     local rdb = A.RealmDB()
     local byB = {}
     for id, e in pairs(rdb.envs) do
@@ -1334,14 +1349,14 @@ function S.ExactMissingForBuckets(peerB, peerDigest)
         local nb = need[b]
         if nb then
             local list = byB[b]
-            if not list then return nil end
+            if not list then return nil, false end
             local ds = delta[b]
             if nb == 1 then
-                local hit = nil
+                local hit, matches = nil, 0
                 for i = 1, #list do
-                    if list[i].bw == ds then hit = list[i]; break end
+                    if list[i].bw == ds then hit = list[i]; matches = matches + 1 end
                 end
-                if not hit then return nil end
+                if not hit or (peerExtra > 0 and matches ~= 1) then return nil, false end
                 picked[#picked + 1] = hit
             else
                 local seen, p1, p2 = {}, nil, nil
@@ -1351,21 +1366,23 @@ function S.ExactMissingForBuckets(peerB, peerDigest)
                     if seen[want] then p1, p2 = seen[want], it; break end
                     seen[it.bw] = it
                 end
-                if not p1 then return nil end
+                if not p1 then return nil, false end
                 picked[#picked + 1] = p1
                 picked[#picked + 1] = p2
             end
         end
     end
-    local c1, c2, c3, c4 = idx.dg[1], idx.dg[2], idx.dg[3], idx.dg[4]
-    for i = 1, #picked do
-        local it = picked[i]
-        c1 = (c1 - it.w1) % DIGEST_MOD
-        c2 = (c2 - it.w2) % DIGEST_MOD
-        c3 = (c3 - it.w3) % DIGEST_MOD
-        c4 = (c4 - it.w4) % DIGEST_MOD
+    if peerExtra == 0 then
+        local c1, c2, c3, c4 = idx.dg[1], idx.dg[2], idx.dg[3], idx.dg[4]
+        for i = 1, #picked do
+            local it = picked[i]
+            c1 = (c1 - it.w1) % DIGEST_MOD
+            c2 = (c2 - it.w2) % DIGEST_MOD
+            c3 = (c3 - it.w3) % DIGEST_MOD
+            c4 = (c4 - it.w4) % DIGEST_MOD
+        end
+        if string.format("%04x%04x%04x%04x", c1, c2, c3, c4) ~= peerDigest then return nil, false end
     end
-    if string.format("%04x%04x%04x%04x", c1, c2, c3, c4) ~= peerDigest then return nil end
     local out = {}
     for i = 1, #picked do out[i] = picked[i].e end
     sort(out, function(a, b)
@@ -1376,5 +1393,5 @@ function S.ExactMissingForBuckets(peerB, peerDigest)
         if ta ~= tb then return ta > tb end
         return a.id < b.id
     end)
-    return out
+    return out, (peerExtra > 0)
 end
