@@ -1,5 +1,5 @@
 {
- "about": "Calibration gate: per-metric tolerance of the abstract engine against the real addon (Lua engine). A gated metric passes when |abstract - lua| <= max(rel * |lua|, k * sd, abs), where sd is the standard deviation of the Lua value across seeds (0 with one seed). rel / k / abs default to 'defaults'; 'scenarios' overrides per scenario name. Metrics not listed here are reported but not gated.",
+ "about": "Calibration gate: per-metric tolerance of the abstract engine against the real addon (Lua engine). A gated metric passes when |abstract - lua| <= max(rel * |lua|, k * se, abs), where se = sqrt((sdLua^2 + sdAbstract^2) / n) is the standard error of the difference of the two n-seed means (0 with one seed). size.* are mean bytes per frame of one type (the frame-size model). rel / k / abs default to 'defaults'; 'scenarios' overrides per scenario name. Metrics not listed here are reported but not gated.",
  "defaults": { "rel": 0.15, "k": 3, "abs": 0 },
  "metrics": {
   "conv.posts":       { "rel": 0.02, "abs": 0.01 },
@@ -17,7 +17,13 @@
   "K/s":              { "rel": 0.20 },
   "E/s":              { "rel": 0.15 },
   "amp.deliv/needed": { "rel": 0.10 },
-  "throttled":        { "rel": 0.50, "abs": 50 }
+  "throttled":        { "rel": 0.50, "abs": 50 },
+  "size.B":           { "rel": 0.05, "abs": 1 },
+  "size.S":           { "rel": 0.05, "abs": 1 },
+  "size.K":           { "rel": 0.05, "abs": 1 },
+  "size.V":           { "rel": 0.05, "abs": 1 },
+  "size.P":           { "rel": 0.05, "abs": 1 },
+  "size.R":           { "rel": 0.05, "abs": 1 }
  },
  "scenarios": {}
 }

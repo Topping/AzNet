@@ -80,6 +80,10 @@ test('calibration gate: tolerance is the loosest of rel, k x Lua sd and abs; the
   const bySd = gateCheck(t, 100, 111, 5);              // 3 x 5 = 15 > 10
   assert.equal(bySd.pass, true); assert.equal(bySd.by, 'sd');
   assert.equal(gateCheck({ rel: 0.02, k: 3, abs: 0.01 }, 0, 0.005, null).pass, true);
+  // means over n seeds: the noise term is the standard error of the difference, k * sqrt((sdL^2 + sdA^2) / n)
+  assert.equal(gateCheck(t, 100, 114, 5, 0, 1).pass, true);       // 3 x 5 = 15
+  assert.equal(gateCheck(t, 100, 114, 5, 0, 4).pass, false);      // 3 x 2.5 = 7.5 < rel 10 < 14
+  assert.equal(gateCheck(t, 100, 114, 6, 8, 1).pass, true);       // 3 x 10 = 30
   const gate = loadGate();
   for (const k of ['conv.posts', 'conv.votes', 'conv.certs', 'cold.p50', 'tx.avg', 'tx.p99', 'rx.avg', 'rx.p99',
     'B/s', 'S/s', 'W/s', 'K/s', 'E/s', 'amp.deliv/needed', 'throttled']) {

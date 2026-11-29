@@ -30,6 +30,7 @@ const COMPARE = [
   'whisper.offline', 'whisper.nonAzNet',
   'amp.deliv/needed', 'amp.dup', 'amp.wasted', 'amp.P', 'amp.V', 'amp.K', 'bytes/content',
   'msg60.p99', 'bytes60.p99', 'wtargets.p99', 'throttled',
+  'size.B', 'size.S', 'size.K', 'size.V', 'size.P', 'size.R',
 ];
 
 // Metrics the report has no short key for: W and R frame rates, and E = every envelope frame (P + R + V + D).
@@ -37,7 +38,16 @@ const EXTRA = {
   'W/s': (s) => frameRate(s, ['W']),
   'R/s': (s) => frameRate(s, ['R']),
   'E/s': (s) => frameRate(s, ['P', 'R', 'V', 'D']),
+  // Mean bytes per frame of one type: what the abstract frame-size model (calibration.json) has to reproduce. Nearly
+  // seed-independent, so a wrong size model shows here even where the traffic rates are too noisy to tell.
+  'size.B': (s) => frameSize(s, 'B'), 'size.S': (s) => frameSize(s, 'S'), 'size.K': (s) => frameSize(s, 'K'),
+  'size.V': (s) => frameSize(s, 'V'), 'size.P': (s) => frameSize(s, 'P'), 'size.R': (s) => frameSize(s, 'R'),
 };
+function frameSize(s, tag) {
+  const ft = s.server && s.server.byFrameType;
+  const f = ft && ft[tag];
+  return f && f.frames ? f.avgBytes : null;
+}
 function frameRate(s, tags) {
   const ft = s.server && s.server.byFrameType;
   if (!ft) return null;
@@ -57,9 +67,13 @@ function toleranceFor(gate, scenario, key) {
   return { ...gate.defaults, ...m, ...sc };
 }
 
-// Returns { tol, by, pass } for |a - l| against max(rel * |l|, k * sd, abs).
-function gateCheck(t, l, a, sd) {
-  const parts = [['rel', t.rel * Math.abs(l)], ['sd', t.k * (sd || 0)], ['abs', t.abs || 0]];
+// Returns { tol, by, pass } for |a - l| against max(rel * |l|, k * se, abs). a and l are means over n seeds, so the
+// noise term is the standard error of their difference, se = sqrt((sdLua^2 + sdAbstract^2) / n): both engines are
+// stochastic, and the abstract engine's seed noise counts as much as the addon's. (It used to be k * sdLua, the
+// per-run spread of one engine; a 20% frame-size error then passed on almost every metric.)
+function gateCheck(t, l, a, sdL, sdA = 0, n = 1) {
+  const se = Math.sqrt(((sdL || 0) * (sdL || 0) + (sdA || 0) * (sdA || 0)) / Math.max(1, n));
+  const parts = [['rel', t.rel * Math.abs(l)], ['sd', t.k * se], ['abs', t.abs || 0]];
   let tol = 0, by = 'rel';
   for (const [name, v] of parts) if (v > tol) { tol = v; by = name; }
   return { tol, by, pass: Math.abs(a - l) <= tol + 1e-12 };
@@ -131,16 +145,17 @@ async function calibrate(args) {
     if ((l == null || l === 0) && (a == null || a === 0)) continue;     // absent in both engines: nothing to compare
     const err = l ? (100 * (a - l) / l) : null;
     const s = seeds > 1 ? sd(vals(lua, key)) : null;
+    const sA = seeds > 1 ? sd(vals(abs, key)) : null;
     let tolCell = '', gateCell = '';
     if (t && l != null && a != null) {
-      const g = gateCheck(t, l, a, s);
+      const g = gateCheck(t, l, a, s, sA, seeds);
       tolCell = '±' + report.fmtCell(g.tol) + ' (' + g.by + ')';
       gateCell = g.pass ? 'pass' : 'FAIL';
-      gated.push({ metric: key, lua: l, abstract: a, error: err, tolerance: g.tol, by: g.by, pass: g.pass });
+      gated.push({ metric: key, lua: l, abstract: a, error: err, tolerance: g.tol, by: g.by, pass: g.pass, sdLua: s, sdAbstract: sA });
     }
-    rows.push([key, l, a, err == null ? 'n/a' : (err >= 0 ? '+' : '') + err.toFixed(1) + '%', s == null ? 'n/a' : s, tolCell, gateCell]);
+    rows.push([key, l, a, err == null ? 'n/a' : (err >= 0 ? '+' : '') + err.toFixed(1) + '%', s == null ? 'n/a' : s, sA == null ? 'n/a' : sA, tolCell, gateCell]);
   }
-  const headers = ['metric', 'lua (real addon)', 'abstract', 'error', 'lua sd across seeds', 'tolerance', 'gate'];
+  const headers = ['metric', 'lua (real addon)', 'abstract', 'error', 'lua sd across seeds', 'abstract sd', 'tolerance', 'gate'];
   const failed = gated.filter(g => !g.pass);
   const gateResult = { pass: failed.length === 0, gated: gated.length, passed: gated.length - failed.length, failed, metrics: gated };
   const result = {
@@ -175,14 +190,16 @@ function gateLine(r) {
 
 // The standing calibration set: one command re-runs all of it after a protocol change.
 //   node test/sim/run.js --calibrate-all [--out test/sim/results] [--addon-dir <checkout>]
+// 4 seeds each: with 2, a standard deviation estimate swings about 3x from one draw to the next, and the gate's
+// noise allowance with it.
 const CALIBRATION_SET = [
-  { scenario: 'tiny-friends', seeds: 3 },
-  { scenario: 'single-guild', seeds: 3 },
-  { scenario: 'bnet-bridge', seeds: 3 },
-  { scenario: 'backlog-catchup', seeds: 3 },
-  { scenario: 'capital-rush', seeds: 2 },
-  { scenario: 'raid-night', seeds: 2 },
-  { scenario: 'launch-day', seeds: 2, set: { players: 1300, duration: 600, name: 'launch-day-390' } },
+  { scenario: 'tiny-friends', seeds: 4 },
+  { scenario: 'single-guild', seeds: 4 },
+  { scenario: 'bnet-bridge', seeds: 4 },
+  { scenario: 'backlog-catchup', seeds: 4 },
+  { scenario: 'capital-rush', seeds: 4 },
+  { scenario: 'raid-night', seeds: 4 },
+  { scenario: 'launch-day', seeds: 4, set: { players: 1300, duration: 600, name: 'launch-day-390' } },
 ];
 const SUMMARY_COLS = ['srv.deliv/s', 'tx.avg', 'tx.p99', 'msg60.p99', 'wtargets.p99', 'WHISPER/s', 'GUILD/s', 'S/s', 'amp.deliv/needed', 'amp.dup', 'bytes/content', 'conv.posts', 'conv.votes', 'post.t90.p50', 'cold.p50', 'throttled'];
 
