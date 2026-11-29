@@ -66,6 +66,8 @@ local state = {
     peerShardCursor = {},     -- peer -> next shard index when our Bloom filter is sharded
     peerLastInboundAt = {},   -- peer -> monoTime of last item/summary frame received from peer
     peerBeaconReplyAt = {},   -- peer -> monoTime of last unicast beacon reply when we held more items
+    peerBuckets = {},         -- peer -> { digest = str, b = decodedBuckets } from latest B frame
+    peerExactDigest = {},     -- peer -> last peerDigest we already answered with 0-RTT exact envelopes
     servingPeers = {},        -- peer -> { startedAt, untilAt }: active peers currently serving us
     catchUpChosen = {},       -- peer -> true: peers chosen during the active newcomer catch-up window
     catchUpUntil = nil,       -- monoTime until which newcomer catch-up mode stays latched (cleared on sync)
@@ -505,9 +507,9 @@ function Y.MakeBeacon()
     local id = Store.EnsureIdentity()
     local digest, count, maxTs = Store.Digest()
     -- version and scope tag share one field: "1N3" = protocol 1, Normal ruleset, region 3
-    -- kid, digest and pub travel raw (Wire.Esc)
+    -- kid, digest, pub and 24-byte 8-bucket vector travel raw (Wire.Esc)
     return concat({ "B", tostring(A.VERSION) .. A.ScopeTag(), Wire.B64ToWire(id.kid), Wire.HexToWire(digest), tostring(count),
-        A.EncodeInt(maxTs), Wire.B64ToWire(id.pub) }, "\t")
+        A.EncodeInt(maxTs), Wire.B64ToWire(id.pub), Wire.Esc(Store.EncodeBuckets()) }, "\t")
 end
 
 local function activeGroupChannel()
@@ -627,6 +629,45 @@ function Y.MakeSummary(kind, shardIdx, shardBits, addressee)
     return line, idxShard, bits
 end
 
+-- Using the peer's 8-bucket beacon vector (if known for `peerDigest`), find which shards of `0..mod-1` contain at
+-- least one differing bucket so sharded sync skips matching shards completely.
+local function pickDiffShard(peerName, peerDigest, mod, cur, fixedIdx)
+    local pb = peerName and state.peerBuckets[peerName]
+    if not pb or not peerDigest or pb.digest ~= peerDigest then
+        local idx0 = (fixedIdx ~= nil) and (fixedIdx % mod) or (cur % mod)
+        return idx0, mod, false
+    end
+    local mask, canPull = Store.BucketDiffMask(pb.b)
+    if mod <= 1 or mask == 0 then
+        local idx0 = (fixedIdx ~= nil) and (fixedIdx % mod) or (cur % mod)
+        return idx0, mod, canPull
+    end
+    local diffShard = {}
+    local m = mask
+    for b = 0, 7 do
+        if m % 2 == 1 then
+            diffShard[b % mod] = true
+            if mod == 16 then diffShard[(b + 8) % mod] = true end
+        end
+        m = floor(m / 2)
+    end
+    local numDiff, picked = 0, nil
+    local start = cur % mod
+    for k = 0, mod - 1 do
+        local sh = (start + k) % mod
+        if diffShard[sh] then
+            numDiff = numDiff + 1
+            if picked == nil then picked = sh end
+        end
+    end
+    if numDiff == 0 then
+        local idx0 = (fixedIdx ~= nil) and (fixedIdx % mod) or start
+        return idx0, mod, canPull
+    end
+    if fixedIdx ~= nil then return fixedIdx % mod, numDiff, canPull end
+    return picked, numDiff, canPull
+end
+
 function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
     if not A.DB().cfg.whisperSync or not targetPeer then return false end
     local rdb = A.RealmDB()
@@ -725,18 +766,15 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
         return false
     end
 
-    local sIdx = opts and opts.shardIdx
-    if sIdx == nil then
-        local cur = state.peerShardCursor[targetPeer]
-        if cur == nil then
-            cur = (string.byte(targetPeer, 1) or 0) * 31 + (string.byte(targetPeer, 2) or 0) * 7 + #targetPeer
-        end
-        sIdx = cur % mod
-        if not (opts and opts.sameShard) then
-            state.peerShardCursor[targetPeer] = (sIdx + 1) % mod
-        end
-    else
-        sIdx = sIdx % mod
+    local cur = state.peerShardCursor[targetPeer]
+    if cur == nil then
+        cur = (string.byte(targetPeer, 1) or 0) * 31 + (string.byte(targetPeer, 2) or 0) * 7 + #targetPeer
+    end
+    local sIdx, numDiff, canPull = pickDiffShard(targetPeer, knownPeerDigest, mod, cur, opts and opts.shardIdx)
+    if opts and opts.shardIdx == nil and not opts.sameShard then
+        state.peerShardCursor[targetPeer] = (sIdx + 1) % mod
+    elseif not opts then
+        state.peerShardCursor[targetPeer] = (sIdx + 1) % mod
     end
 
     state.peerSyncAt[targetPeer] = mNow
@@ -744,22 +782,31 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
     state.peerRxFramesSinceSync[targetPeer] = 0
     if knownPeerDigest then state.peerSyncDigest[targetPeer] = knownPeerDigest end
     state.slottedSync[targetPeer] = nil
+    local curTries = 1
     if force then
         state.peerStalePair[targetPeer] = pairKey and { pair = pairKey, tries = 1, untilAt = mNow + Y.SYNC_STALE_COOLDOWN } or nil
     elseif pairKey then
         if stale and stale.pair == pairKey then
             stale.tries = stale.tries + 1
             stale.untilAt = mNow + Y.SYNC_STALE_COOLDOWN
+            curTries = stale.tries
         else
             state.peerStalePair[targetPeer] = { pair = pairKey, tries = 1, untilAt = mNow + Y.SYNC_STALE_COOLDOWN }
         end
     end
-    local prevRem = opts and opts.shardsRemaining
-    local shardsRem = (prevRem ~= nil) and prevRem or (mod - 1)
-    local qKey = "SQ_" .. targetPeer .. ":" .. tostring(sIdx)
     local viaG = guildSyncPreferred(targetPeer, mNow)
     local qChan, qTarget
     if viaG then qChan, qTarget = "GUILD", nil else qChan, qTarget = Y.PeerChannel(targetPeer) end
+    -- Compact B-pull: if the peer appears to hold a strict superset of 1..6 items (<=2 per bucket) and we have no
+    -- refused items to advertise, send our 80-byte beacon on the first attempt so the peer pushes the exact items
+    -- without spending 1..4 201-byte Bloom summaries.
+    if canPull and not viaG and not force and not isFollowUp and curTries == 1 then
+        state.peerFollowUp[targetPeer] = nil
+        return Wire.Enqueue(Y.MakeBeacon(), qChan, qTarget, Wire.PRI_LOW, "BREP_" .. targetPeer)
+    end
+    local prevRem = opts and opts.shardsRemaining
+    local shardsRem = (prevRem ~= nil) and min(prevRem, max(0, numDiff - 1)) or max(0, numDiff - 1)
+    local qKey = "SQ_" .. targetPeer .. ":" .. tostring(sIdx)
     state.peerFollowUp[targetPeer] = {
         dueAt = mNow + Y.SYNC_PEER_FOLLOWUP_SEC,
         peerDigest = knownPeerDigest,
@@ -944,13 +991,15 @@ local function handlePayload(line, chan, sender)
     local crowd = noteChanCrowd(chan, sender, mNow)
 
     if tag == "B\t" then
-        local verS, scope, kidF, digestF, cntS, maxTs64, pubF =
-            string.match(line, "^B\t(%d+)(%u%d)\t([^\t]+)\t([^\t]+)\t(%d+)\t([%w_%-]+)\t([^\t]+)$")
+        local verS, scope, kidF, digestF, cntS, maxTs64, pubF, vecF =
+            string.match(line, "^B\t(%d+)(%u%d)\t([^\t]+)\t([^\t]+)\t(%d+)\t([%w_%-]+)\t([^\t]+)\t?([^\t]*)$")
         local kid, digest = Wire.B64FromWire(kidF, Wire.KID_BYTES), Wire.HexFromWire(digestF, 8)
         local pub = Wire.B64FromWire(pubF, Wire.PUB_BYTES)
         if not kid or not digest or not pub then return end
         if scope ~= A.ScopeTag() then noteForeignBeacon(chan, sender, mNow); return end
         local peerCount = tonumber(cntS) or 0
+        local peerBuckets = (vecF and vecF ~= "") and Store.DecodeBuckets(Wire.Unesc(vecF)) or nil
+        if peerBuckets then state.peerBuckets[sender] = { digest = digest, b = peerBuckets } end
         -- The chat server authenticates `sender`: pin the key it announces (upgrades a held cert to DIRECT,
         -- refuses gossip certs that claim this name with another key) - no cert has to be sent for that.
         if pub and Store.PinDirectKey(sender, kid, pub) then
@@ -965,6 +1014,7 @@ local function handlePayload(line, chan, sender)
 
         if digest == myDigest then
             peer.inSync = true
+            state.peerExactDigest[sender] = nil
             if chan == "WHISPER" or chan == "BNET" then Wire.DropServeTo(Y.PeerChannel(sender)) end
             if state.servingPeers[sender] or state.catchUpChosen[sender] then clearCatchUp() end
             state.slottedSync[sender] = nil
@@ -979,6 +1029,25 @@ local function handlePayload(line, chan, sender)
         local fullCrowd = max(crowd, crowdSize(chan, mNow))
         local senderIsNewcomer = (peerCount == 0) or (myCount - peerCount >= Y.CATCHUP_DIFF)
         if chan == "WHISPER" or chan == "BNET" then
+            -- 0-RTT exact small-delta push: if we hold a strict superset of 1..8 items (<= 2 per bucket), verified
+            -- against the peer's 64-bit store digest, serve the exact missing envelopes directly with zero S frames.
+            if peerBuckets and peerCount > 0 and myCount > peerCount and (myCount - peerCount <= 8)
+                and state.peerExactDigest[sender] ~= digest then
+                local exact = Store.ExactMissingForBuckets(peerBuckets, digest)
+                if exact and #exact > 0 then
+                    state.peerExactDigest[sender] = digest
+                    state.peerLastInboundAt[sender] = mNow
+                    Wire.DropServeTo(chan, chan == "BNET" and stateBNet.byPeer[sender] or sender, "EXACT")
+                    local used = 0
+                    for i = 1, #exact do
+                        local fUsed, capped = sendEnvelopeTo(sender, exact[i], nil, i == 1, Y.SYNC_MAX_FRAMES - used, false, "EXACT")
+                        if capped then break end
+                        used = used + fUsed
+                    end
+                    A.Emit("sync", sender, #exact)
+                    return
+                end
+            end
             if senderIsNewcomer then
                 -- Do not push a 201-byte Bloom summary at a cold/backlog peer: reply with our compact beacon so the
                 -- newcomer itself chooses at most MAX_SERVING_PEERS (2) servers to pull from.
@@ -1076,8 +1145,9 @@ local function handlePayload(line, chan, sender)
         -- hold something we lack AND we have a free serving-peer slot.
         if needReplyA then
             local myBits = Store.BloomShardBits(0)
-            local aIdx = sIdx % (2 ^ myBits)
-            state.peerShardCursor[sender] = (aIdx + 1) % (2 ^ myBits)
+            local myMod = 2 ^ myBits
+            local aIdx, aDiff = pickDiffShard(sender, peerDigest, myMod, sIdx % myMod, nil)
+            state.peerShardCursor[sender] = (aIdx + 1) % myMod
             state.peerRxSinceSync[sender] = 0
             state.peerRxFramesSinceSync[sender] = 0
             local aKey = "SA_" .. sender .. ":" .. tostring(aIdx)
@@ -1088,7 +1158,7 @@ local function handlePayload(line, chan, sender)
                 peerDigest = peerDigest,
                 lastShardIdx = aIdx,
                 shardBits = myBits,
-                shardsRemaining = (2 ^ myBits) - 1,
+                shardsRemaining = max(0, aDiff - 1),
                 qChan = aChan,
                 qTarget = aTarget,
                 qKey = aKey,

@@ -79,6 +79,8 @@ local idx = {
     rejKeyCount = 0,
     hk = {},           -- id -> first 9 bytes of SHA-256(id:ts) of the indexed version (digest words + shard byte)
     dg = { 0, 0, 0, 0 },-- running digest words (sums mod 65521)
+    bSum = { 0, 0, 0, 0, 0, 0, 0, 0 }, -- 8-bucket checksums mod 65521 (indexed by byte(h,9)%8 + 1)
+    bCnt = { 0, 0, 0, 0, 0, 0, 0, 0 }, -- 8-bucket item counts
     envCount = 0,
     maxTs = 0,
 }
@@ -193,6 +195,10 @@ local function digestWords(h)
     return b1 * 256 + b2, b3 * 256 + b4, b5 * 256 + b6, b7 * 256 + b8
 end
 
+local function bucketWord(w1, w2, w3, w4)
+    return (w1 + w2 * 3 + w3 * 7 + w4 * 11) % DIGEST_MOD
+end
+
 local function digestAdd(e)
     local h = sub(Crypto.SHA256Raw(itemKey(e.id, e.ts)), 1, 9)
     idx.hk[e.id] = h
@@ -202,6 +208,9 @@ local function digestAdd(e)
     dg[2] = (dg[2] + w2) % DIGEST_MOD
     dg[3] = (dg[3] + w3) % DIGEST_MOD
     dg[4] = (dg[4] + w4) % DIGEST_MOD
+    local b = (string.byte(h, 9) % 8) + 1
+    idx.bSum[b] = (idx.bSum[b] + bucketWord(w1, w2, w3, w4)) % DIGEST_MOD
+    idx.bCnt[b] = idx.bCnt[b] + 1
     idx.envCount = idx.envCount + 1
     if (e.ts or 0) > idx.maxTs then idx.maxTs = e.ts end
 end
@@ -216,6 +225,9 @@ local function digestRemove(e)
     dg[2] = (dg[2] - w2) % DIGEST_MOD
     dg[3] = (dg[3] - w3) % DIGEST_MOD
     dg[4] = (dg[4] - w4) % DIGEST_MOD
+    local b = (string.byte(h, 9) % 8) + 1
+    idx.bSum[b] = (idx.bSum[b] - bucketWord(w1, w2, w3, w4)) % DIGEST_MOD
+    idx.bCnt[b] = idx.bCnt[b] - 1
     idx.envCount = idx.envCount - 1
 end
 
@@ -537,6 +549,8 @@ function S.RebuildIndex()
     idx.realm = A.ScopeTag()
     idx.byId, idx.postsByApp, idx.repliesByRoot, idx.votesByTarget, idx.tombstones, idx.authorCount = {}, {}, {}, {}, {}, {}
     idx.hk, idx.dg, idx.envCount, idx.maxTs = {}, { 0, 0, 0, 0 }, 0, 0
+    idx.bSum = { 0, 0, 0, 0, 0, 0, 0, 0 }
+    idx.bCnt = { 0, 0, 0, 0, 0, 0, 0, 0 }
     local rdb = A.RealmDB()
     local now = A.Now()
     for id, e in pairs(rdb.envs) do
@@ -1167,4 +1181,159 @@ end
 function S.RawEnvelope(id)
     ensureIndex()
     return idx.byId[id]
+end
+
+-------------------------------------------------------------------------------
+--  8-Bucket (sum16, count8) Beacon Vector & 0-RTT Exact Small-Delta Decode
+-------------------------------------------------------------------------------
+function S.EncodeBuckets()
+    ensureIndex()
+    local t, o = {}, 1
+    local charFn = string.char
+    for b = 1, 8 do
+        local s = idx.bSum[b]
+        local c = idx.bCnt[b] % 256
+        t[o] = charFn(floor(s / 256), s % 256, c)
+        o = o + 1
+    end
+    return concat(t)
+end
+
+function S.DecodeBuckets(raw)
+    if type(raw) ~= "string" or #raw ~= 24 then return nil end
+    local sums, cnts = {}, {}
+    for b = 1, 8 do
+        local off = (b - 1) * 3
+        local hi, lo, c = string.byte(raw, off + 1, off + 3)
+        local s = hi * 256 + lo
+        if s >= DIGEST_MOD then return nil end
+        sums[b] = s
+        cnts[b] = c
+    end
+    return { sums = sums, cnts = cnts }
+end
+
+-- Compares our live 8 buckets with `peerB`:
+--   returns (diffMask 0..255, canPull):
+--   * diffMask bit (b-1) is 1 iff bucket b differs in sum or count8.
+--   * canPull is true iff our store is non-empty with zero active negative-cache entries and `peerB` looks like a
+--     strict superset of us by 1..6 items total with <= 2 items per bucket (so the peer can exact-decode from our B).
+function S.BucketDiffMask(peerB)
+    if type(peerB) ~= "table" or not peerB.sums or not peerB.cnts then return 255, false end
+    ensureIndex()
+    local mNow = A.MonoTime()
+    local hasRej = false
+    if idx.rejCount > 0 then
+        for _, exp in pairs(idx.rej) do
+            if exp > mNow then hasRej = true; break end
+        end
+    end
+    local mask = 0
+    local bitVal = 1
+    local okPull = (idx.envCount > 0 and not hasRej)
+    local totalPull = 0
+    for b = 1, 8 do
+        local ms, mc = idx.bSum[b], idx.bCnt[b] % 256
+        local ps, pc = peerB.sums[b], peerB.cnts[b]
+        if ms ~= ps or mc ~= pc then
+            mask = mask + bitVal
+            if okPull then
+                local dc = (pc - mc) % 256
+                if (dc == 1 or dc == 2) and ps ~= ms then
+                    totalPull = totalPull + dc
+                    if totalPull > 6 then okPull = false end
+                else
+                    okPull = false
+                end
+            end
+        end
+        bitVal = bitVal * 2
+    end
+    if totalPull == 0 then okPull = false end
+    return mask, okPull
+end
+
+-- Exact O(N_bucket) solver when we hold a strict superset of `peerB` by 1..2 items per differing bucket (<= 8 total),
+-- cryptographically verified against the full 64-bit `peerDigest` before returning.
+function S.ExactMissingForBuckets(peerB, peerDigest)
+    if type(peerB) ~= "table" or not peerB.sums or not peerB.cnts or type(peerDigest) ~= "string" then return nil end
+    ensureIndex()
+    local need, delta, total = {}, {}, 0
+    for b = 1, 8 do
+        local ms, mc = idx.bSum[b], idx.bCnt[b] % 256
+        local ps, pc = peerB.sums[b], peerB.cnts[b]
+        local dc = (mc - pc) % 256
+        local ds = (ms - ps) % DIGEST_MOD
+        if dc == 0 then
+            if ds ~= 0 then return nil end
+        elseif dc == 1 or dc == 2 then
+            need[b] = dc
+            delta[b] = ds
+            total = total + dc
+            if total > 8 then return nil end
+        else
+            return nil
+        end
+    end
+    if total == 0 then return nil end
+    local rdb = A.RealmDB()
+    local byB = {}
+    for id, e in pairs(rdb.envs) do
+        local b = (envShardByte(id, e) % 8) + 1
+        if need[b] then
+            local h = idx.hk[id]
+            local w1, w2, w3, w4 = digestWords(h)
+            local list = byB[b]
+            if not list then list = {}; byB[b] = list end
+            list[#list + 1] = { e = e, bw = bucketWord(w1, w2, w3, w4), w1 = w1, w2 = w2, w3 = w3, w4 = w4 }
+        end
+    end
+    local picked = {}
+    for b = 1, 8 do
+        local nb = need[b]
+        if nb then
+            local list = byB[b]
+            if not list then return nil end
+            local ds = delta[b]
+            if nb == 1 then
+                local hit = nil
+                for i = 1, #list do
+                    if list[i].bw == ds then hit = list[i]; break end
+                end
+                if not hit then return nil end
+                picked[#picked + 1] = hit
+            else
+                local seen, p1, p2 = {}, nil, nil
+                for i = 1, #list do
+                    local it = list[i]
+                    local want = (ds - it.bw) % DIGEST_MOD
+                    if seen[want] then p1, p2 = seen[want], it; break end
+                    seen[it.bw] = it
+                end
+                if not p1 then return nil end
+                picked[#picked + 1] = p1
+                picked[#picked + 1] = p2
+            end
+        end
+    end
+    local c1, c2, c3, c4 = idx.dg[1], idx.dg[2], idx.dg[3], idx.dg[4]
+    for i = 1, #picked do
+        local it = picked[i]
+        c1 = (c1 - it.w1) % DIGEST_MOD
+        c2 = (c2 - it.w2) % DIGEST_MOD
+        c3 = (c3 - it.w3) % DIGEST_MOD
+        c4 = (c4 - it.w4) % DIGEST_MOD
+    end
+    if string.format("%04x%04x%04x%04x", c1, c2, c3, c4) ~= peerDigest then return nil end
+    local out = {}
+    for i = 1, #picked do out[i] = picked[i].e end
+    sort(out, function(a, b)
+        local ka = (a.kind == "P" or a.kind == "D") and 3 or (a.kind == "R" and 2 or 1)
+        local kb = (b.kind == "P" or b.kind == "D") and 3 or (b.kind == "R" and 2 or 1)
+        if ka ~= kb then return ka > kb end
+        local ta, tb = a.ts or 0, b.ts or 0
+        if ta ~= tb then return ta > tb end
+        return a.id < b.id
+    end)
+    return out
 end

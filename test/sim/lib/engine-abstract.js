@@ -135,8 +135,11 @@ class AbstractEngine {
     this.certGuild = f64(-1e9); this.certGroup = f64(-1e9);
     this.lastRx = f64(-1e9);
     this.h1 = new Int32Array(n); this.h2 = new Int32Array(n);
+    this.bSum = new Int32Array(n * 8); this.bCnt = new Int32Array(n * 8);
     this.envCount = new Int32Array(n);
     this.annD1 = new Int32Array(n); this.annD2 = new Int32Array(n); this.annHas = new Uint8Array(n); this.annCnt = new Int32Array(n);
+    this.annBD1 = new Int32Array(n); this.annBD2 = new Int32Array(n); this.annBHas = new Uint8Array(n);
+    this.annBSum = new Int32Array(n * 8); this.annBCnt = new Int32Array(n * 8);
     this.catchUpUntil = f64(NaN);          // newcomer catch-up latched until (621840d)
     this.serving = new Array(n).fill(null); // slot -> Map peer -> { startedAt, untilAt }: peers serving our catch-up
     this.chosen = new Array(n).fill(null);  // slot -> Set of peers chosen during the catch-up window
@@ -190,10 +193,16 @@ class AbstractEngine {
     x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35);
     return x ^ (x >>> 16);
   }
+  static bucketWord(item) { return (AbstractEngine.mix(item * 2 + 1) >>> 0) % 65521; }
   // Store digest (fb309e0): envelopes only, additive and order-independent, so one item is added or removed in O(1).
   _mixItem(s, item, sign = 1) {
-    this.h1[s] = (this.h1[s] + sign * AbstractEngine.mix(item * 2 + 1)) | 0;
-    this.h2[s] = (this.h2[s] + sign * AbstractEngine.mix(item * 2654435761 + 97)) | 0;
+    const d1 = AbstractEngine.mix(item * 2 + 1), d2 = AbstractEngine.mix(item * 2654435761 + 97);
+    this.h1[s] = (this.h1[s] + sign * d1) | 0;
+    this.h2[s] = (this.h2[s] + sign * d2) | 0;
+    const bi = s * 8 + (AbstractEngine.shardByte(item) & 7);
+    const bw = (d1 >>> 0) % 65521;
+    this.bSum[bi] = (this.bSum[bi] + sign * bw + 65521) % 65521;
+    this.bCnt[bi] += sign;
   }
 
   // --------------------------------------------------------------- contacts
@@ -204,6 +213,7 @@ class AbstractEngine {
     if (!r) {
       r = { t: -Infinity, d1: 0, d2: 0, hasD: false, cnt: -1, ch: CH.WHISPER, off: 0, syncAt: -999, sd1: 0, sd2: 0, hasSd: false,
         stM1: 0, stM2: 0, stP1: 0, stP2: 0, stTries: 0, stUntil: 0, cursor: -1, brepAt: -999, rx: 0, rxF: 0, lastIn: -999, certU: -1e9, kids: null,
+        pbHas: false, pbD1: 0, pbD2: 0, pbSum: null, pbCnt: null, exHas: false, exD1: 0, exD2: 0,
         fbAt: NaN, fbMiss: 0, fbNext: -999 };          // Sync.friendBeacon (phase 3)
       m.set(peer, r);
     }
@@ -321,7 +331,14 @@ class AbstractEngine {
     }
   }
 
-  _beacon(s) { return { tag: TAG.B, len: this.cal.B + (this.envCount[s] > 9 ? (this.envCount[s] > 99 ? 2 : 1) : 0), d1: this.h1[s], d2: this.h2[s], cnt: this.envCount[s] }; }
+  _beacon(s) {
+    const off = s * 8;
+    return {
+      tag: TAG.B, len: this.cal.B + (this.envCount[s] > 9 ? (this.envCount[s] > 99 ? 2 : 1) : 0),
+      d1: this.h1[s], d2: this.h2[s], cnt: this.envCount[s],
+      bSum: this.bSum.slice(off, off + 8), bCnt: this.bCnt.slice(off, off + 8),
+    };
+  }
 
   _toPeer(s, p, peer, e, pri) {
     e.c = this._isBnetPeer(p, peer) ? CH.BNET : CH.WHISPER;
@@ -652,6 +669,139 @@ class AbstractEngine {
   _fuDel(s, peer) { const f = this.fu[s]; if (f) f.delete(peer); }
   _slotDel(s, peer) { const sl = this.slots[s]; if (sl) sl.delete(peer); }
 
+  // Look up the peer's latest announced 8-bucket vector matching (k1, k2), setting this.pbS / this.pbC / this.pbOff.
+  _knownBuckets(s, p, peer, rec, k1, k2) {
+    if (rec && rec.pbHas && rec.pbD1 === k1 && rec.pbD2 === k2) {
+      this.pbS = rec.pbSum; this.pbC = rec.pbCnt; this.pbOff = 0; return true;
+    }
+    const w = this.world;
+    if (w.adopter[peer]) {
+      const ps = w.slot[peer];
+      if (this.annBHas[ps] && this.annBD1[ps] === k1 && this.annBD2[ps] === k2) {
+        const login = w.loginAt[p];
+        let heardB = w.guild[p] >= 0 && w.guild[peer] === w.guild[p] && this._chanCertHeard(p, CH.GUILD, peer, true) >= login;
+        if (!heardB) {
+          const gc = w.groupChan(p);
+          if (gc >= 0 && w.groupOf[peer] === w.groupOf[p]) heardB = this._chanCertHeard(p, gc, peer, true) >= login;
+        }
+        if (heardB) { this.pbS = this.annBSum; this.pbC = this.annBCnt; this.pbOff = ps * 8; return true; }
+      }
+    }
+    return false;
+  }
+
+  // Store.BucketDiffMask + Sync.pickDiffShard: sets this.pIdx, this.pDiff, this.pCanPull.
+  _pickDiffShard(s, p, peer, rec, known, k1, k2, mod, cur, fixedIdx, now) {
+    const start = cur % mod;
+    if (!known || !this._knownBuckets(s, p, peer, rec, k1, k2)) {
+      this.pIdx = fixedIdx != null ? fixedIdx % mod : start; this.pDiff = mod; this.pCanPull = false; return;
+    }
+    const ps = this.pbS, pc = this.pbC, poff = this.pbOff, moff = s * 8;
+    let hasRej = false;
+    const rc = this.rej[s];
+    if (rc && rc.size) { for (const [it, exp] of rc) { if (exp <= now) rc.delete(it); else { hasRej = true; break; } } }
+    let mask = 0, okPull = this.envCount[s] > 0 && !hasRej, totPull = 0;
+    for (let b = 0; b < 8; b++) {
+      const ms = this.bSum[moff + b], mc = this.bCnt[moff + b] & 255;
+      const pSum = ps[poff + b], pCnt = pc[poff + b] & 255;
+      if (ms !== pSum || mc !== pCnt) {
+        mask |= 1 << b;
+        if (okPull) {
+          const dc = (pCnt - mc) & 255;
+          if ((dc === 1 || dc === 2) && pSum !== ms) { totPull += dc; if (totPull > 6) okPull = false; }
+          else okPull = false;
+        }
+      }
+    }
+    if (totPull === 0) okPull = false;
+    this.pCanPull = okPull;
+    if (mod <= 1 || mask === 0) {
+      this.pIdx = fixedIdx != null ? fixedIdx % mod : start; this.pDiff = mod; return;
+    }
+    let shardMask = 0;
+    for (let b = 0; b < 8; b++) {
+      if (mask & (1 << b)) {
+        shardMask |= 1 << (b % mod);
+        if (mod === 16) shardMask |= 1 << ((b + 8) % mod);
+      }
+    }
+    let numDiff = 0, picked = -1;
+    for (let k = 0; k < mod; k++) {
+      const sh = (start + k) % mod;
+      if (shardMask & (1 << sh)) { numDiff++; if (picked < 0) picked = sh; }
+    }
+    if (numDiff === 0) { this.pIdx = fixedIdx != null ? fixedIdx % mod : start; this.pDiff = mod; return; }
+    this.pIdx = fixedIdx != null ? fixedIdx % mod : picked;
+    this.pDiff = numDiff;
+  }
+
+  // Store.ExactMissingForBuckets: 0-RTT exact small-delta solver verified against (e.d1, e.d2).
+  _exactMissing(rs, e) {
+    if (!e.bSum || !e.bCnt) return null;
+    const moff = rs * 8, ps = e.bSum, pc = e.bCnt;
+    const need = new Int8Array(8), delta = new Int32Array(8);
+    let total = 0;
+    for (let b = 0; b < 8; b++) {
+      const ms = this.bSum[moff + b], mc = this.bCnt[moff + b] & 255;
+      const pSum = ps[b], pCnt = pc[b] & 255;
+      const dc = (mc - pCnt) & 255, ds = (ms - pSum + 65521) % 65521;
+      if (dc === 0) { if (ds !== 0) return null; }
+      else if (dc === 1 || dc === 2) { need[b] = dc; delta[b] = ds; total += dc; if (total > 8) return null; }
+      else return null;
+    }
+    if (total === 0) return null;
+    const m = this.m, W = m.W, base = rs * W, gone = this.gone[rs], picked = [];
+    for (let b = 0; b < 8; b++) {
+      const nb = need[b];
+      if (!nb) continue;
+      const mask = this._shardMask(3, b), ds = delta[b];
+      if (nb === 1) {
+        let hit = -1;
+        for (let k = 0; k < W && hit < 0; k++) {
+          let word = m.hold[base + k] & mask[k];
+          while (word) {
+            const bit = 31 - Math.clz32(word & -word); word &= word - 1;
+            const it = (k << 5) + bit;
+            if (m.itemCls[it] === 3 || (gone && gone.has(it))) continue;
+            if (AbstractEngine.bucketWord(it) === ds) { hit = it; break; }
+          }
+        }
+        if (hit < 0) return null;
+        picked.push(hit);
+      } else {
+        const seen = new Map();
+        let p1 = -1, p2 = -1;
+        for (let k = 0; k < W && p1 < 0; k++) {
+          let word = m.hold[base + k] & mask[k];
+          while (word) {
+            const bit = 31 - Math.clz32(word & -word); word &= word - 1;
+            const it = (k << 5) + bit;
+            if (m.itemCls[it] === 3 || (gone && gone.has(it))) continue;
+            const bw = AbstractEngine.bucketWord(it), want = (ds - bw + 65521) % 65521;
+            if (seen.has(want)) { p1 = seen.get(want); p2 = it; break; }
+            seen.set(bw, it);
+          }
+        }
+        if (p1 < 0) return null;
+        picked.push(p1, p2);
+      }
+    }
+    let c1 = this.h1[rs], c2 = this.h2[rs];
+    for (let k = 0; k < picked.length; k++) {
+      const it = picked[k];
+      c1 = (c1 - AbstractEngine.mix(it * 2 + 1)) | 0;
+      c2 = (c2 - AbstractEngine.mix(it * 2654435761 + 97)) | 0;
+    }
+    if (c1 !== e.d1 || c2 !== e.d2) return null;
+    const items = m.items;
+    picked.sort((a, b) => {
+      const ka = items[a].kind === 'P' ? 3 : items[a].kind === 'R' ? 2 : 1;
+      const kb = items[b].kind === 'P' ? 3 : items[b].kind === 'R' ? 2 : 1;
+      return (kb - ka) || (items[b].t - items[a].t) || (a - b);
+    });
+    return picked;
+  }
+
   // Y.SendSyncSummary (fef1fdd): per-peer interval 25 s when the peer's digest moved since our last request,
   // 90 s when it did not, FOLLOWUP s for a pagination follow-up, 0 when forced; a request that is too early
   // is deferred to a follow-up; a (my digest, peer digest) pair that already had its tries is left alone for
@@ -711,24 +861,30 @@ class AbstractEngine {
       this.st.sSkippedCooldown++;
       return false;
     }
-    let sIdx = opts && opts.shardIdx;
-    if (sIdx == null) {
-      if (rec.cursor < 0) rec.cursor = (AbstractEngine.mix(peer + 1) >>> 0) % mod;
-      sIdx = rec.cursor % mod;
-      if (!(opts && opts.sameShard)) rec.cursor = (sIdx + 1) % mod;
-    } else sIdx %= mod;
+    if (rec.cursor < 0) rec.cursor = (AbstractEngine.mix(peer + 1) >>> 0) % mod;
+    this._pickDiffShard(s, p, peer, rec, known, k1, k2, mod, rec.cursor, opts && opts.shardIdx, now);
+    const sIdx = this.pIdx, numDiff = this.pDiff, canPull = this.pCanPull;
+    if (!opts || (opts.shardIdx == null && !opts.sameShard)) rec.cursor = (sIdx + 1) % mod;
     rec.syncAt = now; rec.rx = 0; rec.rxF = 0;
     (this.syncRecent[s] || (this.syncRecent[s] = new Map())).set(peer, now);
     if (known) { rec.sd1 = k1; rec.sd2 = k2; rec.hasSd = true; }
     this._slotDel(s, peer);
+    let curTries = 1;
     if (known) {
-      if (!force && samePair) rec.stTries++;
+      if (!force && samePair) { rec.stTries++; curTries = rec.stTries; }
       else { rec.stM1 = m1; rec.stM2 = m2; rec.stP1 = k1; rec.stP2 = k2; rec.stTries = 1; }
       rec.stUntil = now + 300;
     } else if (force) rec.stTries = 0;
-    const rem = opts && opts.rem != null ? opts.rem : mod - 1;
-    const q = this._summary(s, peer, 'Q', now, sIdx, bits);
     const viaG = this._guildSyncPreferred(s, p, peer, now);
+    if (canPull && !viaG && !force && !isFollowUp && curTries === 1) {
+      fu.delete(peer);
+      const b = this._beacon(s); b.kT = K_BREP; b.kR = peer;
+      this.st.beaconReplies++;
+      return this._toPeer(s, p, peer, b, PRI_LOW);
+    }
+    const maxRem = Math.max(0, numDiff - 1);
+    const rem = opts && opts.rem != null ? Math.min(opts.rem, maxRem) : maxRem;
+    const q = this._summary(s, peer, 'Q', now, sIdx, bits);
     const qC = viaG ? CH.GUILD : (this._isBnetPeer(p, peer) ? CH.BNET : CH.WHISPER);
     const qTo = viaG ? -1 : peer;
     fu.set(peer, { due: now + this.FOLLOWUP, known, k1, k2, deferred: false, last: sIdx, bits, rem, qC, qTo, qKT: K_SYNC, qKR: q.kR });
@@ -938,10 +1094,14 @@ class AbstractEngine {
     switch (e.tag) {
       case TAG.B: {
         if (!rec) rec = this._peek(rs, sp);         // TouchPeer: a broadcast beacon updates a known peer too
-        if (rec) { rec.d1 = e.d1; rec.d2 = e.d2; rec.hasD = true; rec.cnt = e.cnt; }
+        if (rec) {
+          rec.d1 = e.d1; rec.d2 = e.d2; rec.hasD = true; rec.cnt = e.cnt;
+          if (e.bSum) { rec.pbHas = true; rec.pbD1 = e.d1; rec.pbD2 = e.d2; rec.pbSum = e.bSum; rec.pbCnt = e.bCnt; }
+        }
         // Pinning the announced key counts as the cert being sent on a broadcast channel: cancel our queued copy.
         if (!unicast) this._cancelEcho(rs, K_CERT, sp, chan);
         if (e.d1 === this.h1[rs] && e.d2 === this.h2[rs]) {
+          if (rec) rec.exHas = false;
           if (unicast) this._dropServeTo(rs, sp);
           if (this._isServing(rs, sp)) this._clearCatchUp(rs);
           this._slotDel(rs, sp);
@@ -953,6 +1113,17 @@ class AbstractEngine {
         const myCount = this.envCount[rs], peerCount = e.cnt;
         const newcomer = peerCount === 0 || myCount - peerCount >= this.CATCHUP_DIFF;
         if (unicast) {
+          if (e.bSum && peerCount > 0 && myCount > peerCount && myCount - peerCount <= 8
+            && !(rec.exHas && rec.exD1 === e.d1 && rec.exD2 === e.d2)) {
+            const exact = this._exactMissing(rs, e);
+            if (exact && exact.length) {
+              rec.exHas = true; rec.exD1 = e.d1; rec.exD2 = e.d2;
+              rec.lastIn = now;
+              this._dropServeTo(rs, sp, 999);
+              this._serve(rs, r, sp, rec, exact, null, null, this.MAX_FRAMES, false, now, 999);
+              return;
+            }
+          }
           if (!newcomer) { this._sendSyncSummary(rs, r, sp, e.d1, e.d2, true, now, 'sBeacon'); return; }
           // 621840d: no Bloom summary at a cold / backlogged peer - answer with our beacon, so the newcomer picks
           // its (at most 2) servers itself.
@@ -1031,12 +1202,14 @@ class AbstractEngine {
         }
         if (needA) {
           rec.rx = 0; rec.rxF = 0;
-          const myBits = this._shardBits(rs, 0), mod = 1 << myBits, aIdx = e.sIdx % mod;
+          const myBits = this._shardBits(rs, 0), mod = 1 << myBits;
+          this._pickDiffShard(rs, r, sp, rec, true, e.d1, e.d2, mod, e.sIdx % mod, null, now);
+          const aIdx = this.pIdx, aDiff = this.pDiff;
           rec.cursor = (aIdx + 1) % mod;
           const a = this._summary(rs, sp, 'A', now, aIdx, myBits);
           const aC = viaG ? CH.GUILD : (this._isBnetPeer(r, sp) ? CH.BNET : CH.WHISPER);
           const aTo = viaG ? -1 : sp;
-          this._fuMap(rs).set(sp, { due: now + this.FOLLOWUP, known: true, k1: e.d1, k2: e.d2, deferred: false, last: aIdx, bits: myBits, rem: mod - 1, qC: aC, qTo: aTo, qKT: K_SYNC_A, qKR: a.kR });
+          this._fuMap(rs).set(sp, { due: now + this.FOLLOWUP, known: true, k1: e.d1, k2: e.d2, deferred: false, last: aIdx, bits: myBits, rem: Math.max(0, aDiff - 1), qC: aC, qTo: aTo, qKT: K_SYNC_A, qKR: a.kR });
           this.st.sResponseSent++;
           if (viaG) { a.c = CH.GUILD; a.to = -1; a.addr = sp; a.len += 1 + this.nameLen[sp]; this._enqueue(rs, PRI_LOW, a); }
           else this._toPeer(rs, r, sp, a, PRI_LOW);
@@ -1541,6 +1714,7 @@ class AbstractEngine {
     if (m) for (const r of m.values()) {
       r.syncAt = -999; r.hasSd = false; r.certU = -1e9; r.kids = null; r.fbAt = NaN; r.fbMiss = 0; r.fbNext = -999;
       r.stTries = 0; r.cursor = -1; r.rx = 0; r.rxF = 0; r.lastIn = -999; r.brepAt = -999;
+      r.pbHas = false; r.exHas = false;
     }
     this.nextGuild[s] = t + 4 + this._rnd(s) * 16;
     this.nextFriends[s] = t + 3 + this._rnd(s) * 10;
@@ -1588,7 +1762,14 @@ class AbstractEngine {
     for (let k = 0; k < batch.length; k++) {
       const f = batch[k], e = f.e;
       if (e.tag === TAG.B || e.tag === TAG.S) { this.annD1[f.s] = e.d1; this.annD2[f.s] = e.d2; this.annHas[f.s] = 1; }
-      if (e.tag === TAG.B) this.annCnt[f.s] = e.cnt;
+      if (e.tag === TAG.B) {
+        this.annCnt[f.s] = e.cnt;
+        if (e.bSum) {
+          this.annBD1[f.s] = e.d1; this.annBD2[f.s] = e.d2; this.annBHas[f.s] = 1;
+          const bo = f.s * 8;
+          for (let b = 0; b < 8; b++) { this.annBSum[bo + b] = e.bSum[b]; this.annBCnt[bo + b] = e.bCnt[b]; }
+        }
+      }
       if (f.aud) {
         const st = f.st, sp = w.adPlayer[f.s];
         st.note(f.s, t);

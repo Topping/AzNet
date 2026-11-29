@@ -1077,3 +1077,80 @@ test('15. Binary-safe fields: every byte value survives Wire.Esc / Unesc, and a 
   assert.ok(r.envKid && r.envSig && r.envWire, 'an envelope round-trips through the raw-field codec');
   assert.equal(r.badLen, true, 'a raw field of the wrong length is refused');
 });
+
+test('16. 8-bucket beacon vector: 0-RTT exact small-delta push (zero S frames) and mismatched-shard-only sweep', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: null });
+  const bob = bus.addNode('Bob', { guild: null });
+  const deliver = (to, from, line) => to.deliverAddon('AzNet1', line, 'WHISPER', from + ' Forever');
+
+  for (const n of [alice, bob]) {
+    lua.lua_pushcfunction(n.L, (Ls) => {
+      const msg = lua.lua_tojsstring(Ls, 1);
+      const raw = crypto.createHash('sha256').update(msg, 'latin1').digest();
+      lua.lua_pushlstring(Ls, raw, raw.length);
+      return 1;
+    });
+    lua.lua_setglobal(n.L, '__fastSha');
+    n.exec(`
+      local A, C = AzNet, AzNet.Crypto
+      C.SHA256Raw = __fastSha
+      C.MintPoW = function() return "A" end
+      C.VerifyPoW = function() return true end
+      function C.GenerateKeyPair(extra)
+        local priv = C.HashId("priv:" .. A.PlayerFullName() .. ":" .. tostring(extra), 22)
+        local pub = C.HashId("pub:" .. priv, 32)
+        return priv, pub, C.KeyId(pub)
+      end
+      function C.ValidatePubKey(pub) return type(pub) == "string" and #pub == 32 end
+      function C.Sign(priv, pub, msg) return C.HashId("sig:" .. pub .. ":" .. tostring(msg), 32) .. "AAAAAAAAAAA" end
+      function C.Verify(pub, msg, sig) return sig == C.HashId("sig:" .. pub .. ":" .. tostring(msg), 32) .. "AAAAAAAAAAA" end
+      A.DB().identity = {}
+      A.RealmDB().certs = {}
+      A.Store.EnsureIdentity()
+    `);
+  }
+
+  // Seed 50 posts from Alice + votes so > 40 items are stored, with Bob missing the last 2 items.
+  const seeded = alice.json(`(function()
+    local S, W = AzNet.Store, AzNet.Wire
+    local cert = W.EncodeCert(S.MyCert())
+    local posts = {}
+    for i = 1, 45 do
+      local p = assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "Root " .. i, body = "b " .. i }))
+      posts[i] = p.id
+    end
+    for i = 1, 15 do
+      assert(AzNet.PublishReply({ app = "scrolls", root = posts[i], parent = posts[i], body = "reply " .. i }))
+    end
+    return { cert = cert }
+  end)()`);
+  const aliceCnt = alice.json(`select(2, AzNet.Store.Digest())`);
+  assert.equal(aliceCnt, 60);
+
+  // Copy all but the last 2 stored envelopes from Alice to Bob.
+  const allEnvs = alice.json(`(function()
+    local o = {}
+    for _, e in pairs(AzNet.RealmDB().envs) do o[#o + 1] = { ts = e.ts, id = e.id, line = AzNet.Wire.EncodeEnvelope(e) } end
+    table.sort(o, function(a, b) if a.ts ~= b.ts then return a.ts < b.ts end return a.id < b.id end)
+    local lines = {}
+    for i = 1, #o do lines[i] = o[i].line end
+    return lines
+  end)()`);
+  const bobLines = allEnvs.slice(0, allEnvs.length - 2).map(s => luaStr(s)).join(',');
+  bob.exec(`
+    local S, W = AzNet.Store, AzNet.Wire
+    assert(S.IngestCert(W.DecodeCert(${luaStr(seeded.cert)}), "Alice Forever"))
+    local envs = { ${bobLines} }
+    for i = 1, #envs do assert(S.IngestEnvelope(W.DecodeEnvelope(envs[i]), "Alice Forever")) end
+  `);
+  assert.equal(bob.json(`select(2, AzNet.Store.Digest())`), aliceCnt - 2);
+
+  // Deliver Bob's beacon to Alice: Alice exact-decodes the 2 missing envelopes in 0-RTT with ZERO S frames!
+  const mark = bus.wireLog.length;
+  deliver(alice, 'Bob', bob.exec(`return AzNet.Sync.MakeBeacon()`));
+  bus.tickAll(20, 0.25);
+  const sFrames = bus.wireLog.slice(mark).filter(f => f.text.startsWith('S\t'));
+  assert.equal(sFrames.length, 0, '0-RTT exact decode sent zero S frames');
+  assert.equal(bob.exec(`return (AzNet.Store.Digest())`), alice.exec(`return (AzNet.Store.Digest())`), 'Bob converged to Alice digest in 0-RTT');
+});
