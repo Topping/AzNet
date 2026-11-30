@@ -59,10 +59,10 @@ function hasZeroBits(hash, bits) {
 }
 
 const CRYPTO_HOST_FNS = {
-  __hostSHA256(p, a) { a.retBytes(sha256(a.bytes(1))); },
-  __hostSHA256Hex(p, a) { a.retStr(sha256(a.bytes(1)).toString('hex')); },
+  __hostSHA256(p, a) { a.retBytes(sha256(a.bytesView ? a.bytesView(1) : a.bytes(1))); },
+  __hostSHA256Hex(p, a) { a.retStr(sha256(a.bytesView ? a.bytesView(1) : a.bytes(1)).toString('hex')); },
   __hostHashB64(p, a) {
-    const h = sha256(a.bytes(1)), nb = a.int(2), nc = a.int(3);
+    const h = sha256(a.bytesView ? a.bytesView(1) : a.bytes(1)), nb = a.int(2), nc = a.int(3);
     const s = (nb >= 32 ? h : h.subarray(0, nb)).toString('base64url');
     a.retStr(nc < s.length ? s.slice(0, nc) : s);
   },
@@ -74,20 +74,20 @@ const CRYPTO_HOST_FNS = {
     }
     a.retStr('A');
   },
-  __hostPowCheck(p, a) { a.retBool(hasZeroBits(sha256(cat(C_POW, a.bytes(1), C_COLON, a.bytes(2))), a.int(3))); },
+  __hostPowCheck(p, a) { a.retBool(hasZeroBits(sha256(cat(C_POW, a.bytesView ? a.bytesView(1) : a.bytes(1), C_COLON, a.bytesView ? a.bytesView(2) : a.bytes(2))), a.int(3))); },
   __hostBloomAdd(p, a) {
-    const out = Buffer.from(a.bytes(1));
-    const r = sha256(cat(C_BF, a.bytes(2), C_COLON, a.bytes(3)));
+    const out = Buffer.from(a.bytesView ? a.bytesView(1) : a.bytes(1));
+    const r = sha256(cat(C_BF, a.bytesView ? a.bytesView(2) : a.bytes(2), C_COLON, a.bytesView ? a.bytesView(3) : a.bytes(3)));
     for (let k = 0; k < 6; k += 2) { const pos = (r[k] * 256 + r[k + 1]) % 1024; out[pos >> 3] |= 1 << (pos & 7); }
     a.retBytes(out);
   },
   __hostBloomHas(p, a) {
-    const raw = a.bytes(1);
-    const r = sha256(cat(C_BF, a.bytes(2), C_COLON, a.bytes(3)));
+    const raw = a.bytesView ? a.bytesView(1) : a.bytes(1);
+    const r = sha256(cat(C_BF, a.bytesView ? a.bytesView(2) : a.bytes(2), C_COLON, a.bytesView ? a.bytesView(3) : a.bytes(3)));
     for (let k = 0; k < 6; k += 2) { const pos = (r[k] * 256 + r[k + 1]) % 1024; if (!(raw[pos >> 3] & (1 << (pos & 7)))) return a.retBool(false); }
     a.retBool(true);
   },
-  __hostB64(p, a) { a.retStr(Buffer.from(a.bytes(1)).toString('base64url')); },
+  __hostB64(p, a) { a.retStr(Buffer.from(a.bytesView ? a.bytesView(1) : a.bytes(1)).toString('base64url')); },
   __hostB64Dec(p, a) { a.retBytes(Buffer.from(a.str(1), 'base64url')); },
 };
 

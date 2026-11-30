@@ -2,15 +2,24 @@
 // Verifies Cross-Faction Battle.net Bridging (Alliance <-> Horde via BNSendGameData / BN_CHAT_MSG_ADDON)
 // and Cross-Guild Character Friend Bridging (C_FriendList -> WHISPER across distant zones).
 
-const test = require('node:test');
+const { before, afterEach, test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
 const harness = require('./harness-env');
-const { lua, lauxlib, lualib, to_luastring } = harness.fengari;
-const { latin1, luaStr, fire } = harness;
+const { luaStr } = harness;
 const AZNET_FILES = ['Base.lua', 'Crypto.lua', 'Store.lua', 'Wire.lua', 'Sync.lua'];
+
+let testRt;
+const openWorlds = [];
+before(async () => {
+  testRt = await harness.createTestRuntime();
+  await testRt.prepare(8);
+});
+afterEach(() => {
+  while (openWorlds.length) openWorlds.pop().close();
+});
 
 function createWorld() {
   const nodes = new Map();
@@ -19,116 +28,100 @@ function createWorld() {
   const charFriends = new Map();// name -> Set<otherName>
   let nextGameAccountId = 100;
 
-  return {
+  const world = {
+    close() {
+      for (const n of nodes.values()) n.vm.close();
+    },
     addPlayer(name, { faction, guild, zone, realm = 'Forever', ruleset = 'N' }) {
-      const L = lauxlib.luaL_newstate();
-      lualib.luaL_openlibs(L);
+      const vm = testRt.acquireVM();
       const gameAccountID = ++nextGameAccountId;
-      const node = { name, realm, faction, guild, zone, gameAccountID, online: true, L };
+      const node = { name, realm, faction, guild, zone, gameAccountID, online: true, vm, L: vm.L };
       bnetLinks.set(name, new Set());
       charFriends.set(name, new Set());
 
-      const exec = (code, chunk = '=exec') => {
-        const st = lauxlib.luaL_loadbuffer(L, to_luastring(code), null, to_luastring(chunk));
-        if (st !== lua.LUA_OK) { const m = lua.lua_tojsstring(L, -1); lua.lua_pop(L, 1); throw new Error(m); }
-        const r = lua.lua_pcall(L, 0, 1, 0);
-        if (r !== lua.LUA_OK) { const m = lua.lua_tojsstring(L, -1); lua.lua_pop(L, 1); throw new Error(`[${name}] ${m}`); }
-        const out = lua.lua_type(L, -1) === lua.LUA_TSTRING ? latin1(lua.lua_tostring(L, -1)) : undefined;
-        lua.lua_pop(L, 1);
-        return out;
-      };
+      const exec = (code, chunk = '=exec') => vm.exec(code, chunk);
       node.exec = exec;
       node.json = (expr) => JSON.parse(exec(`return __json(${expr})`));
 
       // Standard SendAddonMessage: strictly enforces SAME-FACTION barrier on WHISPER (YELL/SAY are refused)!
-      lua.lua_pushcfunction(L, (Ls) => {
-        const prefix = lua.lua_tojsstring(Ls, 1);
-        const text = latin1(lua.lua_tostring(Ls, 2));            // raw bytes
-        const chatType = lua.lua_tojsstring(Ls, 3);
-        const target = lua.lua_isstring(Ls, 4) ? lua.lua_tojsstring(Ls, 4) : '';
+      vm.setGlobalFn('__hostSendAddon', (a) => {
+        const prefix = a.str(1);
+        const text = a.latin1(2);            // raw bytes
+        const chatType = a.str(3);
+        const target = a.isString(4) ? a.str(4) : '';
         const sender = `${name} ${realm}`;
 
         if (chatType === 'GUILD') {
-          if (!node.guild) { lua.lua_pushinteger(Ls, 9); return 1; }
+          if (!node.guild) { a.retInt(9); return; }
           for (const p of nodes.values()) {
             if (p.online && p.faction === node.faction && p.guild === node.guild) {
-              fire(p.L, 'CHAT_MSG_ADDON', prefix, text, 'GUILD', sender);
+              p.vm.fire('CHAT_MSG_ADDON', prefix, text, 'GUILD', sender);
             }
           }
         } else if (chatType === 'YELL' || chatType === 'SAY') {
           // Target client: SAY/YELL addon messages are InvalidChatType (4) and reach nobody.
-          lua.lua_pushinteger(Ls, 4);
-          return 1;
+          a.retInt(4);
+          return;
         } else if (chatType === 'WHISPER') {
           const dest = nodes.get(target.replace(/ .*$/, ''));
           if (!dest || !dest.online || dest.faction !== node.faction) {
             // Cross-faction whisper is rejected by WoW server!
-            lua.lua_pushinteger(Ls, 9);
-            return 1;
+            a.retInt(9);
+            return;
           }
-          fire(dest.L, 'CHAT_MSG_ADDON', prefix, text, 'WHISPER', sender);
+          dest.vm.fire('CHAT_MSG_ADDON', prefix, text, 'WHISPER', sender);
         }
-        lua.lua_pushinteger(Ls, 0);
-        return 1;
+        a.retInt(0);
       });
-      lua.lua_setglobal(L, '__hostSendAddon');
 
       // Battle.net BNSendGameData: works ACROSS FACTIONS & UP TO 4078 BYTES!
-      lua.lua_pushcfunction(L, (Ls) => {
-        const targetGid = lua.lua_tointeger(Ls, 1);
-        const prefix = lua.lua_tojsstring(Ls, 2);
-        const text = latin1(lua.lua_tostring(Ls, 3));            // raw bytes
+      vm.setGlobalFn('BNSendGameData', (a) => {
+        const targetGid = a.int(1);
+        const prefix = a.str(2);
+        const text = a.latin1(3);            // raw bytes
         assert.ok(text.length <= 4078, 'BNet frame within 4078B');
         const dest = byBnetId.get(targetGid);
         if (dest && dest.online && bnetLinks.get(name).has(dest.name)) {
-          fire(dest.L, 'BN_CHAT_MSG_ADDON', prefix, text, 'WHISPER', node.gameAccountID);
-          lua.lua_pushboolean(Ls, 1);
+          dest.vm.fire('BN_CHAT_MSG_ADDON', prefix, text, 'WHISPER', node.gameAccountID);
+          a.retBool(true);
         } else {
-          lua.lua_pushboolean(Ls, 0);
+          a.retBool(false);
         }
-        return 1;
       });
-      lua.lua_setglobal(L, 'BNSendGameData');
 
       // Host helpers for C_BattleNet and C_FriendList
-      lua.lua_pushcfunction(L, (Ls) => {
+      vm.setGlobalFn('__hostBNetList', (a) => {
         const list = [...bnetLinks.get(name)].map(n => nodes.get(n)).filter(Boolean);
-        lua.lua_pushstring(Ls, to_luastring(JSON.stringify(list.map(p => ({
+        a.retStr(JSON.stringify(list.map(p => ({
           gameAccountID: p.gameAccountID,
           characterName: `${p.name} ${p.realm}`,
           realmName: '',
           clientProgram: 'WoW',
           isOnline: p.online,
-        })))));
-        return 1;
+        }))));
       });
-      lua.lua_setglobal(L, '__hostBNetList');
 
-      lua.lua_pushcfunction(L, (Ls) => {
-        const gid = lua.lua_tointeger(Ls, 1);
+      vm.setGlobalFn('__hostBNetById', (a) => {
+        const gid = a.int(1);
         const p = byBnetId.get(gid);
-        if (!p) { lua.lua_pushnil(Ls); return 1; }
-        lua.lua_pushstring(Ls, to_luastring(JSON.stringify({
+        if (!p) { a.retNil(); return; }
+        a.retStr(JSON.stringify({
           gameAccountID: p.gameAccountID,
           characterName: `${p.name} ${p.realm}`,
           realmName: '',
           clientProgram: 'WoW',
           isOnline: p.online,
-        })));
-        return 1;
+        }));
       });
-      lua.lua_setglobal(L, '__hostBNetById');
 
-      lua.lua_pushcfunction(L, (Ls) => {
+      vm.setGlobalFn('__hostCharFriends', (a) => {
         const list = [...charFriends.get(name)].map(n => nodes.get(n)).filter(Boolean);
-        lua.lua_pushstring(Ls, to_luastring(JSON.stringify(list.map(p => ({
+        a.retStr(JSON.stringify(list.map(p => ({
           name: `${p.name} ${p.realm}`,
           connected: p.online,
           mobile: false,
-        })))));
-        return 1;
+        }))));
       });
-      lua.lua_setglobal(L, '__hostCharFriends');
 
       exec(harness.readWowMock(), '@wow-mock.lua');
       // Deterministic Lua RNG (fengari falls back to Math.random until seeded; its RNG state is module-global,
@@ -250,6 +243,8 @@ function createWorld() {
       }
     },
   };
+  openWorlds.push(world);
+  return world;
 }
 
 test('Battle.net cross-faction bridge (Alliance <-> Horde) + Character Friends cross-guild bridge', () => {

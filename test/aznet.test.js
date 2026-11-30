@@ -1,25 +1,36 @@
 'use strict';
-const test = require('node:test');
+const { before, afterEach, test } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
 
 const harness = require('./harness-env');
-const { lua, lauxlib, lualib, to_luastring } = harness.fengari;
-const { latin1, luaStr, fire } = harness;
+const { luaStr } = harness;
 const AZNET_FILES = ['Base.lua', 'Crypto.lua', 'Store.lua', 'Wire.lua', 'Sync.lua'];
+
+let testRt;
+const openBuses = [];
+before(async () => {
+  testRt = await harness.createTestRuntime();
+  await testRt.prepare(16);
+});
+afterEach(() => {
+  while (openBuses.length) openBuses.pop().close();
+});
 
 // Virtual multi-node WoW network bus!
 function createMeshBus() {
   const nodes = new Map();
   const wireLog = [];
-  return {
+  const bus = {
     nodes,
     wireLog,
+    close() {
+      for (const n of nodes.values()) n.vm.close();
+    },
     addNode(name, opts = {}) {
-      const L = lauxlib.luaL_newstate();
-      lualib.luaL_openlibs(L);
+      const vm = testRt.acquireVM();
       const node = {
         name,
         realm: opts.realm || 'Forever',          // the surname: Forever names are "First Last"
@@ -30,28 +41,21 @@ function createMeshBus() {
         combat: false,
         secretMode: false,
         systemChat: [],
-        L,
+        vm,
+        L: vm.L,
       };
 
-      const exec = (code, chunkName = '=exec') => {
-        const st = lauxlib.luaL_loadbuffer(L, to_luastring(code), null, to_luastring(chunkName));
-        if (st !== lua.LUA_OK) { const m = lua.lua_tojsstring(L, -1); lua.lua_pop(L, 1); throw new Error(`[${name}] load: ${m}`); }
-        const r = lua.lua_pcall(L, 0, 1, 0);
-        if (r !== lua.LUA_OK) { const m = lua.lua_tojsstring(L, -1); lua.lua_pop(L, 1); throw new Error(`[${name}] runtime: ${m}`); }
-        let out;
-        if (lua.lua_type(L, -1) === lua.LUA_TSTRING) out = latin1(lua.lua_tostring(L, -1));   // raw bytes
-        lua.lua_pop(L, 1);
-        return out;
-      };
+      const exec = (code, chunkName = '=exec') => vm.exec(code, chunkName);
       node.exec = exec;
       node.json = (expr) => JSON.parse(exec(`return __json(${expr})`));
+      node.setHostFn = (fnName, fn) => vm.setGlobalFn(fnName, fn);
 
       // Install JS bridge for SendAddonMessage so packets route across virtual WoW players!
-      lua.lua_pushcfunction(L, (Lstate) => {
-        const prefix = lua.lua_tojsstring(Lstate, 1);
-        const text = latin1(lua.lua_tostring(Lstate, 2));        // raw bytes, one char per byte
-        const chatType = lua.lua_tojsstring(Lstate, 3);
-        const target = lua.lua_isstring(Lstate, 4) ? lua.lua_tojsstring(Lstate, 4) : '';
+      vm.setGlobalFn('__hostSendAddon', (a) => {
+        const prefix = a.str(1);
+        const text = a.latin1(2);        // raw bytes, one char per byte
+        const chatType = a.str(3);
+        const target = a.isString(4) ? a.str(4) : '';
         wireLog.push({ from: `${name} ${node.realm}`, prefix, text, chatType, target });
 
         // Enforce real WoW wire invariants on EVERY transmitted packet!
@@ -64,8 +68,8 @@ function createMeshBus() {
         }
 
         if (!node.online) {
-          lua.lua_pushinteger(Lstate, 9);
-          return 1;
+          a.retInt(9);
+          return;
         }
 
         const fullSender = `${name} ${node.realm}`;
@@ -79,7 +83,7 @@ function createMeshBus() {
             dest.deliverAddon(prefix, text, 'WHISPER', fullSender);
           }
         } else if (chatType === 'GUILD') {
-          if (!node.guild) { lua.lua_pushinteger(Lstate, 9); return 1; }
+          if (!node.guild) { a.retInt(9); return; }
           for (const peer of nodes.values()) {
             if (peer.online && peer.guild === node.guild) {
               peer.deliverAddon(prefix, text, 'GUILD', fullSender);
@@ -87,8 +91,8 @@ function createMeshBus() {
           }
         } else if (chatType === 'YELL' || chatType === 'SAY') {
           // Target client: SAY/YELL addon messages are InvalidChatType (4) and reach nobody.
-          lua.lua_pushinteger(Lstate, 4);
-          return 1;
+          a.retInt(4);
+          return;
         } else if (chatType === 'PARTY' || chatType === 'RAID') {
           for (const peer of nodes.values()) {
             if (peer.online && peer.party && peer.party === node.party) {
@@ -96,10 +100,8 @@ function createMeshBus() {
             }
           }
         }
-        lua.lua_pushinteger(Lstate, 0); // Enum.SendAddonMessageResult.Success = 0
-        return 1;
+        a.retInt(0); // Enum.SendAddonMessageResult.Success = 0
       });
-      lua.lua_setglobal(L, '__hostSendAddon');
 
       exec(harness.readWowMock(), '@wow-mock.lua');
       // Deterministic Lua RNG (fengari falls back to Math.random until seeded; its RNG state is module-global,
@@ -185,7 +187,7 @@ function createMeshBus() {
       exec(`__fire("PLAYER_LOGIN")`);
 
       node.deliverAddon = (prefix, text, chan, sender) => {
-        fire(L, 'CHAT_MSG_ADDON', prefix, text, chan, sender);
+        vm.fire('CHAT_MSG_ADDON', prefix, text, chan, sender);
       };
       node.deliverSystem = (msg) => {
         exec(`__deliverSys(${JSON.stringify(msg)})`);
@@ -205,6 +207,8 @@ function createMeshBus() {
       }
     },
   };
+  openBuses.push(bus);
+  return bus;
 }
 
 test('1. SHA-256 matches Node.js OpenSSL FIPS vectors & Schnorr signs/verifies accurately', () => {
@@ -806,13 +810,9 @@ test('11. Sharded Bloom summaries: large stores (>180 items) partition into <idx
 
   // Install host SHA-256 + deterministic fast-sig helper so seeding 520 signed envelopes takes <1s in JS Lua.
   for (const n of [alice, bob]) {
-    lua.lua_pushcfunction(n.L, (Ls) => {
-      const msg = lua.lua_tojsstring(Ls, 1);
-      const raw = crypto.createHash('sha256').update(msg, 'latin1').digest();
-      lua.lua_pushlstring(Ls, raw, raw.length);
-      return 1;
+    n.setHostFn('__fastSha', (a) => {
+      a.retBytes(crypto.createHash('sha256').update(a.bytes(1)).digest());
     });
-    lua.lua_setglobal(n.L, '__fastSha');
     n.exec(`
       local A, C = AzNet, AzNet.Crypto
       C.SHA256Raw = __fastSha
@@ -909,13 +909,9 @@ test('12. Newcomer serving-peer cap: a cold joiner in a 12-node guild is served 
   const peers = [];
   for (let i = 1; i <= 11; i++) {
     const p = bus.addNode('Member' + i, { guild: 'MegaGuild' });
-    lua.lua_pushcfunction(p.L, (Ls) => {
-      const msg = lua.lua_tojsstring(Ls, 1);
-      const raw = crypto.createHash('sha256').update(msg, 'latin1').digest();
-      lua.lua_pushlstring(Ls, raw, raw.length);
-      return 1;
+    p.setHostFn('__fastSha', (a) => {
+      a.retBytes(crypto.createHash('sha256').update(a.bytes(1)).digest());
     });
-    lua.lua_setglobal(p.L, '__fastSha');
     p.exec(`
       local A, C = AzNet, AzNet.Crypto
       C.SHA256Raw = __fastSha
@@ -947,13 +943,9 @@ test('12. Newcomer serving-peer cap: a cold joiner in a 12-node guild is served 
   // Now Newbie logs in cold with an empty store!
   const mark = bus.wireLog.length;
   const newbie = bus.addNode('Newbie', { guild: 'MegaGuild' });
-  lua.lua_pushcfunction(newbie.L, (Ls) => {
-    const msg = lua.lua_tojsstring(Ls, 1);
-    const raw = crypto.createHash('sha256').update(msg, 'latin1').digest();
-    lua.lua_pushlstring(Ls, raw, raw.length);
-    return 1;
+  newbie.setHostFn('__fastSha', (a) => {
+    a.retBytes(crypto.createHash('sha256').update(a.bytes(1)).digest());
   });
-  lua.lua_setglobal(newbie.L, '__fastSha');
   newbie.exec(`
     local A, C = AzNet, AzNet.Crypto
     C.SHA256Raw = __fastSha
@@ -1085,13 +1077,9 @@ test('16. 8-bucket beacon vector: 0-RTT exact small-delta push (zero S frames) a
   const deliver = (to, from, line) => to.deliverAddon('AzNet1', line, 'WHISPER', from + ' Forever');
 
   for (const n of [alice, bob]) {
-    lua.lua_pushcfunction(n.L, (Ls) => {
-      const msg = lua.lua_tojsstring(Ls, 1);
-      const raw = crypto.createHash('sha256').update(msg, 'latin1').digest();
-      lua.lua_pushlstring(Ls, raw, raw.length);
-      return 1;
+    n.setHostFn('__fastSha', (a) => {
+      a.retBytes(crypto.createHash('sha256').update(a.bytes(1)).digest());
     });
-    lua.lua_setglobal(n.L, '__fastSha');
     n.exec(`
       local A, C = AzNet, AzNet.Crypto
       C.SHA256Raw = __fastSha

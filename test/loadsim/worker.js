@@ -26,6 +26,7 @@ async function createRuntime(kind) {
   }
   const sources = harness.AZNET_FILES.map(f => ({ name: '@AzNet/' + f, code: harness.readAddonFile(f) }));
   const part = new Partition(cfg, { ...opts, rt, sources, partIndex, partCount });
+  const snaps = new Map();
 
   parentPort.on('message', (msg) => {
     try {
@@ -44,6 +45,24 @@ async function createRuntime(kind) {
         case 'finish':
           parentPort.postMessage({ fin: part.finish(msg.finishArgs) });
           break;
+        case 'snap':
+          snaps.set(msg.id, part.snapshot());
+          parentPort.postMessage({ ok: true });
+          break;
+        case 'restore':
+          part.restore(snaps.get(msg.id));
+          parentPort.postMessage({ ok: true });
+          break;
+        case 'dropSnap':
+          snaps.delete(msg.id);
+          parentPort.postMessage({ ok: true });
+          break;
+        case 'setTimes': {
+          const p = part.players[msg.idx];
+          p.joinAt = msg.joinAt; p.leaveAt = msg.leaveAt; p.rejoinAt = msg.rejoinAt;
+          parentPort.postMessage({ ok: true });
+          break;
+        }
         default:
           throw new Error(`unknown worker command: ${msg.cmd}`);
       }

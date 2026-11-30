@@ -125,9 +125,8 @@ function frameType(text) {
 }
 
 function latin1(u8) {
-  let s = '';
-  for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
-  return s;
+  if (!u8 || !u8.length) return '';
+  return Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength).toString('latin1');
 }
 
 // Identity of the item a frame carries, or null: 'P|R|V|D' + '|' + signature + '|' + content length for
@@ -301,7 +300,12 @@ class Partition {
       },
       // i-th (1-based) ONLINE Battle.net friend -> gameAccountID, characterName, realmName  (nil if none)
       __hostBNetFriend(p, a) {
-        const f = p.bnetFriends.filter(x => x.online)[a.int(1) - 1];
+        const idx = a.int(1) - 1;
+        const b = p.bnetFriends;
+        let f;
+        for (let k = 0, seen = 0; k < b.length; k++) {
+          if (b[k].online && seen++ === idx) { f = b[k]; break; }
+        }
         if (!f) return a.retNil();
         a.retInt(f.gameAccountID); a.retStr(f.full); a.retStr('');
       },
@@ -319,11 +323,11 @@ class Partition {
       },
 
       // ---- native primitives behind the fast-crypto switch (same outputs as the pure-Lua stub) ----------
-      __hostSHA256(p, a) { a.retBytes(sha256(a.bytes(1))); },
-      __hostSHA256Hex(p, a) { a.retStr(sha256(a.bytes(1)).toString('hex')); },
+      __hostSHA256(p, a) { a.retBytes(sha256(a.bytesView ? a.bytesView(1) : a.bytes(1))); },
+      __hostSHA256Hex(p, a) { a.retStr(sha256(a.bytesView ? a.bytesView(1) : a.bytes(1)).toString('hex')); },
       // base64url( sha256(msg)[1..nbytes] ) truncated to nchars
       __hostHashB64(p, a) {
-        const h = sha256(a.bytes(1));
+        const h = sha256(a.bytesView ? a.bytesView(1) : a.bytes(1));
         const nb = a.int(2), nc = a.int(3);
         const s = (nb >= 32 ? h : h.subarray(0, nb)).toString('base64url');
         a.retStr(nc < s.length ? s.slice(0, nc) : s);
@@ -337,12 +341,12 @@ class Partition {
         a.retStr('A');
       },
       __hostPowCheck(p, a) {
-        a.retBool(hasZeroBits(sha256(concatBytes(C_POW, a.bytes(1), C_COLON, a.bytes(2))), a.int(3)));
+        a.retBool(hasZeroBits(sha256(concatBytes(C_POW, a.bytesView ? a.bytesView(1) : a.bytes(1), C_COLON, a.bytesView ? a.bytesView(2) : a.bytes(2))), a.int(3)));
       },
       // Bloom filter = 128 raw bytes (1024 bits, 3 hashes), kept as an immutable Lua string
       __hostBloomAdd(p, a) {
-        const out = Buffer.from(a.bytes(1));
-        const r = sha256(concatBytes(C_BF, a.bytes(2), C_COLON, a.bytes(3)));
+        const out = Buffer.from(a.bytesView ? a.bytesView(1) : a.bytes(1));
+        const r = sha256(concatBytes(C_BF, a.bytesView ? a.bytesView(2) : a.bytes(2), C_COLON, a.bytesView ? a.bytesView(3) : a.bytes(3)));
         for (let k = 0; k < 6; k += 2) {
           const pos = (r[k] * 256 + r[k + 1]) % 1024;
           out[pos >> 3] |= 1 << (pos & 7);
@@ -350,15 +354,15 @@ class Partition {
         a.retBytes(out);
       },
       __hostBloomHas(p, a) {
-        const raw = a.bytes(1);
-        const r = sha256(concatBytes(C_BF, a.bytes(2), C_COLON, a.bytes(3)));
+        const raw = a.bytesView ? a.bytesView(1) : a.bytes(1);
+        const r = sha256(concatBytes(C_BF, a.bytesView ? a.bytesView(2) : a.bytes(2), C_COLON, a.bytesView ? a.bytesView(3) : a.bytes(3)));
         for (let k = 0; k < 6; k += 2) {
           const pos = (r[k] * 256 + r[k + 1]) % 1024;
           if (!(raw[pos >> 3] & (1 << (pos & 7)))) return a.retBool(false);
         }
         a.retBool(true);
       },
-      __hostB64(p, a) { a.retStr(Buffer.from(a.bytes(1)).toString('base64url')); },
+      __hostB64(p, a) { a.retStr(Buffer.from(a.bytesView ? a.bytesView(1) : a.bytes(1)).toString('base64url')); },
       __hostB64Dec(p, a) { a.retBytes(Buffer.from(a.str(1), 'base64url')); },
     };
     return fns;
@@ -367,6 +371,19 @@ class Partition {
   initVMs() {
     const fns = this.hostFns();
     const { rt, opts, cfg } = this;
+    this.evPlayerLogin = rt.bytes('PLAYER_LOGIN');
+    let compiled = null;
+    if (rt.compile) {
+      compiled = {
+        sources: opts.sources.map(src => (opts.crypto !== 'real' && src.name === '@AzNet/Crypto.lua')
+          ? rt.compile(lualib.FAST_CRYPTO, '@AzNet/FastSimCrypto.lua')
+          : rt.compile(src.code, src.name)),
+        hooks: rt.compile(lualib.ARRIVE_HOOKS, '=hooks'),
+        finalState: rt.compile(lualib.FINAL_STATE, '=final'),
+        addonStats: rt.compile(lualib.ADDON_STATS, '=stats'),
+      };
+    }
+    this.compiled = compiled;
     for (const p of this.owned) {
       p.rng = mulberry32(((cfg.seed || 42) * 0x9e3779b1 + 10000 + p.idx * 7919) >>> 0);
       p.fullBytes = rt.bytes(p.full);
@@ -390,16 +407,27 @@ class Partition {
         messagingLockdownApi: this.L.enforce !== false && this.L.lockdown.applies,
         encounters: opts.lockdownShare > 0,
       }), '=exec');
-      for (const src of opts.sources) {
-        if (opts.crypto !== 'real' && src.name === '@AzNet/Crypto.lua') {
-          vm.exec(lualib.FAST_CRYPTO, '@AzNet/FastSimCrypto.lua');
-        } else {
-          vm.exec(src.code, src.name);
+      if (compiled && vm.execBytecode) {
+        for (let k = 0; k < opts.sources.length; k++) {
+          const src = opts.sources[k];
+          vm.execBytecode(compiled.sources[k], (opts.crypto !== 'real' && src.name === '@AzNet/Crypto.lua') ? '@AzNet/FastSimCrypto.lua' : src.name);
         }
+        vm.execBytecode(compiled.hooks, '=hooks');
+      } else {
+        for (const src of opts.sources) {
+          if (opts.crypto !== 'real' && src.name === '@AzNet/Crypto.lua') {
+            vm.exec(lualib.FAST_CRYPTO, '@AzNet/FastSimCrypto.lua');
+          } else {
+            vm.exec(src.code, src.name);
+          }
+        }
+        vm.exec(lualib.ARRIVE_HOOKS, '=hooks');
       }
-      vm.exec(lualib.ARRIVE_HOOKS, '=hooks');
       if (opts.luaProfile) vm.exec(lualib.luaProfiler(opts.luaProfile), '=luaprof');
-      if (p.online) vm.exec('__fire("PLAYER_LOGIN")');
+      if (p.online) {
+        if (vm.fireEvent) vm.fireEvent(this.evPlayerLogin);
+        else vm.exec('__fire("PLAYER_LOGIN")');
+      }
     }
   }
 
@@ -714,7 +742,7 @@ class Partition {
       if (!p.online && !p.left && this.simTime >= p.joinAt) {
         p.online = true;
         anyJoined = true;
-        if (p.vm) p.vm.exec('__fire("PLAYER_LOGIN")');
+        if (p.vm) { if (p.vm.fireEvent) p.vm.fireEvent(this.evPlayerLogin); else p.vm.exec('__fire("PLAYER_LOGIN")'); }
       } else if (p.online && p.leaveAt !== undefined && !p.left && this.simTime >= p.leaveAt) {
         p.online = false;
         p.left = true;
@@ -724,7 +752,7 @@ class Partition {
         p.online = true;
         p.rejoined = true;
         anyJoined = true;
-        if (p.vm) p.vm.exec('__fire("PLAYER_LOGIN")');
+        if (p.vm) { if (p.vm.fireEvent) p.vm.fireEvent(this.evPlayerLogin); else p.vm.exec('__fire("PLAYER_LOGIN")'); }
       }
     }
     if (anyJoined) this.rebuildIndexes();
@@ -744,7 +772,8 @@ class Partition {
         if (pkt.sys) {
           // CHAT_MSG_SYSTEM through the addon's message filters; unfiltered = the player sees an error line
           this.ctx = TIMER_CTX;
-          if (vm.exec(`return __sysmsg(${JSON.stringify(pkt.sys)})`) !== '1') this.m.visibleErrors++;
+          const res = vm.sysmsg ? vm.sysmsg(pkt.sys) : vm.exec(`return __sysmsg(${JSON.stringify(pkt.sys)})`);
+          if (res !== '1') this.m.visibleErrors++;
           continue;
         }
         const sender = players[pkt.from];
@@ -792,6 +821,197 @@ class Partition {
     return out;
   }
 
+  snapshot() {
+    const cloneValMap = (src) => {
+      const out = {};
+      for (const k of Object.keys(src)) out[k] = { ...src[k] };
+      return out;
+    };
+    const cloneTypedMap = (src) => {
+      const out = {};
+      for (const k of Object.keys(src)) out[k] = src[k].slice();
+      return out;
+    };
+    const m = this.m;
+    const mSnap = {
+      txPackets: m.txPackets, txBytes: m.txBytes,
+      serverDeliveries: m.serverDeliveries, serverDeliveredBytes: m.serverDeliveredBytes,
+      byChanTx: { ...m.byChanTx },
+      byChanDeliveries: { ...m.byChanDeliveries },
+      byTagTx: { ...m.byTagTx },
+      secDeliveries: m.secDeliveries.slice(),
+      nodeSecTxBytes: m.nodeSecTxBytes.slice(),
+      nodeSecRxBytes: m.nodeSecRxBytes.slice(),
+      nodeSecRxPkts: m.nodeSecRxPkts.slice(),
+      nodeSecTxPkts: m.nodeSecTxPkts.slice(),
+      secTxPkts: m.secTxPkts.slice(),
+      secTxBytes: m.secTxBytes.slice(),
+      secDeliveredBytes: m.secDeliveredBytes.slice(),
+      secTypeTxPkts: cloneTypedMap(m.secTypeTxPkts),
+      secTypeTxBytes: cloneTypedMap(m.secTypeTxBytes),
+      byType: cloneValMap(m.byType),
+      byChan: cloneValMap(m.byChan),
+      byChanType: cloneValMap(m.byChanType),
+      unknownTagPackets: m.unknownTagPackets,
+      undelivered: { ...m.undelivered },
+      undeliveredBytes: { ...m.undeliveredBytes },
+      whisperOfflineByType: { ...m.whisperOfflineByType },
+      throttlesHit: m.throttlesHit,
+      nodeThrottled: m.nodeThrottled.slice(),
+      throttleByChan: { ...m.throttleByChan },
+      rejected: { ...m.rejected },
+      lockdownSends: m.lockdownSends,
+      visibleErrors: m.visibleErrors,
+      framesOver255: m.framesOver255,
+      nodeSecTxPktsNW: m.nodeSecTxPktsNW.slice(),
+      nodeSecTxPktsWh: m.nodeSecTxPktsWh.slice(),
+      nodeMinWhisperTargets: m.nodeMinWhisperTargets.slice(),
+      items: cloneValMap(m.items),
+      itemRx: cloneValMap(m.itemRx),
+      rxByType: { ...m.rxByType },
+      causePairs: { ...m.causePairs },
+      fanoutHist: cloneTypedMap(m.fanoutHist),
+      cascade: cloneValMap(m.cascade),
+      cascadeDepth: cloneTypedMap(m.cascadeDepth),
+      cascadeRoots: cloneValMap(m.cascadeRoots),
+      unattributedFrames: m.unattributedFrames,
+    };
+    const seen = new Map();
+    const cloneCtx = (c) => {
+      if (!c) return c;
+      let r = seen.get(c);
+      if (!r) { r = { ...c }; seen.set(c, r); }
+      return r;
+    };
+    const cloneEnq = (src) => {
+      if (!src) return null;
+      const out = new Map();
+      for (const [k, v] of src) out.set(k, cloneCtx(v));
+      return out;
+    };
+    const shoutTokens = new Map();
+    for (const [k, v] of this.shoutTokens) shoutTokens.set(k, { tokens: v.tokens, at: v.at });
+    const whisperTargets = new Map();
+    for (const [k, v] of this.whisperTargets) whisperTargets.set(k, new Set(v));
+    return {
+      simTime: this.simTime,
+      curOrd: this.curOrd,
+      ctx: cloneCtx(this.ctx),
+      microX: this.microX,
+      microServers: new Set(this.microServers),
+      shoutTokens,
+      whisperTargets,
+      arrivals: this.arrivals.slice(),
+      throttleTokens: this.throttleTokens.slice(),
+      throttleAt: this.throttleAt.slice(),
+      m: mSnap,
+      players: this.players.map(p => ({
+        online: p.online, left: p.left, rejoined: p.rejoined,
+        joinAt: p.joinAt, leaveAt: p.leaveAt, rejoinAt: p.rejoinAt,
+        rxUnsorted: p.rxUnsorted,
+        rxQueue: p.rxQueue.slice(),
+        enq: cloneEnq(p.enq),
+        held: p.held ? new Set(p.held) : null,
+        rngState: p.rng ? p.rng.getState() : 0,
+      })),
+      vms: this.owned.map(p => p.vm.snapshot()),
+    };
+  }
+
+  restore(snap) {
+    const cloneValMap = (src) => {
+      const out = {};
+      for (const k of Object.keys(src)) out[k] = { ...src[k] };
+      return out;
+    };
+    const cloneTypedMap = (src) => {
+      const out = {};
+      for (const k of Object.keys(src)) out[k] = src[k].slice();
+      return out;
+    };
+    const seen = new Map();
+    const cloneCtx = (c) => {
+      if (!c) return c;
+      let r = seen.get(c);
+      if (!r) { r = { ...c }; seen.set(c, r); }
+      return r;
+    };
+    const cloneEnq = (src) => {
+      if (!src) return null;
+      const out = new Map();
+      for (const [k, v] of src) out.set(k, cloneCtx(v));
+      return out;
+    };
+    this.simTime = snap.simTime;
+    this.curOrd = snap.curOrd;
+    this.ctx = cloneCtx(snap.ctx);
+    this.microX = snap.microX;
+    this.microServers = new Set(snap.microServers);
+    this.shoutTokens = new Map();
+    for (const [k, v] of snap.shoutTokens) this.shoutTokens.set(k, { tokens: v.tokens, at: v.at });
+    this.whisperTargets = new Map();
+    for (const [k, v] of snap.whisperTargets) this.whisperTargets.set(k, new Set(v));
+    this.arrivals = snap.arrivals.slice();
+    this.throttleTokens = snap.throttleTokens.slice();
+    this.throttleAt = snap.throttleAt.slice();
+    const s = snap.m;
+    this.m = {
+      txPackets: s.txPackets, txBytes: s.txBytes,
+      serverDeliveries: s.serverDeliveries, serverDeliveredBytes: s.serverDeliveredBytes,
+      byChanTx: { ...s.byChanTx },
+      byChanDeliveries: { ...s.byChanDeliveries },
+      byTagTx: { ...s.byTagTx },
+      secDeliveries: s.secDeliveries.slice(),
+      nodeSecTxBytes: s.nodeSecTxBytes.slice(),
+      nodeSecRxBytes: s.nodeSecRxBytes.slice(),
+      nodeSecRxPkts: s.nodeSecRxPkts.slice(),
+      nodeSecTxPkts: s.nodeSecTxPkts.slice(),
+      secTxPkts: s.secTxPkts.slice(),
+      secTxBytes: s.secTxBytes.slice(),
+      secDeliveredBytes: s.secDeliveredBytes.slice(),
+      secTypeTxPkts: cloneTypedMap(s.secTypeTxPkts),
+      secTypeTxBytes: cloneTypedMap(s.secTypeTxBytes),
+      byType: cloneValMap(s.byType),
+      byChan: cloneValMap(s.byChan),
+      byChanType: cloneValMap(s.byChanType),
+      unknownTagPackets: s.unknownTagPackets,
+      undelivered: { ...s.undelivered },
+      undeliveredBytes: { ...s.undeliveredBytes },
+      whisperOfflineByType: { ...s.whisperOfflineByType },
+      throttlesHit: s.throttlesHit,
+      nodeThrottled: s.nodeThrottled.slice(),
+      throttleByChan: { ...s.throttleByChan },
+      rejected: { ...s.rejected },
+      lockdownSends: s.lockdownSends,
+      visibleErrors: s.visibleErrors,
+      framesOver255: s.framesOver255,
+      nodeSecTxPktsNW: s.nodeSecTxPktsNW.slice(),
+      nodeSecTxPktsWh: s.nodeSecTxPktsWh.slice(),
+      nodeMinWhisperTargets: s.nodeMinWhisperTargets.slice(),
+      items: cloneValMap(s.items),
+      itemRx: cloneValMap(s.itemRx),
+      rxByType: { ...s.rxByType },
+      causePairs: { ...s.causePairs },
+      fanoutHist: cloneTypedMap(s.fanoutHist),
+      cascade: cloneValMap(s.cascade),
+      cascadeDepth: cloneTypedMap(s.cascadeDepth),
+      cascadeRoots: cloneValMap(s.cascadeRoots),
+      unattributedFrames: s.unattributedFrames,
+    };
+    for (let i = 0; i < this.players.length; i++) {
+      const p = this.players[i], ps = snap.players[i];
+      p.online = ps.online; p.left = ps.left; p.rejoined = ps.rejoined;
+      p.joinAt = ps.joinAt; p.leaveAt = ps.leaveAt; p.rejoinAt = ps.rejoinAt;
+      p.rxUnsorted = ps.rxUnsorted;
+      p.rxQueue = ps.rxQueue.slice();
+      p.enq = cloneEnq(ps.enq);
+      p.held = ps.held ? new Set(ps.held) : null;
+      if (p.rng) p.rng.setState(ps.rngState);
+    }
+    for (let i = 0; i < this.owned.length; i++) this.owned[i].vm.restore(snap.vms[i]);
+    this.rebuildIndexes();
+  }
+
   // ---- end of run -----------------------------------------------------------------------------------
   finish(publishedIds) {
     let present = 0;
@@ -825,8 +1045,9 @@ class Partition {
     const luaStats = {};
     for (const p of this.owned) {
       if (!p.online) continue;
-      finalStates.push({ idx: p.idx, text: p.vm.exec(lualib.FINAL_STATE) });
-      for (const kv of p.vm.exec(lualib.ADDON_STATS).split(',')) {
+      finalStates.push({ idx: p.idx, text: (this.compiled && p.vm.execBytecode) ? p.vm.execBytecode(this.compiled.finalState, '=final') : p.vm.exec(lualib.FINAL_STATE) });
+      const statsRes = (this.compiled && p.vm.execBytecode) ? p.vm.execBytecode(this.compiled.addonStats, '=stats') : p.vm.exec(lualib.ADDON_STATS);
+      for (const kv of statsRes.split(',')) {
         const [k, v] = kv.split('=');
         if (k) luaStats[k] = (luaStats[k] || 0) + Number(v);
       }

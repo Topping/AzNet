@@ -18,7 +18,7 @@ const LADDER = [0.01, 0.05, 0.2, 0.5, 1];
 // players: realm population of the ladder (online ~ half of it); mesh: populations at adoption 0.2.
 function entangled({ players, mesh, duration, probe, lua, variants }) {
   const d = duration ? { duration } : {};
-  const big = (a, p) => (a * p > 8000 ? { memMB: Math.round(200 + a * p * 0.17), heapMB: Math.round(1.6 * (200 + a * p * 0.17)) } : {});
+  const big = (a, p) => (a * p > 8000 ? { memMB: Math.round(120 + a * p * 0.06), heapMB: Math.round(1.6 * (120 + a * p * 0.06)) } : {});
   return [
     ...LADDER.map(a => ({ scenario: E, set: { ...A, ...d, players, 'adoption.rate': a }, label: `${E} ${players} a=${a} [abstract]`, group: 'ladder', scaling: 'adoption', ...big(a, players) })),
     ...mesh.map(p => ({ scenario: E, set: { ...A, ...d, players: p, 'adoption.rate': 0.2 }, label: `${E} ${p} a=0.2 mesh [abstract]`, group: 'mesh', scaling: 'mesh', ...big(0.2, p) })),

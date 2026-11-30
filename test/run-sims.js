@@ -53,6 +53,10 @@ const MICRO_EVENTS = {
   coldlogin: 'control-absent', offline: 'control-absent', syncedlogin: 'control-leave',
 };
 const MICRO_STANDALONE = ['idle'];
+const MICRO_GROUP_MAIN = ['control', 'post', 'reply', 'vote', 'roster', 'control-voted', 'votechange', 'control-leave', 'syncedlogin'];
+const MICRO_GROUP_MAIN_A = ['control', 'post', 'reply', 'vote', 'roster'];
+const MICRO_GROUP_MAIN_B = ['control-voted', 'votechange', 'control-leave', 'syncedlogin'];
+const MICRO_GROUP_ABSENT = ['control-absent', 'coldlogin', 'offline'];
 const IDLE_DURATION_SEC = 900;
 
 // Worker threads used inside one run. Results do not depend on this (see load-sim.js), only wall time does.
@@ -60,9 +64,9 @@ function workersForTier(tier, threadBudget) {
   return Math.max(1, Math.min(8, threadBudget, Math.ceil(tier / 50)));
 }
 
-// Rough peak RSS per child (MB) before any child has reported a real figure.
-function defaultMemEstimateMb(tier) {
-  return Math.round(150 + tier * 5);
+// Rough commit/peak memory per child (MB) before any child has reported a real figure.
+function defaultMemEstimateMb(tier, isGroup = false) {
+  return Math.round(isGroup ? (200 + tier * 2.6) : (180 + tier * 2.0));
 }
 
 function parseList(str, what) {
@@ -178,7 +182,8 @@ function cpuSampler(intervalMs = 500) {
 function runJob(job, opts) {
   return new Promise((resolve) => {
     const args = [LOAD_SIM, '--tier', String(job.tier), '--seed', String(job.seed), '--workers', String(job.workers), '--json'];
-    if (job.micro) args.push('--micro', job.micro);
+    if (job.microGroup) args.push('--micro-group', job.microGroup.join(','));
+    else if (job.micro) args.push('--micro', job.micro);
     const duration = job.duration || opts.duration;
     if (duration) args.push('--duration', String(duration));
     args.push(...opts.passthrough);
@@ -193,7 +198,8 @@ function runJob(job, opts) {
       if (code !== 0) return resolve({ job, ok: false, wallSec, error: `exit ${code}: ${err.trim().split('\n').slice(-5).join(' | ')}` });
       try {
         const arr = JSON.parse(Buffer.concat(out).toString('utf8'));
-        resolve({ job, ok: true, wallSec, result: arr[0] });
+        if (job.microGroup) resolve({ job, ok: true, wallSec, results: arr });
+        else resolve({ job, ok: true, wallSec, result: arr[0] });
       } catch (e) {
         resolve({ job, ok: false, wallSec, error: `bad JSON from child: ${e.message}` });
       }
@@ -203,10 +209,18 @@ function runJob(job, opts) {
 
 async function runMatrix(opts, log = () => {}) {
   const cores = os.cpus().length;
-  const concurrency = opts.concurrency || Math.max(1, cores - 2);
+  const concurrency = opts.concurrency || cores;
   const memBudgetMb = opts.memBudgetMb || Math.floor((os.freemem() / 1048576) * 0.85);
-  const memEst = new Map(); // tier -> MB (max observed, else default)
-  const est = (tier) => memEst.get(tier) || defaultMemEstimateMb(tier);
+  const memEst = new Map(); // `${tier}:${g<k>|s}` -> MB (max of observed*1.1 and default)
+  const estJob = (job) => {
+    const isGroup = !!job.microGroup;
+    const key = `${job.tier}:${isGroup ? 'g' + job.microGroup.length : 's'}`;
+    return memEst.get(key) || defaultMemEstimateMb(job.tier, isGroup);
+  };
+
+  const rtIdx = opts.passthrough.findIndex(x => x === '--runtime' || x.startsWith('--runtime='));
+  const passRt = rtIdx >= 0 ? (opts.passthrough[rtIdx].includes('=') ? opts.passthrough[rtIdx].split('=')[1] : opts.passthrough[rtIdx + 1]) : null;
+  const canGroupMicro = passRt !== 'fengari';
 
   const jobs = [];
   for (const tier of opts.tiers) {
@@ -218,13 +232,24 @@ async function runMatrix(opts, log = () => {}) {
       const seeds = opts.microSeeds ? opts.seeds.slice(0, opts.microSeeds) : opts.seeds;
       // the idle network is observed for 15 minutes so that "after a 10-minute settle" can be measured
       const idleSeeds = opts.idleSeeds ? seeds.slice(0, opts.idleSeeds) : seeds;
-      for (const seed of seeds) for (const v of variants) {
-        if (v === 'idle' && !idleSeeds.includes(seed)) continue;
-        jobs.push({ tier, seed, workers, micro: v, duration: v === 'idle' ? IDLE_DURATION_SEC : undefined });
+      const groupedSet = new Set();
+      const candidateGroups = canGroupMicro
+        ? (tier >= 500 ? [MICRO_GROUP_MAIN_A, MICRO_GROUP_MAIN_B, MICRO_GROUP_ABSENT] : [MICRO_GROUP_MAIN, MICRO_GROUP_ABSENT])
+        : [];
+      const activeGroups = candidateGroups.map(g => g.filter(v => variants.has(v))).filter(g => g.length >= 2);
+      for (const g of activeGroups) for (const v of g) groupedSet.add(v);
+      for (const seed of seeds) {
+        for (const g of activeGroups) jobs.push({ tier, seed, workers: 1, micro: null, microGroup: g });
+        for (const v of variants) {
+          if (groupedSet.has(v)) continue;
+          if (v === 'idle' && !idleSeeds.includes(seed)) continue;
+          jobs.push({ tier, seed, workers, micro: v, duration: v === 'idle' ? IDLE_DURATION_SEC : undefined });
+        }
       }
     }
   }
-  jobs.sort((a, b) => b.tier - a.tier || a.seed - b.seed);
+  const jobWork = (j) => j.tier * (j.microGroup ? (2.0 + 0.6 * j.microGroup.length) : j.micro === 'idle' ? 2.5 : 1.0);
+  jobs.sort((a, b) => jobWork(b) - jobWork(a) || b.tier - a.tier || a.seed - b.seed);
 
   const pending = jobs.slice();
   const running = new Set();
@@ -240,15 +265,34 @@ async function runMatrix(opts, log = () => {}) {
   await new Promise((resolveAll) => {
     const pump = () => {
       while (pending.length && threadsInUse < concurrency) {
-        // First pending job (largest first) that fits the thread and memory budgets; always allow one job to run.
+        // First pending job (heaviest first) that fits the thread and memory budgets; always allow one job to run.
+        const freeThreads = Math.max(1, concurrency - threadsInUse);
+        const headLocked = pending[0].tier >= 500 && !!pending[0].microGroup && (memInUse + estJob(pending[0]) > memBudgetMb);
         let pick = -1;
         for (let i = 0; i < pending.length; i++) {
-          const fits = threadsInUse + pending[i].workers <= concurrency && memInUse + est(pending[i].tier) <= memBudgetMb;
+          const pj = pending[i];
+          if (headLocked && estJob(pj) > 800) continue;
+          const minThreads = opts.workers || 1;
+          const fits = threadsInUse + minThreads <= concurrency && memInUse + estJob(pj) <= memBudgetMb;
           if (running.size === 0 || fits) { pick = i; break; }
         }
         if (pick < 0) break;
         const job = pending.splice(pick, 1)[0];
-        const reserved = est(job.tier);
+        if (!opts.workers) {
+          const maxByMem = Math.max(1, Math.floor(memBudgetMb / Math.max(200, estJob(job))));
+          const activeSlots = Math.max(1, Math.min(maxByMem, pending.length + 1));
+          const maxW = workersForTier(job.tier, freeThreads);
+          if (job.microGroup) {
+            job.workers = 1;
+          } else if (job.micro === 'idle' && job.tier >= 200) {
+            job.workers = Math.max(1, Math.min(4, maxW, Math.floor(freeThreads / Math.min(4, activeSlots)) || 1));
+          } else if (job.tier >= 500 || pending.length < freeThreads) {
+            job.workers = Math.max(1, Math.min(4, maxW, freeThreads, Math.round(concurrency / activeSlots)));
+          } else {
+            job.workers = 1;
+          }
+        }
+        const reserved = estJob(job);
         memInUse += reserved;
         threadsInUse += job.workers;
         peakThreads = Math.max(peakThreads, threadsInUse);
@@ -256,12 +300,21 @@ async function runMatrix(opts, log = () => {}) {
           running.delete(p);
           memInUse -= reserved;
           threadsInUse -= job.workers;
-          if (res.ok && res.result.peakRssMb) {
-            memEst.set(job.tier, Math.max(memEst.get(job.tier) || 0, Math.round(res.result.peakRssMb * 1.1)));
+          if (res.ok) {
+            const list = res.results || [res.result];
+            const maxRss = list.reduce((mx, r) => Math.max(mx, r.peakRssMb || 0), 0);
+            if (maxRss) {
+              const isGroup = !!job.microGroup;
+              const key = `${job.tier}:${isGroup ? 'g' + job.microGroup.length : 's'}`;
+              const floorEst = defaultMemEstimateMb(job.tier, isGroup);
+              memEst.set(key, Math.max(floorEst, memEst.get(key) || 0, Math.round(maxRss * 1.02)));
+            }
           }
           done.push(res);
-          log(`  [${done.length}/${jobs.length}] tier ${job.tier} seed ${job.seed}${job.micro ? ' micro ' + job.micro : ''}: ` +
-              (res.ok ? `ok in ${res.wallSec.toFixed(1)}s (conv ${res.result.convergencePct.toFixed(1)}%)` : `FAILED ${res.error}`));
+          const tag = job.microGroup ? ` micro-group(${job.microGroup.length})` : (job.micro ? ` micro ${job.micro}` : '');
+          const conv = res.ok ? (res.results ? `conv ${res.results[0].convergencePct.toFixed(1)}%` : `conv ${res.result.convergencePct.toFixed(1)}%`) : '';
+          log(`  [${done.length}/${jobs.length}] tier ${job.tier} seed ${job.seed}${tag}: ` +
+              (res.ok ? `ok in ${res.wallSec.toFixed(1)}s (${conv})` : `FAILED ${res.error}`));
           if (!pending.length && running.size === 0) resolveAll(); else pump();
         });
         running.add(p);
@@ -274,7 +327,11 @@ async function runMatrix(opts, log = () => {}) {
 
   const cpu = sampler.stop();
   const wallSec = (Date.now() - t0) / 1000;
-  const childCpuSec = done.reduce((s, d) => s + (d.ok ? d.result.cpuSec || 0 : 0), 0);
+  const childCpuSec = done.reduce((s, d) => {
+    if (!d.ok) return s;
+    if (d.results) return s + (d.results[0] && d.results[0].groupCpuSec != null ? d.results[0].groupCpuSec : d.results.reduce((a, r) => a + (r.cpuSec || 0), 0));
+    return s + (d.result.cpuSec || 0);
+  }, 0);
   done.sort((a, b) => a.job.tier - b.job.tier || a.job.seed - b.job.seed);
   const ok = done.filter(d => d.ok);
   return {
@@ -289,9 +346,11 @@ async function runMatrix(opts, log = () => {}) {
       childCpuCoresAvg: Number((childCpuSec / Math.max(wallSec, 0.001)).toFixed(2)),
       node: process.version, platform: `${os.platform()} ${os.release()}`, cpuModel: os.cpus()[0].model,
     },
-    runs: ok.filter(d => !d.job.micro).map(d => d.result),
-    microRuns: ok.filter(d => d.job.micro).map(d => d.result),
-    failures: done.filter(d => !d.ok).map(d => ({ tier: d.job.tier, seed: d.job.seed, micro: d.job.micro, error: d.error })),
+    runs: ok.filter(d => !d.job.micro && !d.job.microGroup).map(d => d.result),
+    microRuns: ok.filter(d => d.job.micro || d.job.microGroup).flatMap(d => d.results || [d.result]),
+    failures: done.filter(d => !d.ok).flatMap(d => d.job.microGroup
+      ? d.job.microGroup.map(v => ({ tier: d.job.tier, seed: d.job.seed, micro: v, error: d.error }))
+      : [{ tier: d.job.tier, seed: d.job.seed, micro: d.job.micro, error: d.error }]),
   };
 }
 

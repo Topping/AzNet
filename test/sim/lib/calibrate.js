@@ -108,27 +108,25 @@ function fitSizes(luaRes) {
   return { sizes, samples: { P: eng.sizeSamples.P.length, R: eng.sizeSamples.R.length, meanNameLen: Math.round(nl * 10) / 10 } };
 }
 
-async function calibrate(args) {
-  const seeds = args.seeds || 1;
-  const base = loadScenario(args.scenario, args.set);
-  if (args.fit) {
-    if (!args.quiet) process.stderr.write('  fitting frame sizes from one Lua run ...');
-    const l = await runSimAsync(loadScenario(args.scenario, { ...args.set, engine: 'lua' }), { addonDir: args.addonDir });
-    fs.writeFileSync(CAL_FILE, JSON.stringify({ fittedFrom: { scenario: base.name, players: base.players, seed: base.seed }, ...fitSizes(l) }, null, 1) + '\n');
-    if (!args.quiet) process.stderr.write(` saved ${path.relative(process.cwd(), CAL_FILE)}\n`);
-  }
+function buildCalibrateTasks(scenario, set, seeds, addonDir, si = 0) {
+  const base = loadScenario(scenario, set);
+  const adopters = Math.max(2, Math.min(base.players, Math.round(base.players * base.adoption.rate)));
   const tasks = [];
   for (let k = 0; k < seeds; k++) {
     for (const engine of ['lua', 'abstract']) {
+      const isLua = engine === 'lua';
       tasks.push({
-        scenario: args.scenario, set: { ...args.set, seed: base.seed + k, engine }, addonDir: args.addonDir, engine,
+        scenario, set: { ...set, seed: base.seed + k, engine }, addonDir, engine, si,
+        isLua, adopters, estWork: (isLua ? 25 : 1) * adopters * base.duration,
         label: `${base.name} seed=${base.seed + k} ${engine}`,
-        memMB: engine === 'lua' ? Math.round(300 + base.players * base.adoption.rate * 2.5) : 300,
+        memMB: isLua ? Math.round(250 + adopters * 1.0) : Math.round(120 + adopters * 0.06),
       });
     }
   }
-  const onDone = args.quiet || args.json ? undefined : (r, d, n) => process.stderr.write(`  [${d}/${n}] ${r.task.label}${r.error ? ' FAILED: ' + r.error : ` (${r.summary.wallSec}s)`}\n`);
-  const { results, pool } = await runMany(tasks, { jobs: args.jobs, onDone });
+  return { base, tasks };
+}
+
+function summarizeCalibrate(base, seeds, results, pool, args) {
   const bad = results.find(r => r.error);
   if (bad) throw new Error(`calibration run failed (${bad.task.label}): ${bad.error}`);
   const lua = results.filter(r => r.task.engine === 'lua').map(r => r.summary);
@@ -182,6 +180,21 @@ async function calibrate(args) {
   return result;
 }
 
+async function calibrate(args) {
+  const seeds = args.seeds || 1;
+  const base = loadScenario(args.scenario, args.set);
+  if (args.fit) {
+    if (!args.quiet) process.stderr.write('  fitting frame sizes from one Lua run ...');
+    const l = await runSimAsync(loadScenario(args.scenario, { ...args.set, engine: 'lua' }), { addonDir: args.addonDir });
+    fs.writeFileSync(CAL_FILE, JSON.stringify({ fittedFrom: { scenario: base.name, players: base.players, seed: base.seed }, ...fitSizes(l) }, null, 1) + '\n');
+    if (!args.quiet) process.stderr.write(` saved ${path.relative(process.cwd(), CAL_FILE)}\n`);
+  }
+  const { tasks } = buildCalibrateTasks(args.scenario, args.set, seeds, args.addonDir, 0);
+  const onDone = args.quiet || args.json ? undefined : (r, d, n) => process.stderr.write(`  [${d}/${n}] ${r.task.label}${r.error ? ' FAILED: ' + r.error : ` (${r.summary.wallSec}s)`}\n`);
+  const { results, pool } = await runMany(tasks, { jobs: args.jobs, onDone });
+  return summarizeCalibrate(base, seeds, results, pool, args);
+}
+
 function gateLine(r) {
   const g = r.gate;
   const fails = g.failed.map(x => `${x.metric} (${x.error == null ? 'n/a' : (x.error >= 0 ? '+' : '') + x.error.toFixed(1) + '%'}, tolerance ±${report.fmtCell(x.tolerance)})`);
@@ -206,11 +219,20 @@ const SUMMARY_COLS = ['srv.deliv/s', 'tx.avg', 'tx.p99', 'msg60.p99', 'wtargets.
 async function calibrateAll(args) {
   const out = args.out || path.join(__dirname, '..', 'results');
   const t0 = Date.now();
-  const results = [];
-  for (const spec of CALIBRATION_SET) {
-    if (!args.quiet) process.stderr.write(`== ${spec.scenario}${spec.set ? ' ' + JSON.stringify(spec.set) : ''}\n`);
-    results.push(await calibrate({ ...args, scenario: spec.scenario, seeds: args.seeds || spec.seeds, set: { ...(spec.set || {}), ...args.set }, out, json: false, quiet: true, fit: false, silentTable: true, inSet: true }));
-  }
+  const specs = [];
+  const allTasks = [];
+  CALIBRATION_SET.forEach((spec, si) => {
+    const seeds = args.seeds || spec.seeds;
+    const { base, tasks } = buildCalibrateTasks(spec.scenario, { ...(spec.set || {}), ...args.set }, seeds, args.addonDir, si);
+    specs.push({ spec, base, seeds, si });
+    allTasks.push(...tasks);
+  });
+  const onDone = args.quiet ? undefined : (r, d, n) => process.stderr.write(`  [${d}/${n}] ${r.task.label}${r.error ? ' FAILED: ' + r.error : ` (${r.summary.wallSec}s)`}\n`);
+  const { results: allResults, pool } = await runMany(allTasks, { jobs: args.jobs, onDone });
+  const results = specs.map(({ base, seeds, si }) => summarizeCalibrate(
+    base, seeds, allResults.filter(r => r.task.si === si), pool,
+    { ...args, out, json: false, quiet: true, fit: false, silentTable: true, inSet: true }
+  ));
   const head = ['scenario', 'AzNet clients', 'sim s', 'seeds', 'rules', 'Lua wall s', 'abstract wall s', ...SUMMARY_COLS];
   const rows = results.sort((a, b) => a.adopters - b.adopters).map((r) => {
     const m = new Map(r.rows.map(x => [x[0], x]));

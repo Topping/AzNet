@@ -9,12 +9,16 @@
 const SIM_START = 1000.0;
 
 function mulberry32(seed) {
-  return function () {
-    let t = (seed += 0x6d2b79f5);
+  let state = seed;
+  const fn = function () {
+    let t = (state += 0x6d2b79f5);
     t = Math.imul(t ^ (t >>> 15), t | 1);
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+  fn.getState = () => state;
+  fn.setState = (s) => { state = s; };
+  return fn;
 }
 
 function buildWorld(cfg) {
@@ -199,4 +203,28 @@ function isOnlineAt(p, t) {
   return true;
 }
 
-module.exports = { buildWorld, mulberry32, isOnlineAt, MICRO, SIM_START };
+function microVariantConfig(world, cfg, variant) {
+  const D = cfg.durationSec;
+  const T = world.startTime + 0.6 * D;
+  const control = MICRO[variant];
+  const X = world.players[world.players.length - 1];
+  const act = (kind, extra) => ({ at: T, kind, idx: 9000, micro: true, actor: 0, target: 0, ...extra });
+  let extraEvent = null, leaveAt, joinAt = X.joinAt, rejoinAt;
+  switch (variant) {
+    case 'post': extraEvent = act('post'); break;
+    case 'reply': extraEvent = act('reply'); break;
+    case 'vote': extraEvent = act('vote', { val: 1 }); break;
+    case 'control-voted': extraEvent = { at: world.startTime + 0.45 * D, kind: 'vote', idx: 9001, micro: true, actor: 0, target: 0, val: 1 }; break;
+    case 'votechange': extraEvent = act('vote', { val: -1, label: 'votechange' }); break;
+    case 'roster': extraEvent = act('roster'); break;
+    case 'control-absent': joinAt = Infinity; break;
+    case 'coldlogin': joinAt = T; break;
+    case 'offline': joinAt = T; leaveAt = T + 12; break;
+    case 'control-leave': leaveAt = T - 30; break;
+    case 'syncedlogin': leaveAt = T - 30; rejoinAt = T; break;
+    default: break;
+  }
+  return { micro: { variant, control, injectAt: T, injectAtSec: 0.6 * D }, extraEvent, joinAt, leaveAt, rejoinAt };
+}
+
+module.exports = { buildWorld, mulberry32, isOnlineAt, MICRO, SIM_START, microVariantConfig };

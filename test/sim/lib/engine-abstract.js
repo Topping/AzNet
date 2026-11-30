@@ -138,7 +138,12 @@ class AbstractEngine {
     this.lastDirtySent = f64(-999);
     this.tokens = f64(this.BURST); this.tokLast = f64(NaN);
     this.tokBc = f64(this.MSG_BURST); this.tokWh = f64(this.MSG_BURST);
-    this.whTargets = new Array(n).fill(null);   // slot -> Map target -> last whisper time (rolling 60 s)
+    this.whTargets = new Array(n).fill(null);   // slot -> flat [peer0, at0, peer1, at1, ...] (rolling 60 s)
+    this.whMinAt = f64(Infinity);
+    this.minLowExp = f64(Infinity);
+    this.qBnet = new Int32Array(n);
+    this.qWh = new Int32Array(n);
+    this.qBc = new Int32Array(n);
     this.certGuild = f64(-1e9); this.certGroup = f64(-1e9);
     this.lastRx = f64(-1e9);
     this.h1 = new Int32Array(n); this.h2 = new Int32Array(n);
@@ -172,7 +177,18 @@ class AbstractEngine {
     this.pend = [];
     this.notFound = [];
     this.nameLen = new Uint8Array(world.N);
-    for (let i = 0; i < world.N; i++) this.nameLen[i] = `P${i} Realm${world.realm[i]}`.length;   // Forever "First Last"
+    this.pName = new Array(world.N);
+    for (let i = 0; i < world.N; i++) {
+      this.pName[i] = `P${i}`;
+      this.nameLen[i] = `P${i} Realm${world.realm[i]}`.length;   // Forever "First Last"
+    }
+    this.gbrHash = new Uint8Array(n);
+    for (let s = 0; s < n; s++) {
+      const p = world.adPlayer[s];
+      this.gbrHash[s] = AbstractEngine._strPairScore(`P${p} Realm${world.realm[p]}`, 'GBR') % 100;
+    }
+    this.bnetScores = new Array(n).fill(null);
+    this.charScores = new Array(n).fill(null);
     // Rulesets (phase 3): a simulated realm is one scope (ruleset + region). Saved per client, so kept across relog:
     this.frn = new Array(n).fill(null);    // slot -> Map peer -> toldAt: Battle.net friends known to be on another scope
     this.itemLen = [];              // wire payload length of envelope items
@@ -289,6 +305,22 @@ class AbstractEngine {
     return w.realm[p] === w.realm[peer] && w.bnetFriends[p].includes(peer);
   }
 
+  _qAdd(s, pri, e) {
+    if (e.c === CH.BNET) this.qBnet[s]++;
+    else if (e.c === CH.WHISPER) this.qWh[s]++;
+    else this.qBc[s]++;
+    if (pri === PRI_LOW) {
+      const ttl = e.c === CH.WHISPER || e.c === CH.BNET ? this.LOW_TTL_UNICAST : this.LOW_TTL_BCAST;
+      const exp = e.at + ttl;
+      if (exp < this.minLowExp[s]) this.minLowExp[s] = exp;
+    }
+  }
+  _qDel(s, e) {
+    if (e.c === CH.BNET) this.qBnet[s]--;
+    else if (e.c === CH.WHISPER) this.qWh[s]--;
+    else this.qBc[s]--;
+  }
+
   // ------------------------------------------------------------------- wire
   _enqueue(s, pri, e) {
     let Q = this.q[s];
@@ -310,6 +342,7 @@ class AbstractEngine {
     e.at = this._now;                    // Wire entry.at (phase 3: LOW entries expire)
     Q[pri].push(e);
     this.qn[s]++;
+    this._qAdd(s, pri, e);
     if (!this.isActive[s]) { this.isActive[s] = 1; this.active.push(s); }
     return true;
   }
@@ -336,7 +369,7 @@ class AbstractEngine {
       const q = Q[p];
       for (let k = q.length - 1; k >= 0; k--) {
         const x = q[k];
-        if (x.kT === kT && x.kR === kR && x.sent === 0 && x.c === chan) { q.splice(k, 1); this.qn[s]--; this._unkey(s, x); this.st.suppressedEcho++; }
+        if (x.kT === kT && x.kR === kR && x.sent === 0 && x.c === chan) { q.splice(k, 1); this.qn[s]--; this._qDel(s, x); this._unkey(s, x); this.st.suppressedEcho++; }
       }
     }
   }
@@ -368,17 +401,35 @@ class AbstractEngine {
     }
     this.tokLast[s] = now;
     const wt = this.whTargets[s];
-    if (wt) for (const [t, at] of wt) if (now - at >= 60) wt.delete(t);
+    if (wt && wt.length && now - this.whMinAt[s] >= 60) {
+      let minAt = Infinity;
+      for (let k = wt.length - 2; k >= 0; k -= 2) {
+        const at = wt[k + 1];
+        if (now - at >= 60) {
+          const last = wt.length - 2;
+          if (k !== last) { wt[k] = wt[last]; wt[k + 1] = wt[last + 1]; }
+          wt.length = last;
+        } else if (at < minAt) minAt = at;
+      }
+      this.whMinAt[s] = minAt;
+    }
     // Wire's expireLow: unsent sync entries that waited too long are stale.
     { const q = Q[PRI_LOW];
-      for (let k = q.length - 1; k >= 0; k--) {
-        const x = q[k], ttl = x.c === CH.WHISPER || x.c === CH.BNET ? this.LOW_TTL_UNICAST : this.LOW_TTL_BCAST;
-        const maxAge = x.sent === 0 ? ttl : Math.max(ttl, 90);
-        if (now - x.at > maxAge) { q.splice(k, 1); this.qn[s]--; this._unkey(s, x); this.st.expired++; }
+      if (q.length > 0 && now > this.minLowExp[s]) {
+        let minExp = Infinity;
+        for (let k = q.length - 1; k >= 0; k--) {
+          const x = q[k], ttl = x.c === CH.WHISPER || x.c === CH.BNET ? this.LOW_TTL_UNICAST : this.LOW_TTL_BCAST;
+          const maxAge = x.sent === 0 ? ttl : Math.max(ttl, 90);
+          const expAt = x.at + maxAge;
+          if (now - x.at > maxAge) { q.splice(k, 1); this.qn[s]--; this._qDel(s, x); this._unkey(s, x); this.st.expired++; }
+          else if (expAt < minExp) minExp = expAt;
+        }
+        this.minLowExp[s] = minExp;
       } }
     if (this.world.combat[p]) return;            // Wire: nothing goes out in lockdown, own posts included (phase 3)
     const maxPri = PRI_LOW;
     const inst = !!this.world.instance[p];
+    if (this.qBnet[s] === 0 && (this.qBc[s] === 0 || this.tokBc[s] < 1) && (this.qWh[s] === 0 || this.tokWh[s] < 1 || (inst && this.tokBc[s] < 1))) return;
     let sent = 0;
     // Wire.Flush: highest priority first; inside a queue prefer a ready broadcast frame over unicast;
     // the shared byte bucket is never skipped.
@@ -404,8 +455,9 @@ class AbstractEngine {
       const e = q[i];
       // Sync's whisperReachable, asked by Wire at send time (phase 3): an online character friend or a connected
       // member of our group; anything else is dropped unsent.
-      if (e.c === CH.WHISPER && !this._reachable(s, p, e.to, now)) { q.splice(i, 1); this.qn[s]--; this._unkey(s, e); this.st.unreachableDropped++; continue; }
+      if (e.c === CH.WHISPER && !this._reachable(s, p, e.to, now)) { q.splice(i, 1); this.qn[s]--; this._qDel(s, e); this._unkey(s, e); this.st.unreachableDropped++; continue; }
       let flen = e.nf === 1 ? e.len : (e.sent < e.nf - 1 ? 215 : e.len - 215 * (e.nf - 1)) + this.cal.chunkHeader;
+      if (this.tokens[s] < flen + this.MSG_OVERHEAD) return;
       // Wire.PACK: single-frame entries for the same destination ride in one M frame (<len>:<payload> parts).
       let extras = null;
       if (this.PACK && e.nf === 1 && e.sent === 0) {
@@ -426,17 +478,20 @@ class AbstractEngine {
       const res = this._rawSend(s, p, e, flen, now, extras);
       if (res === 2) { this.tokens[s] = 0; this.st.throttled++; return; }        // Wire: AddonMessageThrottle -> empty the bucket, retry later
       // Refused for good (offline target, no audience): drop it, but the attempt spends the budget like Wire.
-      if (res === 1) { this.tokens[s] -= cost; this._msgSpend(s, e, inst, now); sent++; q.splice(i, 1); this.qn[s]--; this._unkey(s, e); this.st.dropped++; continue; }
+      if (res === 1) {
+        this.tokens[s] -= cost; this._msgSpend(s, e, inst, now); sent++; q.splice(i, 1); this.qn[s]--; this._qDel(s, e); this._unkey(s, e); this.st.dropped++;
+        continue;
+      }
       this.tokens[s] -= cost;
       this._msgSpend(s, e, inst, now);
       sent++;
       this.st.framesSent++;
-      if (++e.sent >= e.nf) { q.splice(i, 1); this.qn[s]--; this._unkey(s, e); }
+      if (++e.sent >= e.nf) { q.splice(i, 1); this.qn[s]--; this._qDel(s, e); this._unkey(s, e); }
       if (extras) {
         this.st.packed += extras.length;
         for (const x of extras) {
           for (let pri = 0; pri <= PRI_LOW; pri++) { const k = Q[pri].indexOf(x); if (k >= 0) { Q[pri].splice(k, 1); break; } }
-          x.sent = 1; this.qn[s]--; this._unkey(s, x);
+          x.sent = 1; this.qn[s]--; this._qDel(s, x); this._unkey(s, x);
         }
       }
     }
@@ -455,13 +510,21 @@ class AbstractEngine {
 
   _canWhisperTarget(s, peer, now) {
     const wt = this.whTargets[s];
-    if (!wt) return true;
-    let n = 0, has = false;
-    for (const [t, at] of wt) {
-      if (now - at >= 60) wt.delete(t);
-      else { n++; if (t === peer) has = true; }
+    if (!wt || !wt.length) return true;
+    let has = false, minAt = Infinity;
+    for (let k = wt.length - 2; k >= 0; k -= 2) {
+      const at = wt[k + 1];
+      if (now - at >= 60) {
+        const last = wt.length - 2;
+        if (k !== last) { wt[k] = wt[last]; wt[k + 1] = wt[last + 1]; }
+        wt.length = last;
+      } else {
+        if (at < minAt) minAt = at;
+        if (wt[k] === peer) has = true;
+      }
     }
-    return has || n < this.WH_TARGETS - 1;
+    this.whMinAt[s] = minAt;
+    return has || (wt.length >> 1) < this.WH_TARGETS - 1;
   }
 
   _guildSyncPreferred(s, p, peer, now) {
@@ -481,7 +544,7 @@ class AbstractEngine {
       const q = Q[pri];
       for (let k = q.length - 1; k >= 0; k--) {
         const x = q[k];
-        if (x.serve && (!serveTag || x.serve === 1 || x.serve === serveTag) && x.sent === 0 && x.to === peer && (x.c === CH.WHISPER || x.c === CH.BNET)) { q.splice(k, 1); this.qn[s]--; this._unkey(s, x); this.st.superseded++; }
+        if (x.serve && (!serveTag || x.serve === 1 || x.serve === serveTag) && x.sent === 0 && x.to === peer && (x.c === CH.WHISPER || x.c === CH.BNET)) { q.splice(k, 1); this.qn[s]--; this._qDel(s, x); this._unkey(s, x); this.st.superseded++; }
       }
     }
   }
@@ -492,7 +555,9 @@ class AbstractEngine {
     if (e.c === CH.WHISPER) {
       if (this.tokWh[s] < 1 || (inst && this.tokBc[s] < 1)) return false;
       const wt = this.whTargets[s];
-      return !wt || wt.has(e.to) || wt.size < this.WH_TARGETS;
+      if (!wt || (wt.length >> 1) < this.WH_TARGETS) return true;
+      for (let k = 0; k < wt.length; k += 2) if (wt[k] === e.to) return true;
+      return false;
     }
     return this.tokBc[s] >= 1;
   }
@@ -501,7 +566,15 @@ class AbstractEngine {
     if (e.c === CH.WHISPER) {
       this.tokWh[s] -= 1;
       if (inst) this.tokBc[s] -= 1;
-      (this.whTargets[s] || (this.whTargets[s] = new Map())).set(e.to, now);
+      let wt = this.whTargets[s];
+      if (!wt) { this.whTargets[s] = [e.to, now]; this.whMinAt[s] = now; return; }
+      let minAt = Infinity, found = false;
+      for (let k = 0; k < wt.length; k += 2) {
+        if (wt[k] === e.to) { wt[k + 1] = now; found = true; }
+        if (wt[k + 1] < minAt) minAt = wt[k + 1];
+      }
+      if (!found) { wt.push(e.to, now); if (now < minAt) minAt = now; }
+      this.whMinAt[s] = minAt;
       return;
     }
     this.tokBc[s] -= 1;
@@ -609,20 +682,26 @@ class AbstractEngine {
     const w = this.world;
     const gCrowd = w.guild[p] >= 0 ? this._crowd(s, p, CH.GUILD, now) : 0;
     const kActive = gCrowd >= 15
-      ? ((AbstractEngine._strPairScore(`P${p} Realm${w.realm[p]}`, 'GBR') % 100) < Math.floor(1050 / gCrowd) ? 1 : 0)
+      ? (this.gbrHash[s] < Math.floor(1050 / gCrowd) ? 1 : 0)
       : (gCrowd >= 10 ? 1 : (gCrowd >= 5 ? 2 : 3));
     if (kActive === 0) return { active: [], overflow: [], unpBNet: [], unpWh: [], kActive: 0, hasConfBNet: false };
     const confBNet = [], confWh = [], unpBNet = [], unpWh = [];
     const seen = new Set();
 
     const bn = w.bnetFriends[p];
+    let bSc = this.bnetScores[s];
+    if (!bSc && bn.length) {
+      bSc = new Int32Array(bn.length);
+      for (let k = 0; k < bn.length; k++) bSc[k] = AbstractEngine._pairScore(p, bn[k], w.realm[p], w.realm[bn[k]]);
+      this.bnetScores[s] = bSc;
+    }
     for (let k = 0; k < bn.length; k++) {
       const f = bn[k];
       if (!w.online[f] || this._isForeign(s, f)) continue;
       seen.add(f);
       if (this._guildHeardSession(p, f)) continue;
       const r = this._peek(s, f);
-      const sc = AbstractEngine._pairScore(p, f, w.realm[p], w.realm[f]);
+      const sc = bSc[k];
       if (r && r.t > -Infinity) {
         if (!(r.off > now)) confBNet.push({ f, c: CH.BNET, sc, cnt: this._knownCount(f, r) });
       } else {
@@ -630,27 +709,40 @@ class AbstractEngine {
       }
     }
 
-    const cf = this._onlineCharFriends(p);
-    if (cf.length) {
-      this.cursor[s] = (this.cursor[s] % cf.length) + 1;
-      for (let k = 0; k < cf.length; k++) {
-        const f = cf[(this.cursor[s] + k - 1) % cf.length];
-        if (seen.has(f) || this._isForeign(s, f) || this._guildHeardSession(p, f)) continue;
-        seen.add(f);
-        const r = this._peek(s, f);
-        if (r && r.t > -Infinity) {
-          if (!(r.off > now)) confWh.push({ f, c: CH.WHISPER, sc: AbstractEngine._pairScore(p, f, w.realm[p], w.realm[f]), cnt: this._knownCount(f, r) });
-        } else {
-          unpWh.push({ f, c: CH.WHISPER, sc: AbstractEngine._pairScore(p, f, w.realm[p], w.realm[f]) });
+    const cfAll = w.charFriends[p];
+    if (cfAll.length) {
+      let cSc = this.charScores[s];
+      if (!cSc) {
+        cSc = new Int32Array(cfAll.length);
+        for (let k = 0; k < cfAll.length; k++) cSc[k] = AbstractEngine._pairScore(p, cfAll[k], w.realm[p], w.realm[cfAll[k]]);
+        this.charScores[s] = cSc;
+      }
+      const onlineIdx = [];
+      for (let k = 0; k < cfAll.length; k++) if (w.online[cfAll[k]]) onlineIdx.push(k);
+      const cfLen = onlineIdx.length;
+      if (cfLen) {
+        this.cursor[s] = (this.cursor[s] % cfLen) + 1;
+        for (let k = 0; k < cfLen; k++) {
+          const ci = onlineIdx[(this.cursor[s] + k - 1) % cfLen];
+          const f = cfAll[ci];
+          if (seen.has(f) || this._isForeign(s, f) || this._guildHeardSession(p, f)) continue;
+          seen.add(f);
+          const r = this._peek(s, f);
+          const sc = cSc[ci];
+          if (r && r.t > -Infinity) {
+            if (!(r.off > now)) confWh.push({ f, c: CH.WHISPER, sc, cnt: this._knownCount(f, r) });
+          } else {
+            unpWh.push({ f, c: CH.WHISPER, sc });
+          }
         }
       }
     }
 
-    const myCnt = this.envCount[s];
+    const myCnt = this.envCount[s], pName = this.pName;
     const bySc = (a, b) => {
       const aCold = myCnt >= 20 && a.cnt === 0 ? 1 : 0;
       const bCold = myCnt >= 20 && b.cnt === 0 ? 1 : 0;
-      return (aCold - bCold) || (a.sc - b.sc) || (`P${a.f}` < `P${b.f}` ? -1 : 1);
+      return (aCold - bCold) || (a.sc - b.sc) || (pName[a.f] < pName[b.f] ? -1 : 1);
     };
     if (confBNet.length > 1) confBNet.sort(bySc);
     if (confWh.length > 1) confWh.sort(bySc);
@@ -2058,6 +2150,7 @@ class AbstractEngine {
     const s = this.world.slot[i];
     // Fresh Lua session: queues, timers and per-session memos reset; the peer table (SavedVariables) survives.
     this.q[s] = null; this.qn[s] = 0; this.qk[s] = null; this.qk2[s] = null;
+    this.qBnet[s] = 0; this.qWh[s] = 0; this.qBc[s] = 0; this.whMinAt[s] = Infinity; this.minLowExp[s] = Infinity;
     this.slots[s] = null; this.pendCert[s] = null; this.rej[s] = null; this.fu[s] = null; this.syncRecent[s] = null;
     this._clearCatchUp(s); this.relay[s] = null; this.relayCert[s] = null; this.unpSent[s] = 0;
     this.tokens[s] = this.BURST; this.tokLast[s] = NaN; this.tokBc[s] = this.tokWh[s] = this.MSG_BURST; this.whTargets[s] = null;
@@ -2087,6 +2180,7 @@ class AbstractEngine {
       this.bucketOf[s] = -1;
     }
     this.q[s] = null; this.qn[s] = 0; this.qk[s] = null; this.qk2[s] = null;
+    this.qBnet[s] = 0; this.qWh[s] = 0; this.qBc[s] = 0; this.whMinAt[s] = Infinity; this.minLowExp[s] = Infinity;
   }
 
   onRoster(i) {
@@ -2132,22 +2226,22 @@ class AbstractEngine {
         if (e.tag === TAG.B) st.certB.set(sp, t);
         else if (e.tag === TAG.K) st.certK.set(e.a, t);
         const crowdBase = e.tag === TAG.B ? st.count(t - 300, t) : 1;
-        const aud = f.aud;
+        const aud = f.aud, online = w.online, slot = w.slot;
         for (let j = 0; j < aud.length; j++) {
           const r = aud[j];
-          if (r !== sp && w.online[r]) this._recv(r, w.slot[r], f, crowdBase, t);
+          if (r !== sp && online[r]) this._recv(r, slot[r], f, crowdBase, t);
         }
       } else if (w.online[f.to]) {
         this._recv(f.to, w.slot[f.to], f, 1, t);
       }
     }
     // 2. Wire.Flush for every node with queued frames
-    const act = this.active;
+    const act = this.active, adPlayer = w.adPlayer, online = w.online;
     let keep = 0;
     for (let k = 0; k < act.length; k++) {
-      const s = act[k];
-      if (this.qn[s] > 0 && w.online[w.adPlayer[s]]) { this._flush(s, t); }
-      if (this.qn[s] > 0 && w.online[w.adPlayer[s]]) act[keep++] = s; else this.isActive[s] = 0;
+      const s = act[k], p = adPlayer[s];
+      if (this.qn[s] > 0 && online[p]) this._flush(s, t);
+      if (this.qn[s] > 0 && online[p]) act[keep++] = s; else this.isActive[s] = 0;
     }
     act.length = keep;
     // 3. Sync.Tick for the nodes whose 2 s heartbeat lands on this step

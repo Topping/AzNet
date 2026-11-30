@@ -1,11 +1,25 @@
 'use strict';
-const { describe, test, before, afterEach } = require('node:test');
+const { describe, test, before, after, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 
 const harness = require('./harness-env');
-const { lua, lauxlib, lualib, to_luastring } = harness.fengari;
-const { latin1, luaStr, fire, AZNET_FILES } = harness;
+const { luaStr, AZNET_FILES } = harness;
+
+let testRt;
+const suiteWorlds = [];
+const testWorlds = [];
+let inTest = false;
+before(async () => {
+  testRt = await harness.createTestRuntime();
+  await testRt.prepare(16);
+});
+afterEach(() => {
+  while (testWorlds.length) testWorlds.pop().close();
+});
+after(() => {
+  while (suiteWorlds.length) suiteWorlds.pop().close();
+});
 
 // Group constants matching Crypto.lua (for generating real subgroup keys in JS BigInt)
 const P_BIG = BigInt('0x18290918b063e1522c5b15b271b1375bf6f144ea0dfe1105');
@@ -30,22 +44,25 @@ function generateSubgroupPubKeys(count) {
  * Self-contained WoW Forever 1.60.1 (Interface: 16001) multi-node SDK harness.
  * Never modifies test/harness-env.js, test/wow-mock.lua, or any .lua file.
  */
-function createSdkWorld() {
+function createSdkWorld(isSuite = false) {
   const nodes = new Map();
   const byBnetId = new Map();
   const wireLog = [];
   const bnetLog = [];
   let nextBnetId = 1000;
 
-  return {
+  const world = {
     nodes,
     byBnetId,
     wireLog,
     bnetLog,
 
+    close() {
+      for (const n of nodes.values()) n.vm.close();
+    },
+
     addNode(name, opts = {}) {
-      const L = lauxlib.luaL_newstate();
-      lualib.luaL_openlibs(L);
+      const vm = testRt.acquireVM();
       const gameAccountID = ++nextBnetId;
       const node = {
         name,
@@ -57,39 +74,20 @@ function createSdkWorld() {
         party: opts.party || null,
         online: opts.online !== undefined ? opts.online : true,
         gameAccountID,
-        L,
+        vm,
+        L: vm.L,
       };
 
-      const exec = (code, chunkName = '=exec') => {
-        const st = lauxlib.luaL_loadbuffer(L, to_luastring(code), null, to_luastring(chunkName));
-        if (st !== lua.LUA_OK) {
-          const m = lua.lua_tojsstring(L, -1);
-          lua.lua_pop(L, 1);
-          throw new Error(`[${name}] load: ${m}`);
-        }
-        const r = lua.lua_pcall(L, 0, 1, 0);
-        if (r !== lua.LUA_OK) {
-          const m = lua.lua_tojsstring(L, -1);
-          lua.lua_pop(L, 1);
-          throw new Error(`[${name}] runtime: ${m}`);
-        }
-        let out;
-        const t = lua.lua_type(L, -1);
-        if (t === lua.LUA_TSTRING) out = latin1(lua.lua_tostring(L, -1));
-        else if (t === lua.LUA_TBOOLEAN) out = lua.lua_toboolean(L, -1);
-        else if (t === lua.LUA_TNUMBER) out = lua.lua_tonumber(L, -1);
-        lua.lua_pop(L, 1);
-        return out;
-      };
+      const exec = (code, chunkName = '=exec') => vm.exec(code, chunkName);
       node.exec = exec;
       node.json = (expr) => JSON.parse(exec(`return __json(${expr})`));
 
       // Host SendAddonMessage bridge
-      lua.lua_pushcfunction(L, (Ls) => {
-        const prefix = lua.lua_tojsstring(Ls, 1);
-        const text = latin1(lua.lua_tostring(Ls, 2));
-        const chatType = lua.lua_tojsstring(Ls, 3);
-        const target = lua.lua_isstring(Ls, 4) ? lua.lua_tojsstring(Ls, 4) : '';
+      vm.setGlobalFn('__hostSendAddon', (a) => {
+        const prefix = a.str(1);
+        const text = a.latin1(2);
+        const chatType = a.str(3);
+        const target = a.isString(4) ? a.str(4) : '';
         wireLog.push({ from: `${name} ${node.realm}`.trim(), prefix, text, chatType, target });
 
         if (text.length > 255) {
@@ -101,12 +99,12 @@ function createSdkWorld() {
 
         const forcedRes = Number(exec('return __node.sendResult or 0'));
         if (forcedRes !== 0) {
-          lua.lua_pushinteger(Ls, forcedRes);
-          return 1;
+          a.retInt(forcedRes);
+          return;
         }
         if (!node.online) {
-          lua.lua_pushinteger(Ls, 9);
-          return 1;
+          a.retInt(9);
+          return;
         }
 
         const fullSender = node.realm ? `${name} ${node.realm}` : name;
@@ -120,8 +118,8 @@ function createSdkWorld() {
           }
         } else if (chatType === 'GUILD') {
           if (!node.guild) {
-            lua.lua_pushinteger(Ls, 9);
-            return 1;
+            a.retInt(9);
+            return;
           }
           for (const peer of nodes.values()) {
             if (peer.online && peer.guild === node.guild && peer.faction === node.faction) {
@@ -129,8 +127,8 @@ function createSdkWorld() {
             }
           }
         } else if (chatType === 'YELL' || chatType === 'SAY') {
-          lua.lua_pushinteger(Ls, 4);
-          return 1;
+          a.retInt(4);
+          return;
         } else if (chatType === 'PARTY' || chatType === 'RAID') {
           for (const peer of nodes.values()) {
             if (peer.online && peer.party && peer.party === node.party) {
@@ -138,39 +136,32 @@ function createSdkWorld() {
             }
           }
         }
-        lua.lua_pushinteger(Ls, 0);
-        return 1;
+        a.retInt(0);
       });
-      lua.lua_setglobal(L, '__hostSendAddon');
 
       // Host BNSendGameData bridge
-      lua.lua_pushcfunction(L, (Ls) => {
-        const targetGid = lua.lua_tointeger(Ls, 1);
-        const prefix = lua.lua_tojsstring(Ls, 2);
-        const text = latin1(lua.lua_tostring(Ls, 3));
+      vm.setGlobalFn('__hostBNetSend', (a) => {
+        const targetGid = a.int(1);
+        const prefix = a.str(2);
+        const text = a.latin1(3);
         bnetLog.push({ from: name, targetGid, prefix, text });
         if (text.length > 4078) {
           throw new Error(`BNet frame > 4078B (${text.length})`);
         }
         const dest = byBnetId.get(targetGid);
         if (dest && dest.online) {
-          fire(dest.L, 'BN_CHAT_MSG_ADDON', prefix, text, 'WHISPER', node.gameAccountID);
-          lua.lua_pushboolean(Ls, 1);
+          dest.vm.fire('BN_CHAT_MSG_ADDON', prefix, text, 'WHISPER', node.gameAccountID);
+          a.retBool(true);
         } else {
-          lua.lua_pushboolean(Ls, 0);
+          a.retBool(false);
         }
-        return 1;
       });
-      lua.lua_setglobal(L, '__hostBNetSend');
 
       // Host SHA-256 (raw bytes safe)
-      lua.lua_pushcfunction(L, (Ls) => {
-        const raw = lua.lua_tostring(Ls, 1);
-        const digest = crypto.createHash('sha256').update(raw ? Buffer.from(raw) : Buffer.alloc(0)).digest();
-        lua.lua_pushlstring(Ls, digest, digest.length);
-        return 1;
+      vm.setGlobalFn('__fastShaRaw', (a) => {
+        const raw = a.isString(1) ? a.bytes(1) : Buffer.alloc(0);
+        a.retBytes(crypto.createHash('sha256').update(raw).digest());
       });
-      lua.lua_setglobal(L, '__fastShaRaw');
 
       exec(harness.readWowMock(), '@wow-mock.lua');
       exec('math.randomseed(' + (harness.TEST_SEED + nodes.size * 7919) + ')', '=seed');
@@ -375,8 +366,8 @@ function createSdkWorld() {
       node.setTime = (t) => exec(`__mock.t = ${Number(t)}`);
       node.advanceTime = (dt) => exec(`__mock.t = __mock.t + ${Number(dt)}`);
       node.tick = (dt = 0.25, steps = 4) => exec(`for _ = 1, ${steps} do __tick(${dt}) end`);
-      node.fire = (ev, ...args) => fire(L, ev, ...args);
-      node.deliverAddon = (prefix, text, chan, sender) => fire(L, 'CHAT_MSG_ADDON', prefix, text, chan, sender);
+      node.fire = (ev, ...args) => vm.fire(ev, ...args);
+      node.deliverAddon = (prefix, text, chan, sender) => vm.fire('CHAT_MSG_ADDON', prefix, text, chan, sender);
       node.deliverSystem = (msg) => exec(`__deliverSys(${JSON.stringify(msg)})`);
 
       nodes.set(name, node);
@@ -418,6 +409,8 @@ function createSdkWorld() {
       }
     },
   };
+  (isSuite ? suiteWorlds : testWorlds).push(world);
+  return world;
 }
 
 // ============================================================================
@@ -425,8 +418,9 @@ function createSdkWorld() {
 // ============================================================================
 
 describe('Tier 1 — Happy Path: E1 Constants & Limits (T1-A1..A5)', () => {
-  let node;
-  before(() => { node = createSdkWorld().addNode('ConstNode'); });
+  let node, w;
+  before(() => { w = createSdkWorld(true); node = w.addNode('ConstNode'); });
+  after(() => w.close());
 
   test('T1-A1: AzNet.API_VERSION, VERSION, and PREFIX match frozen Wave 0 constants', () => {
     const res = node.json('{ api = AzNet.API_VERSION, ver = AzNet.VERSION, prefix = AzNet.PREFIX }');
@@ -589,8 +583,9 @@ describe('Tier 1 — Happy Path: E2 Pre-PLAYER_LOGIN Readiness (T1-B1..B5)', () 
 });
 
 describe('Tier 1 — Happy Path: E3–E7 Core SDK & Views', () => {
-  let node;
-  before(() => { node = createSdkWorld().addNode('Alice'); });
+  let node, w;
+  before(() => { w = createSdkWorld(true); node = w.addNode('Alice'); });
+  after(() => w.close());
 
   // E3: RegisterApp & Explicit app
   test('T1-C1: RegisterApp returns handle with .id and all 14 dot-call methods', () => {
@@ -1423,8 +1418,9 @@ describe('Tier 1 — Happy Path: E4 Mesh Events & E8 Security/Sync/Lockdown (T1-
 // ============================================================================
 
 describe('Tier 2 — Boundaries & Negative: E1 Limits (T2-A1..A5)', () => {
-  let node;
-  before(() => { node = createSdkWorld().addNode('LimitNode'); });
+  let node, w;
+  before(() => { w = createSdkWorld(true); node = w.addNode('LimitNode'); });
+  after(() => w.close());
 
   test('T2-A1: Authoring length boundaries for app (16 vs 17), board (20 vs 21), title (120 vs 121)', () => {
     const res = node.json(`(function()
@@ -1668,8 +1664,9 @@ describe('Tier 2 — Boundaries & Negative: E2 Pre-PLAYER_LOGIN Readiness (T2-B1
 });
 
 describe('Tier 2 — Boundaries & Negative: E3–E7', () => {
-  let node;
-  before(() => { node = createSdkWorld().addNode('NegNode'); });
+  let node, w;
+  before(() => { w = createSdkWorld(true); node = w.addNode('NegNode'); });
+  after(() => w.close());
 
   // E3: RegisterApp & Explicit app
   test('T2-C1: Missing/empty/non-string app returns (nil, "app_required") with zero "scrolls" fallback', () => {
@@ -2691,8 +2688,9 @@ describe('Tier 2 — Boundaries & Negative: E8 Security, Lockdown, IsSecret & Qu
 // ============================================================================
 
 describe('Tier 3 — Pairwise Cross-Feature Combinations (T3-01..T3-10)', () => {
-  let sharedT3;
-  before(() => { sharedT3 = createSdkWorld().addNode('SharedT3'); });
+  let sharedT3, w;
+  before(() => { w = createSdkWorld(true); sharedT3 = w.addNode('SharedT3'); });
+  after(() => w.close());
   afterEach(() => { sharedT3.exec('__node.combat = false; __node.encounter = false; __node.profStep = 0'); });
 
   test('T3-01: RegisterApp x On x InLockdown x ENCOUNTER_END', () => {

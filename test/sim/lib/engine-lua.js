@@ -288,19 +288,37 @@ class LuaEngine {
     // without one the synchronous fengari runtime is used.
     this.rt = opts.runtime || createFengariRuntime();
     this.prefixB = this.rt.bytes('AzNet1');
+    this.evBytes = {
+      PLAYER_LOGIN: this.rt.bytes('PLAYER_LOGIN'),
+      GROUP_ROSTER_UPDATE: this.rt.bytes('GROUP_ROSTER_UPDATE'),
+      FRIENDLIST_UPDATE: this.rt.bytes('FRIENDLIST_UPDATE'),
+    };
     this.chanB = new Map(); this.fromB = new Map();
     this.addonDir = opts.addonDir || REPO_ROOT;
     this.sources = ['Base.lua', 'Crypto.lua', 'Store.lua', 'Wire.lua', 'Sync.lua'].map(f => ({
       file: f, name: '@AzNet/' + f, code: fs.readFileSync(path.join(this.addonDir, f), 'utf8'),
     }));
     this.scLines = '__SC_LINE = ' + summaryCallers(this.sources.find(x => x.file === 'Sync.lua').code);
+    this.compiled = null;
+    if (this.rt.compile) {
+      this.compiled = {
+        shim: this.rt.compile(SHIM, '@sim/shim.lua'),
+        scLines: this.rt.compile(this.scLines, '@sim/sc-lines.lua'),
+        glue: this.rt.compile(GLUE, '@sim/glue.lua'),
+        sources: this.sources.map(src => this.rt.compile(src.file === 'Crypto.lua' ? FAST_CRYPTO : src.code, src.file === 'Crypto.lua' ? '@sim/FastSimCrypto.lua' : src.name)),
+      };
+    }
     this.t = 0;
     this.vms = new Array(world.N).fill(null);
     this.pending = [];           // frames sent this step, delivered next step
     this.idToItem = new Map();   // Lua envelope id -> item index
     this.itemId = [];            // item index -> Lua envelope id
+    this.fullNames = new Array(world.N);
     this.nameToPlayer = new Map();
-    for (let i = 0; i < world.N; i++) this.nameToPlayer.set('P' + i, i);
+    for (let i = 0; i < world.N; i++) {
+      this.fullNames[i] = `P${i} Realm${world.realm[i]}`;
+      this.nameToPlayer.set('P' + i, i);
+    }
     this.lastPublished = -1;
     this.rng = substream(sc.seed, 'lua-engine');
     this.limits = opts.limits;
@@ -318,7 +336,7 @@ class LuaEngine {
   }
 
   // Forever names: first name "P12", surname "Realm0" (the simulated realm stands for a ruleset; see rulesetOf).
-  fullName(i) { return `P${i} Realm${this.world.realm[i]}`; }
+  fullName(i) { return this.fullNames[i]; }
   // "P12" or "P12 Realm0" -> 12 (-1 if not a simulated player name)
   _playerOf(name) { const m = /^P(\d+)(?: Realm\d+)?$/.exec(name || ''); const f = m ? Number(m[1]) : -1; return f >= 0 && f < this.world.N ? f : -1; }
   // Each simulated realm is its own scope: ruleset N/P/R/Q/H by realm % 5, region 1 + realm / 5.
@@ -331,7 +349,6 @@ class LuaEngine {
     if (this.vms[i]) return this.vms[i];
     const w = this.world, self = this;
     const vrng = substream(this.sc.seed, 'vm' + i);
-    const onlineBnet = () => { const out = []; const b = w.bnetFriends[i]; for (let k = 0; k < b.length; k++) if (w.online[b[k]]) out.push(b[k]); return out; };
     const fns = {
       ...CRYPTO_HOST_FNS,
       GetTime(p, a) { a.retNum(self.t + 1000); },
@@ -350,30 +367,45 @@ class LuaEngine {
       },
       __hostSendAddon(p, a) {
         const tb = a.bytes(2);
-        a.retInt(self._send(i, a.str(2), a.str(3), a.isString(4) ? a.str(4) : '', tb));
+        const text = Buffer.from(tb.buffer, tb.byteOffset, tb.byteLength).toString('latin1');
+        a.retInt(self._send(i, text, a.str(3), a.isString(4) ? a.str(4) : '', tb));
       },
-      __hostSendBNet(p, a) { const tb = a.bytes(2); a.retBool(self._sendBNet(i, a.int(1) - 1000, a.str(2), tb)); },
-      __hostNumBNet(p, a) { a.retInt(onlineBnet().length); },
+      __hostSendBNet(p, a) {
+        const tb = a.bytes(2);
+        const text = Buffer.from(tb.buffer, tb.byteOffset, tb.byteLength).toString('latin1');
+        a.retBool(self._sendBNet(i, a.int(1) - 1000, text, tb));
+      },
+      __hostNumBNet(p, a) {
+        const b = w.bnetFriends[i];
+        let n = 0;
+        for (let k = 0; k < b.length; k++) if (w.online[b[k]]) n++;
+        a.retInt(n);
+      },
       __hostBNetFriend(p, a) {
-        const f = onlineBnet()[a.int(1) - 1];
+        const idx = a.int(1) - 1;
+        const b = w.bnetFriends[i];
+        let f;
+        for (let k = 0, seen = 0; k < b.length; k++) {
+          if (w.online[b[k]] && seen++ === idx) { f = b[k]; break; }
+        }
         if (f === undefined) return a.retNil();
-        a.retInt(1000 + f); a.retStr(self.fullName(f)); a.retStr('');
+        a.retInt(1000 + f); a.retStr(self.fullNames[f]); a.retStr('');
       },
       __hostBNetById(p, a) {
         const f = a.int(1) - 1000;
         if (!(f >= 0 && f < w.N)) return a.retNil();
-        a.retInt(1000 + f); a.retStr(self.fullName(f)); a.retStr(''); a.retBool(w.online[f] === 1);
+        a.retInt(1000 + f); a.retStr(self.fullNames[f]); a.retStr(''); a.retBool(w.online[f] === 1);
       },
       __hostNumFriends(p, a) { a.retInt(w.charFriends[i].length); },
       __hostFriendByIdx(p, a) {
         const f = w.charFriends[i][a.int(1) - 1];
         if (f === undefined) return a.retNil();
-        a.retStr(self.fullName(f)); a.retBool(w.online[f] === 1);
+        a.retStr(self.fullNames[f]); a.retBool(w.online[f] === 1);
       },
       __hostFriendByName(p, a) {
         const f = self._playerOf(a.str(1));
         if (f < 0 || !w.charFriends[i].includes(f)) return a.retNil();
-        a.retStr(self.fullName(f)); a.retBool(w.online[f] === 1);
+        a.retStr(self.fullNames[f]); a.retBool(w.online[f] === 1);
       },
       __hostGroupMember(p, a) {
         const f = self._playerOf(a.str(1)), g = w.groupOf[i];
@@ -386,7 +418,7 @@ class LuaEngine {
         if (gid < 0) return a.retNil();
         const f = w.guilds[gid].members[a.int(1) - 1];
         if (f === undefined) return a.retNil();
-        a.retStr(self.fullName(f)); a.retBool(w.online[f] === 1);
+        a.retStr(self.fullNames[f]); a.retBool(w.online[f] === 1);
       },
       __hostGot(p, a) { self._got(i, a.str(1), a.str(2)); },
       __hostRx(p, a) {
@@ -399,21 +431,33 @@ class LuaEngine {
       i,
       exec: (code, chunk) => h.exec(code, chunk),
       tick: (dt) => h.tick(dt),
-      fire: (ev) => h.exec('__fire("' + ev + '")'),
-      notFound: (name) => h.exec('__notFound(' + JSON.stringify(name) + ')'),
+      fire: (ev) => { const b = self.evBytes[ev]; if (b && h.fireEvent) h.fireEvent(b); else h.exec('__fire("' + ev + '")'); },
+      notFound: (name) => h.notFound ? h.notFound(name) : h.exec('__notFound(' + JSON.stringify(name) + ')'),
+      digest: () => h.digest ? h.digest() : h.exec('return __digest()'),
+      statsStr: () => h.statsStr ? h.statsStr() : h.exec('return __stats()'),
       addon: (tb, cb, fb) => h.fireAddon(self.prefixB, tb, cb, fb),
       bnet: (tb, gid) => h.fireBNet(self.prefixB, tb, gid),
     };
     this.vms[i] = vm;
 
     vm.exec(`__NAME = ${JSON.stringify('P' + i)}; __SURNAME = ${JSON.stringify('Realm' + w.realm[i])}; __RULESET = "${LuaEngine.rulesetOf(w.realm[i])}"; __REGION = ${LuaEngine.regionOf(w.realm[i])}`);
-    vm.exec(SHIM, '@sim/shim.lua');
-    for (const src of this.sources) {
-      if (src.file === 'Crypto.lua') vm.exec(FAST_CRYPTO, '@sim/FastSimCrypto.lua');
-      else vm.exec(src.code, src.name);
+    if (this.compiled && h.execBytecode) {
+      h.execBytecode(this.compiled.shim, '@sim/shim.lua');
+      for (let k = 0; k < this.sources.length; k++) {
+        const src = this.sources[k];
+        h.execBytecode(this.compiled.sources[k], src.file === 'Crypto.lua' ? '@sim/FastSimCrypto.lua' : src.name);
+      }
+      h.execBytecode(this.compiled.scLines, '@sim/sc-lines.lua');
+      h.execBytecode(this.compiled.glue, '@sim/glue.lua');
+    } else {
+      vm.exec(SHIM, '@sim/shim.lua');
+      for (const src of this.sources) {
+        if (src.file === 'Crypto.lua') vm.exec(FAST_CRYPTO, '@sim/FastSimCrypto.lua');
+        else vm.exec(src.code, src.name);
+      }
+      vm.exec(this.scLines, '@sim/sc-lines.lua');
+      vm.exec(GLUE, '@sim/glue.lua');
     }
-    vm.exec(this.scLines, '@sim/sc-lines.lua');
-    vm.exec(GLUE, '@sim/glue.lua');
     const P = this.sc.protocol || {};
     const set = [];
     if (P.beaconGuildSec != null) set.push(`Y.BEACON_GUILD_SEC = ${P.beaconGuildSec}`);
@@ -641,7 +685,7 @@ class LuaEngine {
     const on = this.world.onlineAd, counts = new Map();
     let best = 0;
     for (let k = 0; k < on.length; k++) {
-      const d = this.vms[on[k]].exec('return __digest()');
+      const d = this.vms[on[k]].digest();
       const c = (counts.get(d) || 0) + 1;
       counts.set(d, c);
       if (c > best) best = c;
@@ -656,7 +700,7 @@ class LuaEngine {
     const out = Object.fromEntries(keys.map(k => [k, 0]));
     for (const vm of this.vms) {
       if (!vm) continue;
-      vm.exec('return __stats()').split(',').forEach((v, k) => { out[keys[k]] += Number(v); });
+      vm.statsStr().split(',').forEach((v, k) => { out[keys[k]] += Number(v); });
     }
     out.bootMs = this.bootMs;
     out.luaRuntime = this.rt.luaVersion || this.rt.name;

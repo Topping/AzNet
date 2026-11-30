@@ -18,7 +18,7 @@ const path = require('node:path');
 
 const harness = require('./harness-env');
 const { SCENARIOS } = require('./loadsim/scenarios');
-const { buildWorld, isOnlineAt, MICRO } = require('./loadsim/world');
+const { buildWorld, isOnlineAt, MICRO, microVariantConfig } = require('./loadsim/world');
 const { Partition, DT } = require('./loadsim/partition');
 const { buildResult } = require('./loadsim/report');
 const LIMIT_PROFILES = require('./loadsim/client-limits.json');
@@ -49,11 +49,16 @@ async function createRuntime(kind) {
 
 // In-process partition (default, --workers 1): same interface as workerPart, no threads.
 function localPart(part) {
+  const snaps = new Map();
   return {
     step(inbound, end) { part.beginStep(inbound); return end ? part.endStep() : null; },
     exec(idx, code, ord, cause) { return part.exec(idx, code, ord, cause); },
     end() { return part.endStep(); },
     finish(publishedIds) { return part.finish(publishedIds); },
+    snap(id) { snaps.set(id, part.snapshot()); },
+    restore(id) { part.restore(snaps.get(id)); },
+    dropSnap(id) { snaps.delete(id); },
+    setTimes(idx, joinAt, leaveAt, rejoinAt) { const p = part.players[idx]; p.joinAt = joinAt; p.leaveAt = leaveAt; p.rejoinAt = rejoinAt; },
     close() {},
   };
 }
@@ -78,6 +83,10 @@ function workerPart(cfg, opts, partIndex, partCount) {
       exec: (idx, code, ord, cause) => call({ cmd: 'exec', idx, code, ord, cause }).then(m => m.result),
       end: () => call({ cmd: 'end' }).then(m => m.out),
       finish: (publishedIds) => call({ cmd: 'finish', finishArgs: publishedIds }).then(m => m.fin),
+      snap: (id) => call({ cmd: 'snap', id }),
+      restore: (id) => call({ cmd: 'restore', id }),
+      dropSnap: (id) => call({ cmd: 'dropSnap', id }),
+      setTimes: (idx, joinAt, leaveAt, rejoinAt) => call({ cmd: 'setTimes', idx, joinAt, leaveAt, rejoinAt }),
       close: () => w.terminate(),
     };
   });
@@ -185,6 +194,256 @@ function microSeries(m, micro, durationSec) {
     for (const k of Object.keys(v)) after[k].push(v[k]);
   }
   return { before: pick(0, from), after };
+}
+
+async function runMicroGroup(cfg, variants, runOpts = {}) {
+  const { numPlayers, durationSec } = cfg;
+  const opts = {
+    runtime: resolveRuntime(runOpts.runtime),
+    rng: 'per-vm',
+    crypto: runOpts.crypto || 'fast',
+    clientLimits: runOpts.clientLimits || LIMIT_PROFILES.default,
+    lockdownShare: Number(runOpts.lockdownShare) || 0,
+    sendRestrictedShare: Number(runOpts.sendRestrictedShare) || 0,
+    crossFactionWhispers: !!runOpts.crossFactionWhispers,
+    legacyGroupRouting: !!runOpts.legacyGroupRouting,
+    luaProfile: runOpts.luaProfile || 0,
+  };
+  if (opts.runtime !== 'wasmoon') {
+    const out = [];
+    for (const v of variants) {
+      const t0 = Date.now(), cpu0 = process.cpuUsage();
+      const r = await runScenario({ ...cfg, micro: v }, { ...runOpts, workers: 1 });
+      r.wallSec = ((Date.now() - t0) / 1000).toFixed(1);
+      const cpu = process.cpuUsage(cpu0);
+      r.seed = cfg.seed || 42;
+      r.cpuSec = Number(((cpu.user + cpu.system) / 1e6).toFixed(1));
+      r.peakRssMb = Math.round(process.resourceUsage().maxRSS / 1024);
+      out.push(r);
+    }
+    return out;
+  }
+
+  const baseVariant = variants.some(v => v === 'control-absent' || v === 'coldlogin' || v === 'offline') ? 'control-absent' : 'control';
+  const baseCfg = { ...cfg, micro: baseVariant };
+  const partCount = Math.max(1, Math.min(Number(runOpts.workers) || 1, numPlayers));
+  const world = buildWorld(baseCfg);
+  const rng = world.rng;
+  let parts;
+  if (partCount === 1) {
+    const rt = await createRuntime(opts.runtime);
+    if (rt.prepare) await rt.prepare(numPlayers);
+    parts = [localPart(new Partition(baseCfg, { ...opts, rt, sources: LUA_SOURCES, world, partIndex: 0, partCount: 1 }))];
+  } else {
+    parts = await Promise.all(Array.from({ length: partCount }, (_, i) => workerPart(baseCfg, opts, i, partCount)));
+  }
+
+  const steps = Math.floor(durationSec / DT);
+  const baseEvents = world.events.slice();
+  const X = world.players[world.players.length - 1];
+  const origJoinAt = X.joinAt;
+  let inbound = parts.map(() => null);
+  const cloneInbound = (inb) => inb.map(a => (a ? a.slice() : null));
+  const route = (outs) => {
+    if (partCount === 1) return inbound;
+    const next = parts.map(() => []);
+    for (const out of outs) {
+      for (let j = 0; j < partCount; j++) {
+        const src = out[j];
+        for (let k = 0; k < src.length; k++) next[j].push(src[k]);
+      }
+    }
+    return next;
+  };
+  const syncX = () => Promise.all(parts.map(p => p.setTimes(X.idx, X.joinAt, X.leaveAt, X.rejoinAt)));
+  const snapAll = (id) => Promise.all(parts.map(p => p.snap(id)));
+  const restoreAll = (id) => Promise.all(parts.map(p => p.restore(id)));
+  const dropAll = (id) => Promise.all(parts.map(p => p.dropSnap(id)));
+
+  // Helper to run steps [fromStep, toStep) with a given extra events list and current world/part state.
+  async function runSteps(fromStep, toStep, events, publishedIds, evPtrStart) {
+    let simTime = world.startTime + fromStep * DT;
+    let evPtr = evPtrStart;
+    for (let step = fromStep; step < toStep; step++) {
+      simTime += DT;
+      const due = evPtr < events.length && events[evPtr].at <= simTime;
+      let outs;
+      if (!due) {
+        outs = await Promise.all(parts.map((p, i) => p.step(inbound[i], true)));
+      } else {
+        await Promise.all(parts.map((p, i) => p.step(inbound[i], false)));
+        let ord = 0;
+        while (evPtr < events.length && events[evPtr].at <= simTime) {
+          const ev = events[evPtr++];
+          const label = ev.label || ev.kind;
+          const cause = { rclass: 'action:' + label, root: `action:${label}:${evPtr}` };
+          if (ev.kind === 'roster') {
+            const members = (world.parties.values().next().value || []).filter(x => isOnlineAt(x, simTime));
+            for (const mbr of members) await parts[mbr.idx % partCount].exec(mbr.idx, '__fire("GROUP_ROSTER_UPDATE")', ord++, cause);
+            continue;
+          }
+          let actor;
+          if (ev.micro) actor = world.players[ev.actor];
+          else {
+            const onlinePlayers = world.players.filter(x => isOnlineAt(x, simTime));
+            actor = onlinePlayers[Math.floor(rng() * onlinePlayers.length)];
+          }
+          if (!actor) continue;
+          const code = eventCode(ev, actor, rng, publishedIds);
+          if (!code) continue;
+          const out = await parts[actor.idx % partCount].exec(actor.idx, code, ord++, cause);
+          if (ev.kind === 'post' && out) publishedIds.push(out);
+        }
+        outs = await Promise.all(parts.map(p => p.end()));
+      }
+      inbound = route(outs);
+    }
+    return evPtr;
+  }
+
+  async function finishVariant(variant, publishedIds) {
+    const mc = microVariantConfig(world, baseCfg, variant);
+    world.micro = mc.micro;
+    const fins = await Promise.all(parts.map(p => p.finish(publishedIds)));
+    const fin = fins[0];
+    for (let i = 1; i < fins.length; i++) mergeAdditive(fin, fins[i]);
+    const result = buildResult({
+      cfg: { ...cfg, micro: variant }, opts, world, raw: fin, publishedIds,
+      steadyWindowSec: Math.min(Number(runOpts.steadyWindow) || 30, Math.ceil(durationSec)),
+      timelineEverySec: Number(runOpts.timelineEvery) || 5,
+    });
+    return {
+      runtime: opts.runtime,
+      workers: partCount,
+      rng: opts.rng,
+      crypto: opts.crypto,
+      clientLimitsMode: opts.clientLimits,
+      micro: world.micro ? { ...world.micro, servedByPeers: fin.metrics.microServedByPeers, ...microSeries(fin.metrics, world.micro, durationSec) } : null,
+      ...result,
+    };
+  }
+
+  const outByVariant = new Map();
+  const tStart = Date.now();
+  const cpuStart = process.cpuUsage();
+
+  try {
+    if (baseVariant === 'control-absent') {
+      const t60 = world.startTime + 0.6 * durationSec;
+      const step60 = Math.max(0, Math.floor((t60 - world.startTime) / DT) - 1);
+      const pubIds = [];
+      const evPtr60 = await runSteps(0, step60, baseEvents, pubIds, 0);
+      if (variants.length > 1) await snapAll('s60');
+      const inb60 = cloneInbound(inbound);
+      const rngState60 = rng.getState();
+
+      for (let vIdx = 0; vIdx < variants.length; vIdx++) {
+        const v = variants[vIdx];
+        const vt0 = Date.now(), vcpu0 = process.cpuUsage();
+        if (vIdx > 0) {
+          await restoreAll('s60');
+          inbound = cloneInbound(inb60);
+          rng.setState(rngState60);
+        }
+        if (vIdx === variants.length - 1 && variants.length > 1) await dropAll('s60');
+        const vp = pubIds.slice();
+        const mc = microVariantConfig(world, baseCfg, v);
+        X.joinAt = mc.joinAt;
+        X.leaveAt = mc.leaveAt;
+        X.rejoinAt = mc.rejoinAt;
+        await syncX();
+        await runSteps(step60, steps, baseEvents, vp, evPtr60);
+        const r = await finishVariant(v, vp);
+        r.wallSec = ((Date.now() - vt0) / 1000).toFixed(1);
+        r.seed = cfg.seed || 42;
+        const vcpu = process.cpuUsage(vcpu0);
+        r.cpuSec = Number(((vcpu.user + vcpu.system) / 1e6).toFixed(1));
+        r.peakRssMb = Math.round(process.resourceUsage().maxRSS / 1024);
+        outByVariant.set(v, r);
+      }
+    } else {
+      const subDefs = [
+        { vars: ['control', 'post', 'reply', 'vote', 'roster'].filter(v => variants.includes(v)), pre: null },
+        {
+          vars: ['control-voted', 'votechange'].filter(v => variants.includes(v)),
+          pre: (evs) => { const mc = microVariantConfig(world, baseCfg, 'control-voted'); evs.push(mc.extraEvent); },
+        },
+        {
+          vars: ['control-leave', 'syncedlogin'].filter(v => variants.includes(v)),
+          pre: () => { const mc = microVariantConfig(world, baseCfg, 'control-leave'); X.leaveAt = mc.leaveAt; },
+        },
+      ].filter(s => s.vars.length > 0);
+
+      const tBranch1 = Math.min(world.startTime + 0.45 * durationSec, world.startTime + 0.6 * durationSec - 30);
+      const stepB1 = Math.max(0, Math.floor((tBranch1 - world.startTime) / DT) - 1);
+      const step60 = Math.max(stepB1, Math.floor((0.6 * durationSec) / DT) - 1);
+      const onlyFirstNoPre = subDefs.length === 1 && !subDefs[0].pre;
+      const pubIdsB1 = [];
+      const evPtrB1 = onlyFirstNoPre ? 0 : await runSteps(0, stepB1, baseEvents, pubIdsB1, 0);
+      if (subDefs.length > 1) await snapAll('sb1');
+      const inbB1 = subDefs.length > 1 ? cloneInbound(inbound) : null;
+      const rngB1 = rng.getState();
+
+      for (let gIdx = 0; gIdx < subDefs.length; gIdx++) {
+        const { vars: activeVars, pre: preSetupFn } = subDefs[gIdx];
+        if (gIdx > 0) {
+          await restoreAll('sb1');
+          inbound = cloneInbound(inbB1);
+          rng.setState(rngB1);
+        }
+        if (gIdx === subDefs.length - 1 && subDefs.length > 1) await dropAll('sb1');
+        X.joinAt = origJoinAt; X.leaveAt = undefined; X.rejoinAt = undefined;
+        const evs = baseEvents.slice();
+        const vp = onlyFirstNoPre ? [] : pubIdsB1.slice();
+        if (preSetupFn) preSetupFn(evs);
+        await syncX();
+        evs.sort((a, b) => a.at - b.at);
+        const evPtr60 = onlyFirstNoPre ? await runSteps(0, step60, evs, vp, 0) : await runSteps(stepB1, step60, evs, vp, evPtrB1);
+        if (activeVars.length > 1) await snapAll('s60');
+        const inb60 = activeVars.length > 1 ? cloneInbound(inbound) : null;
+        const rng60 = rng.getState();
+        for (let vIdx = 0; vIdx < activeVars.length; vIdx++) {
+          const v = activeVars[vIdx];
+          const vt0 = Date.now(), vcpu0 = process.cpuUsage();
+          if (vIdx > 0) {
+            await restoreAll('s60');
+            inbound = cloneInbound(inb60);
+            rng.setState(rng60);
+          }
+          if (vIdx === activeVars.length - 1 && activeVars.length > 1) await dropAll('s60');
+          const vp2 = vp.slice();
+          const evs2 = evs.slice();
+          const mc = microVariantConfig(world, baseCfg, v);
+          if (v === 'syncedlogin') { X.leaveAt = mc.leaveAt; X.rejoinAt = mc.rejoinAt; }
+          else if (v !== 'control' && v !== 'control-voted' && v !== 'control-leave' && mc.extraEvent) {
+            evs2.push(mc.extraEvent);
+            evs2.sort((a, b) => a.at - b.at);
+          }
+          await syncX();
+          await runSteps(step60, steps, evs2, vp2, evPtr60);
+          const r = await finishVariant(v, vp2);
+          r.wallSec = ((Date.now() - vt0) / 1000).toFixed(1);
+          r.seed = cfg.seed || 42;
+          const vcpu = process.cpuUsage(vcpu0);
+          r.cpuSec = Number(((vcpu.user + vcpu.system) / 1e6).toFixed(1));
+          r.peakRssMb = Math.round(process.resourceUsage().maxRSS / 1024);
+          outByVariant.set(v, r);
+        }
+      }
+    }
+  } finally {
+    await Promise.all(parts.map(p => p.close()));
+  }
+
+  // Attribute shared warm-up CPU/wall time proportionally so childCpuSec sums accurately
+  const totalWall = (Date.now() - tStart) / 1000;
+  const totalCpu = (process.cpuUsage(cpuStart).user + process.cpuUsage(cpuStart).system) / 1e6;
+  const resList = variants.map(v => outByVariant.get(v));
+  if (resList.length) {
+    resList[0].groupWallSec = Number(totalWall.toFixed(1));
+    resList[0].groupCpuSec = Number(totalCpu.toFixed(1));
+  }
+  return resList;
 }
 
 async function runScenario(cfg, runOpts = {}) {
@@ -346,7 +605,7 @@ function parseArgs(argv) {
   const opts = { tiers: null, seed: null, duration: null, out: null, json: false, help: false, luaProfile: 0,
                  runtime: 'auto', rng: 'per-vm', workers: 1, steadyWindow: 30,
                  crypto: 'fast', clientLimits: LIMIT_PROFILES.default, lockdownShare: 0, crossFactionWhispers: false,
-                 legacyGroupRouting: false, micro: null };
+                 legacyGroupRouting: false, micro: null, microGroup: null };
   const need = (i, flag) => {
     if (i >= argv.length) throw new Error(`${flag} needs a value`);
     return argv[i];
@@ -376,6 +635,9 @@ function parseArgs(argv) {
     } else if (a === '--micro') {
       opts.micro = val();
       if (!(opts.micro in MICRO)) throw new Error(`--micro expects one of: ${Object.keys(MICRO).join(', ')}`);
+    } else if (a === '--micro-group') {
+      opts.microGroup = val().split(',').map(s => s.trim()).filter(Boolean);
+      for (const v of opts.microGroup) if (!(v in MICRO)) throw new Error(`--micro-group unknown variant ${v}`);
     } else if (a === '--crypto') {
       opts.crypto = val();
       if (!['fast', 'real'].includes(opts.crypto)) throw new Error('--crypto expects fast or real');
@@ -514,6 +776,11 @@ async function main(argv) {
   log('Running AzNet Multi-Scale Network Simulation...');
   const results = [];
   for (const sc of scenarios) {
+    if (opts.microGroup) {
+      const grp = await runMicroGroup(sc, opts.microGroup, { runtime: opts.runtime, steadyWindow: opts.steadyWindow, crypto: opts.crypto, clientLimits: opts.clientLimits, lockdownShare: opts.lockdownShare, sendRestrictedShare: opts.sendRestrictedShare, crossFactionWhispers: opts.crossFactionWhispers, legacyGroupRouting: opts.legacyGroupRouting, luaProfile: opts.luaProfile });
+      for (const r of grp) { results.push(r); printHuman(r, log); }
+      continue;
+    }
     const t0 = Date.now();
     const cpu0 = process.cpuUsage();
     const r = await runScenario(sc, { luaProfile: opts.luaProfile, runtime: opts.runtime, rng: opts.rng, workers: opts.workers,

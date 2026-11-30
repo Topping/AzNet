@@ -31,6 +31,7 @@ function create(fengari) {
   const a = {
     L: null, n: 0,
     bytes(i) { return lua.lua_tolstring(this.L, i); },
+    bytesView(i) { return lua.lua_tolstring(this.L, i); },
     str(i) { return latin1(lua.lua_tolstring(this.L, i)); },
     int(i) { return lua.lua_tointeger(this.L, i); },
     num(i) { return lua.lua_tonumber(this.L, i); },
@@ -76,6 +77,39 @@ function create(fengari) {
         lua.lua_getglobal(L, K_TICK);
         lua.lua_pushnumber(L, dt);
         if (lua.lua_pcall(L, 1, 0, 0) !== lua.LUA_OK) fail();
+      },
+      fireEvent(evBytes) {
+        lua.lua_getglobal(L, K_FIRE);
+        lua.lua_pushstring(L, evBytes);
+        if (lua.lua_pcall(L, 1, 0, 0) !== lua.LUA_OK) fail();
+      },
+      notFound(nameStr) {
+        const K_NF = to_luastring('__notFound');
+        lua.lua_getglobal(L, K_NF);
+        lua.lua_pushstring(L, to_luastring(nameStr));
+        if (lua.lua_pcall(L, 1, 0, 0) !== lua.LUA_OK) fail();
+      },
+      digest() {
+        lua.lua_getglobal(L, to_luastring('__digest'));
+        if (lua.lua_pcall(L, 0, 1, 0) !== lua.LUA_OK) fail();
+        const out = lua.lua_type(L, -1) === lua.LUA_TSTRING ? lua.lua_tojsstring(L, -1) : undefined;
+        lua.lua_pop(L, 1);
+        return out;
+      },
+      statsStr() {
+        lua.lua_getglobal(L, to_luastring('__stats'));
+        if (lua.lua_pcall(L, 0, 1, 0) !== lua.LUA_OK) fail();
+        const out = lua.lua_type(L, -1) === lua.LUA_TSTRING ? lua.lua_tojsstring(L, -1) : undefined;
+        lua.lua_pop(L, 1);
+        return out;
+      },
+      sysmsg(msgStr) {
+        lua.lua_getglobal(L, to_luastring('__sysmsg'));
+        lua.lua_pushstring(L, to_luastring(msgStr));
+        if (lua.lua_pcall(L, 1, 1, 0) !== lua.LUA_OK) fail();
+        const out = lua.lua_type(L, -1) === lua.LUA_TSTRING ? lua.lua_tojsstring(L, -1) : undefined;
+        lua.lua_pop(L, 1);
+        return out;
       },
       fireAddon(prefix, text, chan, sender) {
         lua.lua_getglobal(L, K_FIRE);

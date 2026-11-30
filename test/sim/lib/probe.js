@@ -139,15 +139,16 @@ function probeTasks(scenario, set, { seeds = 8, horizon = 300, addonDir, pi = 0,
   for (let k = 0; k < seeds; k++) {
     const s = { ...set, seed: base.seed + k };
     const sc = loadScenario(scenario, s);
-    const adopters = sc.players * sc.adoption.rate;
+    const adopters = Math.max(2, Math.min(sc.players, Math.round(sc.players * sc.adoption.rate)));
     const lua = sc.engine === 'lua' || (sc.engine === 'auto' && adopters <= sc.luaMaxAdopters);
+    const estWork = (lua ? 25 : 1) * adopters * sc.duration;
     for (const variant of ['base', ...EVENTS.map(e => e[0])]) {
       tasks.push({
         scenario, set: s, addonDir, pi, probe: true,
+        isLua: lua, adopters, estWork,
         extraArgs: ['--probe', '--probe-child', variant, '--probe-gap', String(horizon)],
         label: `${labelPrefix}seed=${s.seed} ${variant}`,
-        // multi-threaded Lua engine: ~1.2 MB per client plus the coordinator's world
-        memMB: Math.round(lua ? 400 + adopters * 1.2 : 150 + adopters * 0.25),
+        memMB: Math.round(lua ? 250 + adopters * 1.0 : 120 + adopters * 0.06),
       });
     }
   }

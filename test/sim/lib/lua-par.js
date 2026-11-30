@@ -387,7 +387,7 @@ class PartLuaEngine extends LuaEngine {
       const dest = m[p + 2];
       if (!w.online[dest]) continue;
       const off = m[p + 5];
-      if (S.pay !== lastPay || off !== lastOff) { lastPay = S.pay; lastOff = off; tb = S.pay.slice(off, off + m[p + 6]); }
+      if (S.pay !== lastPay || off !== lastOff) { lastPay = S.pay; lastOff = off; tb = S.pay.subarray(off, off + m[p + 6]); }
       this._cause(CLASS_D, bk);
       const vm = this.vms[dest], kind = m[p + 3], from = m[p + 4];
       if (kind === KIND_NOTFOUND) vm.notFound(latin1(tb));
@@ -411,7 +411,7 @@ class PartLuaEngine extends LuaEngine {
     for (let k = 0; k < on.length; k++) {
       const vm = this.vms[on[k]];
       if (!vm) continue;
-      const d = vm.exec('return __digest()');
+      const d = vm.digest();
       counts.set(d, (counts.get(d) || 0) + 1);
     }
     return Array.from(counts);
@@ -480,8 +480,7 @@ function luaWorkerCount(sc, nAd) {
   if (v != null && v !== 'auto' && v !== '') return Math.max(1, Math.min(nAd, Number(v) | 0));
   const cores = Number(process.env.AZNET_SIM_CORES) || (os.availableParallelism ? os.availableParallelism() : os.cpus().length);
   const per = sc.luaMinPerWorker || 48;
-  // One core stays with the coordinator, which replays metrics while the workers run.
-  return Math.max(1, Math.min(cores - 1, Math.floor(nAd / per)));
+  return Math.max(1, Math.min(cores, Math.floor(nAd / per)));
 }
 
 async function runSimParallel(sc, opts = {}) {

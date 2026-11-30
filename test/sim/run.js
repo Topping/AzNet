@@ -158,12 +158,17 @@ function avgSummaries(list) {
   return walk(list);
 }
 
-// Rough memory estimate for admission control in the worker pool.
+// Rough memory & work estimate for admission control and LPT scheduling in the worker pool.
 function memEstimateMB(sc) {
   const adopters = sc.players * sc.adoption.rate;
   const lua = sc.engine === 'lua' || (sc.engine === 'auto' && adopters <= sc.luaMaxAdopters);
-  // Lua: measured 0.5 GB at 400 clients, 2.3 GB at 2,000 and 2.8 GB at 3,000 (wasm heaps, threaded engine).
-  return Math.round(lua ? 400 + adopters * 1.2 : 100 + adopters * 0.17);
+  return Math.round(lua ? 200 + adopters * 1.85 : 120 + adopters * 0.06);
+}
+function taskMeta(sc) {
+  const adopters = Math.max(2, Math.min(sc.players, Math.round(sc.players * sc.adoption.rate)));
+  const isLua = sc.engine === 'lua' || (sc.engine === 'auto' && adopters <= sc.luaMaxAdopters);
+  const estWork = (isLua ? 25 * Math.pow(adopters, 1.5) : adopters) * sc.duration;
+  return { isLua, adopters, estWork, memMB: memEstimateMB(sc) };
 }
 
 function progress(args) {
@@ -184,10 +189,11 @@ async function runSweep(args) {
     const base = loadScenario(args.scenario, { ...args.set, ...over });
     for (let k = 0; k < seeds; k++) {
       const sc = { ...base, seed: base.seed + k };
+      const meta = taskMeta(sc);
       tasks.push({
         scenario: args.scenario, set: { ...args.set, ...over, seed: sc.seed }, addonDir: args.addonDir, ci,
         label: dims.map((d, i) => `${d.key}=${combo[i]}`).join(' ') + (seeds > 1 ? ` seed=${sc.seed}` : ''),
-        memMB: memEstimateMB(sc), heapMB: memEstimateMB(sc) > 3500 ? Math.round(memEstimateMB(sc) * 1.4) : undefined,
+        ...meta, heapMB: meta.memMB > 3500 ? Math.round(meta.memMB * 1.4) : undefined,
       });
     }
   });
@@ -257,7 +263,11 @@ async function runProfile(args) {
       probes.push(tk);
       tasks.push(...probeLib.probeTasks(tk.scenario, tk.set, { ...tk.probe, addonDir: args.addonDir, pi, labelPrefix: tk.label + ' ' }));
     } else {
-      if (!tk.memMB) tk.memMB = memEstimateMB(loadScenario(tk.scenario, tk.set));
+      const meta = taskMeta(loadScenario(tk.scenario, tk.set));
+      if (!tk.memMB) tk.memMB = meta.memMB;
+      tk.isLua = meta.isLua;
+      tk.adopters = meta.adopters;
+      tk.estWork = meta.estWork;
       tasks.push(tk);
     }
   }
