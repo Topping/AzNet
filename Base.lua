@@ -1,21 +1,72 @@
 -------------------------------------------------------------------------------
---  AzNet Base.lua - namespace, safe WoW 12.1 wrappers, URL-safe Base64, text
---  sanitization (defeating chat-escape / texture-bomb attacks), and compact
---  dictionary compression for <= 255-byte addon message frames.
+--  AzNet Base.lua - namespace, safe WoW Forever 1.60.1 (Interface: 16001) wrappers,
+--  URL-safe Base64, text sanitization (defeating chat-escape / texture-bomb attacks),
+--  and compact dictionary compression for <= 255-byte addon message frames.
 -------------------------------------------------------------------------------
 AzNet = AzNet or {}
 AzNetDB = AzNetDB or {}
 local A = AzNet
 
 A.VERSION = 1
+A.API_VERSION = 1
 A.PREFIX = "AzNet1"
+
+-- Contractual read-only limits table (plain Lua table so pairs(AzNet.LIMITS) works in Lua 5.1/5.3+).
+A.LIMITS = {
+    MAX_APP_LEN = 16,
+    MAX_BOARD_LEN = 20,
+    MAX_TITLE_LEN = 120,
+    MAX_POST_BODY_LEN = 900,
+    MAX_REPLY_BODY_LEN = 500,
+    MAX_TAG_LEN = 20,
+    MAX_TAGS = 5,
+    MAX_ID_LEN = 24,
+    MAX_AUTHOR_LEN = 48,
+    MAX_TEXT_NEWLINES = 12,
+    MAX_CONSECUTIVE_NEWLINES = 2,
+    MAX_BODY_WIRE_AUTHOR = 1350,
+    MAX_BODY_WIRE_INGEST = 1400,
+    MAX_THREAD_DEPTH = 4,
+    DEFAULT_QUERY_LIMIT = 100,
+    POW_POST_BITS = 6,
+    TTL_SECONDS = 1209600,
+    MAX_SKEW_SECONDS = 300,
+    TRUST_GOSSIP = 0,
+    TRUST_WITNESSED = 1,
+    TRUST_DIRECT = 2,
+    UNVERIFIED_VOTE_CAP = 2,
+    VALID_PUB_CACHE_MAX = 2000,
+    KID_CACHE_MAX = 2000,
+    MAX_ENVS = 1500,
+    MAX_CERTS = 1500,
+    MAX_PINS = 600,
+    QUOTA_VERIFIED_PER_APP = 80,
+    QUOTA_UNVERIFIED_PER_APP = 20,
+    QUOTA_VERIFIED_GLOBAL = 240,
+    QUOTA_UNVERIFIED_GLOBAL = 60,
+    QUOTA_DELETE_VERIFIED = 40,
+    QUOTA_DELETE_UNVERIFIED = 10,
+    QUOTA_UNATTACHED_VOTE_VERIFIED = 40,
+    QUOTA_UNATTACHED_VOTE_UNVERIFIED = 20,
+    REJECT_CACHE_MAX = 512,
+    REJECT_KEYS_MAX = 128,
+    REJECT_TTL = 3600,
+    MAX_FRAME = 250,
+    CHUNK_SLICE = 215,
+    MAX_CHUNKS = 8,
+    DEFERRED_IN_MAX = 64,
+    MAX_VERIFY_MS_PER_FRAME = 2.0,
+    K_ACTIVE_MIN = 0,
+    K_ACTIVE_MAX = 3,
+    MAX_PEERS = 120,
+}
 
 local byte, char, sub, gsub, find, format = string.byte, string.char, string.sub, string.gsub, string.find, string.format
 local floor, min, max = math.floor, math.min, math.max
 local concat = table.concat
 
 -------------------------------------------------------------------------------
---  Safe client helpers (Midnight 12.1 secret-value & combat safe)
+--  Safe client helpers (WoW Forever 1.60.1 / 16001 secret-value & combat safe)
 -------------------------------------------------------------------------------
 function A.IsSecret(v)
     return issecretvalue ~= nil and issecretvalue(v) and true or false
@@ -27,7 +78,7 @@ function A.Plain(v)
 end
 
 function A.Num(v)
-    if A.IsSecret(v) or type(v) ~= "number" or v ~= v then return nil end
+    if A.IsSecret(v) or type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then return nil end
     return v
 end
 
@@ -117,7 +168,7 @@ function A.IsScopeTag(tag)
 end
 
 local function cleanName(n)
-    if type(n) ~= "string" or A.IsSecret(n) then return nil end
+    if A.IsSecret(n) or type(n) ~= "string" then return nil end
     n = gsub(n, "[%c|\t~]+", "")
     n = gsub(n, "^%s*(.-)%s*$", "%1")
     if n == "" then return nil end
@@ -150,7 +201,7 @@ function A.NormalizeAuthor(who)
     who = cleanName(who)
     if not who then return nil end
     who = gsub(who, "%s+", " ")
-    if #who > 48 then return nil end
+    if #who > A.LIMITS.MAX_AUTHOR_LEN then return nil end
     return who
 end
 
@@ -169,6 +220,34 @@ function A.DB()
     if type(db.realms) ~= "table" then db.realms = {} end
     return db
 end
+
+function A.IsEnabled()
+    local db = type(AzNetDB) == "table" and AzNetDB or nil
+    local cfg = db and type(db.cfg) == "table" and db.cfg or nil
+    if cfg and cfg.enabled == false then return false end
+    return true
+end
+
+function A.GetConfig()
+    local db = type(AzNetDB) == "table" and AzNetDB or nil
+    local cfg = db and type(db.cfg) == "table" and db.cfg or nil
+    return {
+        enabled = not (cfg and cfg.enabled == false),
+        whisperSync = not (cfg and cfg.whisperSync == false),
+        friendBridge = not (cfg and cfg.friendBridge == false),
+    }
+end
+
+local function setConfigBool(key, val)
+    if not (A.IsReady and A.IsReady()) then return nil, "not_ready" end
+    if type(val) ~= "boolean" then return nil, "invalid config value" end
+    A.DB().cfg[key] = val
+    return true
+end
+
+function A.SetEnabled(enabled) return setConfigBool("enabled", enabled) end
+function A.SetWhisperSync(enabled) return setConfigBool("whisperSync", enabled) end
+function A.SetFriendBridge(enabled) return setConfigBool("friendBridge", enabled) end
 
 -- One store per scope (ruleset + region): a character's data never mixes with another ruleset's.
 function A.RealmDB()
@@ -192,24 +271,104 @@ end
 -------------------------------------------------------------------------------
 --  Event bus for apps built on top of AzNet
 -------------------------------------------------------------------------------
+local unpackArgs = table.unpack or unpack
 local listeners = {}
-function A.On(ev, fn)
-    if type(ev) ~= "string" or type(fn) ~= "function" then return end
+local APP_SCOPED_EVENTS = { post = true, reply = true, vote = true, delete = true }
+local MAX_DEFERRED_EVENTS = 64
+local deferredEvents = {}
+
+function A.On(ev, fn, opts)
+    if type(ev) ~= "string" or ev == "" then return nil, "invalid event" end
+    if type(fn) ~= "function" then return nil, "callback required" end
+    local appFilter = nil
+    if opts ~= nil then
+        if type(opts) ~= "table" then return nil, "options table required" end
+        if opts.app ~= nil then
+            if A.IsSecret(opts.app) or type(opts.app) ~= "string" or opts.app == "" then return nil, "invalid_app" end
+            local clean = A.SanitizeSlug(opts.app, A.LIMITS.MAX_APP_LEN)
+            if clean == "" or clean ~= opts.app or #opts.app > A.LIMITS.MAX_APP_LEN then
+                return nil, "invalid_app"
+            end
+            appFilter = opts.app
+        end
+    end
     local list = listeners[ev]
     if not list then list = {}; listeners[ev] = list end
-    list[#list + 1] = fn
+    local entry = { fn = fn, app = appFilter, active = true }
+    list[#list + 1] = entry
+    return function()
+        if not entry.active then return end
+        entry.active = false
+        local cur = listeners[ev]
+        if cur then
+            for i = #cur, 1, -1 do
+                if cur[i] == entry then
+                    table.remove(cur, i)
+                    break
+                end
+            end
+            if #cur == 0 then listeners[ev] = nil end
+        end
+    end
+end
+
+function A.Off(ev, fn)
+    if type(ev) ~= "string" or ev == "" or type(fn) ~= "function" then return false end
+    local list = listeners[ev]
+    if not list then return false end
+    local removed = false
+    for i = #list, 1, -1 do
+        local entry = list[i]
+        if entry.fn == fn then
+            entry.active = false
+            table.remove(list, i)
+            removed = true
+        end
+    end
+    if #list == 0 then listeners[ev] = nil end
+    return removed
+end
+
+local function dispatchEvent(ev, ...)
+    local list = listeners[ev]
+    if not list or #list == 0 then return end
+    local snap = {}
+    for i = 1, #list do snap[i] = list[i] end
+    local scoped = APP_SCOPED_EVENTS[ev]
+    local arg1 = ...
+    local argApp = type(arg1) == "table" and arg1.app or nil
+    for i = 1, #snap do
+        local entry = snap[i]
+        if entry.active and (not scoped or entry.app == nil or argApp == entry.app) then
+            local ok, err = pcall(entry.fn, ...)
+            if not ok then
+                local k = "listener:" .. ev
+                A.failures[k] = A.failures[k] or tostring(err)
+            end
+        end
+    end
+end
+
+function A.DrainEvents()
+    if #deferredEvents == 0 or A.InLockdown() then return end
+    while #deferredEvents > 0 and not A.InLockdown() do
+        local item = table.remove(deferredEvents, 1)
+        dispatchEvent(item.ev, unpackArgs(item.args, 1, item.n))
+    end
 end
 
 function A.Emit(ev, ...)
-    local list = listeners[ev]
-    if not list then return end
-    for i = 1, #list do
-        local ok, err = pcall(list[i], ...)
-        if not ok then
-            local k = "listener:" .. ev
-            A.failures[k] = A.failures[k] or tostring(err)
-        end
+    if type(ev) ~= "string" or ev == "" then return end
+    if not A.InLockdown() then
+        A.DrainEvents()
     end
+    if A.InLockdown() then
+        if #deferredEvents < MAX_DEFERRED_EVENTS then
+            deferredEvents[#deferredEvents + 1] = { ev = ev, n = select("#", ...), args = { ... } }
+        end
+        return
+    end
+    dispatchEvent(ev, ...)
 end
 
 -------------------------------------------------------------------------------
@@ -286,7 +445,7 @@ function A.B64Decode(enc)
 end
 
 function A.EncodeInt(n)
-    n = floor(max(0, tonumber(n) or 0))
+    n = floor(max(0, A.Num(n) or 0))
     if n == 0 then return "A" end
     local t = {}
     while n > 0 do
@@ -315,9 +474,15 @@ end
 --  spoofed hyperlinks, |c/|r color overrides, NUL bytes, and excessive lines.
 -------------------------------------------------------------------------------
 function A.SanitizeText(s, maxLen, allowNewlines)
-    if type(s) ~= "string" or A.IsSecret(s) then return "" end
-    maxLen = maxLen or 500
-    if #s > maxLen * 4 then s = sub(s, 1, maxLen * 4) end
+    if A.IsSecret(s) or type(s) ~= "string" then return "" end
+    if maxLen == nil then
+        maxLen = A.LIMITS.MAX_REPLY_BODY_LEN
+    else
+        maxLen = A.Num(maxLen)
+        if not maxLen then return "" end
+        maxLen = floor(maxLen)
+    end
+    if maxLen <= 0 then return "" end
     -- Strip WoW UI escape sequences before stripping stray pipes
     s = gsub(s, "|T.-|t", "")
     s = gsub(s, "|A.-|a", "")
@@ -337,7 +502,7 @@ function A.SanitizeText(s, maxLen, allowNewlines)
         local nl = 0
         s = gsub(s, "\n", function()
             nl = nl + 1
-            return nl <= 12 and "\n" or " "
+            return nl <= A.LIMITS.MAX_TEXT_NEWLINES and "\n" or " "
         end)
     else
         s = gsub(s, "[%c\127]+", " ")
@@ -346,28 +511,48 @@ function A.SanitizeText(s, maxLen, allowNewlines)
     s = gsub(s, "^%s*(.-)%s*$", "%1")
     if #s > maxLen then
         s = sub(s, 1, maxLen)
-        -- Avoid cutting inside a multi-byte UTF-8 continuation sequence
-        while #s > 0 do
-            local b = byte(s, #s)
-            if b >= 128 and b < 192 then
-                s = sub(s, 1, #s - 1)
-            elseif b >= 192 then
-                s = sub(s, 1, #s - 1)
-                break
-            else
-                break
+        local n = #s
+        local bLast = byte(s, n)
+        if bLast >= 192 then
+            -- Trailing lead byte with 0 continuation bytes
+            s = sub(s, 1, n - 1)
+        elseif bLast >= 128 then
+            -- Trailing continuation byte (0x80..0xBF): scan backward for its lead byte or ASCII
+            local cut = 0
+            for i = n - 1, 1, -1 do
+                local bi = byte(s, i)
+                if bi >= 192 then
+                    local expected = (bi < 224 and 2) or (bi < 240 and 3) or (bi < 248 and 4) or nil
+                    local have = n - i + 1
+                    if expected and have >= expected then
+                        cut = i + expected - 1 -- preserve complete multi-byte char, drop stray continuation bytes
+                    else
+                        cut = i - 1 -- incomplete multi-byte char or invalid lead byte (>= 0xF8)
+                    end
+                    break
+                elseif bi < 128 then
+                    cut = i -- orphaned continuation bytes after ASCII
+                    break
+                end
             end
+            s = sub(s, 1, cut)
         end
     end
     return s
 end
 
 function A.SanitizeSlug(s, maxLen)
-    if type(s) ~= "string" or A.IsSecret(s) then return "" end
+    if A.IsSecret(s) or type(s) ~= "string" then return "" end
     s = string.lower(gsub(s, "^%s*(.-)%s*$", "%1"))
-    s = gsub(s, "^[sr]/", "")
     s = gsub(s, "[^a-z0-9_%-]", "")
-    maxLen = maxLen or 20
+    if maxLen == nil then
+        maxLen = A.LIMITS.MAX_BOARD_LEN
+    else
+        maxLen = A.Num(maxLen)
+        if not maxLen then return "" end
+        maxLen = floor(maxLen)
+    end
+    if maxLen <= 0 then return "" end
     if #s > maxLen then s = sub(s, 1, maxLen) end
     return s
 end
@@ -375,8 +560,9 @@ end
 -------------------------------------------------------------------------------
 --  Wire-safe compact dictionary codec:
 --  Compresses common English & WoW substrings using `~<code_char>` while
---  escaping `\`, `\n`, `\t`, `|`, and `~` so wire frames stay 100% single-line,
---  tab-delimited, NUL-free, and immune to WoW's pipe-escape validator.
+--  escaping ~, \n, \t, and | (lossy | -> /) and stripping NUL so wire frames
+--  stay 100% single-line, tab-delimited, NUL-free, and immune to WoW's
+--  pipe-escape validator.
 -------------------------------------------------------------------------------
 local DICT_WORDS = {
     " the ", " and ", " for ", " that ", " with ", " have ", " this ", " from ",
@@ -398,7 +584,7 @@ end
 
 function A.PackText(s)
     if type(s) ~= "string" or s == "" then return "" end
-    -- Escape ~, \, \n, \t, | first
+    -- Escape ~, \n, \t, | (lossy | -> /) and strip NUL first
     s = gsub(s, "~", "~~")
     s = gsub(s, "\n", "~^")
     s = gsub(s, "\t", "~_")

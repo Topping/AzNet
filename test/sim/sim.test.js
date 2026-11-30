@@ -257,6 +257,8 @@ test('multi-threaded Lua engine: 4 workers give the same summary as the in-proce
   assert.equal(one.summary.timing.luaWorkers, 1);
   assert.equal(four.summary.timing.luaWorkers, 4);
   assert.ok(one.summary.items.posts > 0 && one.summary.world.logouts > 0, 'scenario exercises publishes and churn');
+  assert.ok(one.world.preseed.length > 0, 'scenario schedules preseed items');
+  assert.equal(one.metrics.items.filter(x => x.t < 0).length, one.world.preseed.length, 'all preseeded items created');
   assert.equal(strip(four.summary), strip(one.summary));
   assert.deepEqual(four.engine.sizeSamples, one.engine.sizeSamples);
 });

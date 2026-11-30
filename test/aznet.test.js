@@ -434,7 +434,7 @@ test('3. Open-Source Adversarial Suite: Forgery, Key-Shadowing, Unauthorized Del
     __node.combat = true
     __fire("CHAT_MSG_ADDON", { __secret = true }, "secret", "RAID", "Boss")
   `);
-  assert.equal(bob.json(`AzNet.Wire.stats.droppedSecret`), 1, '12.1 secret addon message safely ignored');
+  assert.equal(bob.json(`AzNet.Wire.stats.droppedSecret`), 1, 'Forever 16001 secret addon message safely ignored');
 });
 
 test('4. Vote-update reconciliation: a changed vote (same slot id, newer ts) is found by Bloom anti-entropy', () => {

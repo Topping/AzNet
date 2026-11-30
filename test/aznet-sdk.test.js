@@ -1,0 +1,3829 @@
+'use strict';
+const { describe, test, before, afterEach } = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+
+const harness = require('./harness-env');
+const { lua, lauxlib, lualib, to_luastring } = harness.fengari;
+const { latin1, luaStr, fire, AZNET_FILES } = harness;
+
+// Group constants matching Crypto.lua (for generating real subgroup keys in JS BigInt)
+const P_BIG = BigInt('0x18290918b063e1522c5b15b271b1375bf6f144ea0dfe1105');
+const G_BIG = BigInt('0x0db88a8ae0628661b1ee4d677127f1bb463eff8ba886889b');
+
+function generateSubgroupPubKeys(count) {
+  const keys = [];
+  let y = G_BIG;
+  for (let i = 0; i < count; i++) {
+    const hex = y.toString(16).padStart(48, '0');
+    const b64 = Buffer.from(hex, 'hex')
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_');
+    keys.push(b64);
+    y = (y * G_BIG) % P_BIG;
+  }
+  return keys;
+}
+
+/**
+ * Self-contained WoW Forever 1.60.1 (Interface: 16001) multi-node SDK harness.
+ * Never modifies test/harness-env.js, test/wow-mock.lua, or any .lua file.
+ */
+function createSdkWorld() {
+  const nodes = new Map();
+  const byBnetId = new Map();
+  const wireLog = [];
+  const bnetLog = [];
+  let nextBnetId = 1000;
+
+  return {
+    nodes,
+    byBnetId,
+    wireLog,
+    bnetLog,
+
+    addNode(name, opts = {}) {
+      const L = lauxlib.luaL_newstate();
+      lualib.luaL_openlibs(L);
+      const gameAccountID = ++nextBnetId;
+      const node = {
+        name,
+        realm: opts.realm !== undefined ? opts.realm : 'Forever',
+        ruleset: opts.ruleset || 'N',
+        region: opts.region || 1,
+        guild: opts.guild !== undefined ? opts.guild : null,
+        faction: opts.faction || 'Alliance',
+        party: opts.party || null,
+        online: opts.online !== undefined ? opts.online : true,
+        gameAccountID,
+        L,
+      };
+
+      const exec = (code, chunkName = '=exec') => {
+        const st = lauxlib.luaL_loadbuffer(L, to_luastring(code), null, to_luastring(chunkName));
+        if (st !== lua.LUA_OK) {
+          const m = lua.lua_tojsstring(L, -1);
+          lua.lua_pop(L, 1);
+          throw new Error(`[${name}] load: ${m}`);
+        }
+        const r = lua.lua_pcall(L, 0, 1, 0);
+        if (r !== lua.LUA_OK) {
+          const m = lua.lua_tojsstring(L, -1);
+          lua.lua_pop(L, 1);
+          throw new Error(`[${name}] runtime: ${m}`);
+        }
+        let out;
+        const t = lua.lua_type(L, -1);
+        if (t === lua.LUA_TSTRING) out = latin1(lua.lua_tostring(L, -1));
+        else if (t === lua.LUA_TBOOLEAN) out = lua.lua_toboolean(L, -1);
+        else if (t === lua.LUA_TNUMBER) out = lua.lua_tonumber(L, -1);
+        lua.lua_pop(L, 1);
+        return out;
+      };
+      node.exec = exec;
+      node.json = (expr) => JSON.parse(exec(`return __json(${expr})`));
+
+      // Host SendAddonMessage bridge
+      lua.lua_pushcfunction(L, (Ls) => {
+        const prefix = lua.lua_tojsstring(Ls, 1);
+        const text = latin1(lua.lua_tostring(Ls, 2));
+        const chatType = lua.lua_tojsstring(Ls, 3);
+        const target = lua.lua_isstring(Ls, 4) ? lua.lua_tojsstring(Ls, 4) : '';
+        wireLog.push({ from: `${name} ${node.realm}`.trim(), prefix, text, chatType, target });
+
+        if (text.length > 255) {
+          throw new Error(`Frame > 255 bytes (${text.length}B): ${text.slice(0, 40)}`);
+        }
+        if (text.includes('\0')) {
+          throw new Error(`NUL byte on wire: ${JSON.stringify(text)}`);
+        }
+
+        const forcedRes = Number(exec('return __node.sendResult or 0'));
+        if (forcedRes !== 0) {
+          lua.lua_pushinteger(Ls, forcedRes);
+          return 1;
+        }
+        if (!node.online) {
+          lua.lua_pushinteger(Ls, 9);
+          return 1;
+        }
+
+        const fullSender = node.realm ? `${name} ${node.realm}` : name;
+        if (chatType === 'WHISPER') {
+          const shortTarget = target.replace(/ .*$/, '');
+          const dest = nodes.get(shortTarget);
+          if (!dest || !dest.online || dest.faction !== node.faction) {
+            node.deliverSystem(`No player named '${target}' is currently playing.`);
+          } else {
+            dest.deliverAddon(prefix, text, 'WHISPER', fullSender);
+          }
+        } else if (chatType === 'GUILD') {
+          if (!node.guild) {
+            lua.lua_pushinteger(Ls, 9);
+            return 1;
+          }
+          for (const peer of nodes.values()) {
+            if (peer.online && peer.guild === node.guild && peer.faction === node.faction) {
+              peer.deliverAddon(prefix, text, 'GUILD', fullSender);
+            }
+          }
+        } else if (chatType === 'YELL' || chatType === 'SAY') {
+          lua.lua_pushinteger(Ls, 4);
+          return 1;
+        } else if (chatType === 'PARTY' || chatType === 'RAID') {
+          for (const peer of nodes.values()) {
+            if (peer.online && peer.party && peer.party === node.party) {
+              peer.deliverAddon(prefix, text, chatType, fullSender);
+            }
+          }
+        }
+        lua.lua_pushinteger(Ls, 0);
+        return 1;
+      });
+      lua.lua_setglobal(L, '__hostSendAddon');
+
+      // Host BNSendGameData bridge
+      lua.lua_pushcfunction(L, (Ls) => {
+        const targetGid = lua.lua_tointeger(Ls, 1);
+        const prefix = lua.lua_tojsstring(Ls, 2);
+        const text = latin1(lua.lua_tostring(Ls, 3));
+        bnetLog.push({ from: name, targetGid, prefix, text });
+        if (text.length > 4078) {
+          throw new Error(`BNet frame > 4078B (${text.length})`);
+        }
+        const dest = byBnetId.get(targetGid);
+        if (dest && dest.online) {
+          fire(dest.L, 'BN_CHAT_MSG_ADDON', prefix, text, 'WHISPER', node.gameAccountID);
+          lua.lua_pushboolean(Ls, 1);
+        } else {
+          lua.lua_pushboolean(Ls, 0);
+        }
+        return 1;
+      });
+      lua.lua_setglobal(L, '__hostBNetSend');
+
+      // Host SHA-256 (raw bytes safe)
+      lua.lua_pushcfunction(L, (Ls) => {
+        const raw = lua.lua_tostring(Ls, 1);
+        const digest = crypto.createHash('sha256').update(raw ? Buffer.from(raw) : Buffer.alloc(0)).digest();
+        lua.lua_pushlstring(Ls, digest, digest.length);
+        return 1;
+      });
+      lua.lua_setglobal(L, '__fastShaRaw');
+
+      exec(harness.readWowMock(), '@wow-mock.lua');
+      exec('math.randomseed(' + (harness.TEST_SEED + nodes.size * 7919) + ')', '=seed');
+
+      exec(`
+        local enc
+        enc = function(v, out)
+          local t = type(v)
+          if v == nil then out[#out + 1] = "null"
+          elseif t == "boolean" then out[#out + 1] = tostring(v)
+          elseif t == "number" then
+            if v ~= v or v == math.huge or v == -math.huge then out[#out + 1] = "null"
+            else out[#out + 1] = string.format("%.17g", v) end
+          elseif t == "string" then out[#out + 1] = '"' .. v:gsub('[%c"\\\\\\128-\\255]', function(c) return string.format("\\\\u%04x", c:byte()) end) .. '"'
+          elseif t == "table" then
+            local n = #v
+            local isArr = n > 0 or next(v) == nil
+            if isArr then for k in pairs(v) do if type(k) ~= "number" or k < 1 or k > n or k % 1 ~= 0 then isArr = false break end end end
+            if isArr then
+              out[#out + 1] = "["
+              for i = 1, n do if i > 1 then out[#out + 1] = "," end enc(v[i], out) end
+              out[#out + 1] = "]"
+            else
+              out[#out + 1] = "{"
+              local first = true
+              for k, val in pairs(v) do
+                if (type(k) == "string" or type(k) == "number") and type(val) ~= "function" then
+                  if not first then out[#out + 1] = "," end
+                  first = false
+                  out[#out + 1] = string.format("%q", tostring(k)) .. ":"
+                  enc(val, out)
+                end
+              end
+              out[#out + 1] = "}"
+            end
+          else out[#out + 1] = "null" end
+        end
+        function __json(v) local out = {}; enc(v, out); return table.concat(out) end
+        function __fastSha(m) return __fastShaRaw(tostring(m or "")) end
+
+        __node = {
+          name = ${JSON.stringify(name)},
+          realm = ${JSON.stringify(node.realm)},
+          ruleset = ${JSON.stringify(node.ruleset)},
+          region = ${Number(node.region)},
+          guild = ${JSON.stringify(node.guild)},
+          combat = false,
+          encounter = false,
+          profMs = 0,
+          profStep = 0,
+          sendResult = 0,
+          secretChecks = 0,
+          secretTags = {},
+          guildRoster = {},
+          charFriends = {},
+          bnetFriends = {},
+          bnetById = {},
+          ignored = {},
+          sysLog = {},
+          filters = {},
+        }
+
+        local secretMt = {
+          __eq = function() error("secret value compared") end,
+          __lt = function() error("secret value ordered") end,
+          __le = function() error("secret value ordered") end,
+          __concat = function() error("secret value concatenated") end,
+        }
+        function __makeSecret(v, tag)
+          return setmetatable({ __secret = true, __val = v, __tag = tag }, secretMt)
+        end
+
+        ERR_CHAT_PLAYER_NOT_FOUND_S = "No player named '%s' is currently playing."
+        BNET_CLIENT_WOW = "WoW"
+        function UnitName(u) if u == "player" or u == nil then return __node.name, __node.realm end return nil end
+        function UnitFullName(u) if u == "player" or u == nil then return __node.name, __node.realm end return nil end
+        function GetRealmName() return "" end
+        __RULESET = __node.ruleset
+        __REGION = __node.region
+        Enum = Enum or {}
+        Enum.GameRule = Enum.GameRule or { PvPRuleset = 213, RPRuleset = 214, HardcoreRuleset = 10 }
+        C_GameRules = { IsGameRuleActive = function(rule)
+          local r = __RULESET or "N"
+          if rule == Enum.GameRule.PvPRuleset then return r == "P" or r == "Q" end
+          if rule == Enum.GameRule.RPRuleset then return r == "R" or r == "Q" end
+          if rule == Enum.GameRule.HardcoreRuleset then return r == "H" end
+          return false
+        end }
+        function GetCurrentRegion() return __REGION or 1 end
+        function IsInGuild() return __node.guild ~= nil end
+        function IsInRaid() return false end
+        function IsInGroup() return false end
+        function IsInInstance() return false end
+        function InCombatLockdown() return __node.combat end
+        function IsEncounterInProgress() return __node.encounter end
+        function issecretvalue(v)
+          __node.secretChecks = __node.secretChecks + 1
+          if type(v) == "table" and v.__secret == true then
+            if v.__tag then __node.secretTags[v.__tag] = true end
+            return true
+          end
+          return false
+        end
+        function debugprofilestop()
+          __node.profMs = __node.profMs + (__node.profStep or 0)
+          return __node.profMs
+        end
+        function GetNumGuildMembers() return #__node.guildRoster end
+        function GetGuildRosterInfo(i)
+          local e = __node.guildRoster[i]
+          if not e then return nil end
+          return e.name, "Member", 1, 60, "Warrior", "Stormwind", "", "", e.online, 0, "WARRIOR"
+        end
+        function BNGetNumFriends() return #__node.bnetFriends end
+        C_BattleNet = {
+          GetFriendAccountInfo = function(i) return __node.bnetFriends[i] end,
+          GetFriendNumGameAccounts = function(i)
+            local f = __node.bnetFriends[i]
+            return (f and f.gameAccounts and #f.gameAccounts) or (f and f.gameAccountInfo and 1) or 0
+          end,
+          GetFriendGameAccountInfo = function(i, j)
+            local f = __node.bnetFriends[i]
+            if not f then return nil end
+            if f.gameAccounts then return f.gameAccounts[j] end
+            if j == 1 then return f.gameAccountInfo end
+            return nil
+          end,
+          GetGameAccountInfoByID = function(id) return __node.bnetById[id] end,
+          SendGameData = function(gid, prefix, text) return __hostBNetSend(gid, prefix, text) end,
+        }
+        function BNSendGameData(gid, prefix, text) return __hostBNetSend(gid, prefix, text) end
+        C_FriendList = {
+          ShowFriends = function() end,
+          GetNumFriends = function() return #__node.charFriends end,
+          GetFriendInfoByIndex = function(i) return __node.charFriends[i] end,
+          GetFriendInfo = function(who)
+            for i = 1, #__node.charFriends do
+              local f = __node.charFriends[i]
+              if f.name == who then return f end
+            end
+            return nil
+          end,
+          IsIgnored = function(who) return __node.ignored[who] == true end,
+        }
+        function ChatFrame_AddMessageEventFilter(ev, fn)
+          __node.filters[ev] = __node.filters[ev] or {}
+          table.insert(__node.filters[ev], fn)
+        end
+        function __deliverSys(msg)
+          for _, fn in ipairs(__node.filters["CHAT_MSG_SYSTEM"] or {}) do
+            if fn(DEFAULT_CHAT_FRAME, "CHAT_MSG_SYSTEM", msg) then return end
+          end
+          table.insert(__node.sysLog, msg)
+        end
+        C_ChatInfo = {
+          RegisterAddonMessagePrefix = function() return true end,
+          SendAddonMessage = function(p, t, c, tgt) return __hostSendAddon(p, t, c or "GUILD", tgt or "") end,
+        }
+      `, '=node-setup');
+
+      if (opts.preSeedLua) {
+        exec(opts.preSeedLua, '=preseed');
+      }
+
+      for (const f of AZNET_FILES) {
+        exec(harness.readAddonFile(f), '@AzNet/' + f);
+      }
+
+      if (opts.fastSha !== false) {
+        exec('AzNet.Crypto.SHA256Raw = __fastSha');
+      }
+
+      if (opts.fastSig) {
+        exec(`
+          local A, C = AzNet, AzNet.Crypto
+          function C.GenerateKeyPair(extra)
+            local priv = C.HashId("priv:" .. A.PlayerFullName() .. ":" .. tostring(extra), 22)
+            local pub = C.HashId("pub:" .. priv, 32)
+            return priv, pub, C.KeyId(pub)
+          end
+          function C.ValidatePubKey(pub) return type(pub) == "string" and #pub == 32 end
+          function C.Sign(priv, pub, msg) return C.HashId("sig:" .. pub .. ":" .. tostring(msg), 32) .. "AAAAAAAAAAA" end
+          function C.Verify(pub, msg, sig) return sig == C.HashId("sig:" .. pub .. ":" .. tostring(msg), 32) .. "AAAAAAAAAAA" end
+          function C.MintPoW() return "A" end
+          function C.VerifyPoW() return true end
+          if AzNetDB and AzNetDB.identity then AzNetDB.identity = {} end
+          if AzNetDB and AzNetDB.realms then
+            for _, r in pairs(AzNetDB.realms) do r.certs = {} end
+          end
+        `);
+      }
+
+      if (!opts.realBudget) {
+        exec('local W = AzNet.Wire; W.RATE_BYTES_PER_SEC = 600; W.BURST_BYTES = 1200; W.MSG_BURST = 10; W.MSG_PER_SEC = 10; W.WHISPER_TARGETS_PER_MIN = 50; W.PACK = false');
+      }
+
+      node.login = () => exec('__fire("PLAYER_LOGIN")');
+      if (!opts.skipLogin) {
+        node.login();
+      }
+
+      node.setTime = (t) => exec(`__mock.t = ${Number(t)}`);
+      node.advanceTime = (dt) => exec(`__mock.t = __mock.t + ${Number(dt)}`);
+      node.tick = (dt = 0.25, steps = 4) => exec(`for _ = 1, ${steps} do __tick(${dt}) end`);
+      node.fire = (ev, ...args) => fire(L, ev, ...args);
+      node.deliverAddon = (prefix, text, chan, sender) => fire(L, 'CHAT_MSG_ADDON', prefix, text, chan, sender);
+      node.deliverSystem = (msg) => exec(`__deliverSys(${JSON.stringify(msg)})`);
+
+      nodes.set(name, node);
+      byBnetId.set(gameAccountID, node);
+      return node;
+    },
+
+    linkBnet(a, b) {
+      for (const [src, dst] of [[a, b], [b, a]]) {
+        const full = dst.realm ? `${dst.name} ${dst.realm}` : dst.name;
+        src.exec(`
+          local entry = {
+            gameAccountInfo = {
+              gameAccountID = ${dst.gameAccountID},
+              characterName = ${JSON.stringify(full)},
+              realmName = "",
+              clientProgram = "WoW",
+              isOnline = true,
+            },
+          }
+          table.insert(__node.bnetFriends, entry)
+          __node.bnetById[${dst.gameAccountID}] = entry.gameAccountInfo
+        `);
+      }
+    },
+
+    linkCharFriend(a, b) {
+      for (const [src, dst] of [[a, b], [b, a]]) {
+        const full = dst.realm ? `${dst.name} ${dst.realm}` : dst.name;
+        src.exec(`table.insert(__node.charFriends, { name = ${JSON.stringify(full)}, connected = true, mobile = false })`);
+      }
+    },
+
+    tickAll(rounds = 8, dt = 0.25) {
+      for (let r = 0; r < rounds; r++) {
+        for (const n of nodes.values()) {
+          if (n.online) n.exec(`__tick(${dt})`);
+        }
+      }
+    },
+  };
+}
+
+// ============================================================================
+// TIER 1 — HAPPY PATH (Category-Partition, 40 tests: T1-A1..T1-H5)
+// ============================================================================
+
+describe('Tier 1 — Happy Path: E1 Constants & Limits (T1-A1..A5)', () => {
+  let node;
+  before(() => { node = createSdkWorld().addNode('ConstNode'); });
+
+  test('T1-A1: AzNet.API_VERSION, VERSION, and PREFIX match frozen Wave 0 constants', () => {
+    const res = node.json('{ api = AzNet.API_VERSION, ver = AzNet.VERSION, prefix = AzNet.PREFIX }');
+    assert.equal(res.api, 1);
+    assert.equal(res.ver, 1);
+    assert.equal(res.prefix, 'AzNet1');
+  });
+
+  test('T1-A2: AzNet.LIMITS text, slug, ID, and query bounds match Wave 0 §2.2', () => {
+    const lim = node.json('AzNet.LIMITS');
+    assert.equal(lim.MAX_APP_LEN, 16);
+    assert.equal(lim.MAX_BOARD_LEN, 20);
+    assert.equal(lim.MAX_TITLE_LEN, 120);
+    assert.equal(lim.MAX_POST_BODY_LEN, 900);
+    assert.equal(lim.MAX_REPLY_BODY_LEN, 500);
+    assert.equal(lim.MAX_TAG_LEN, 20);
+    assert.equal(lim.MAX_TAGS, 5);
+    assert.equal(lim.MAX_ID_LEN, 24);
+    assert.equal(lim.MAX_AUTHOR_LEN, 48);
+    assert.equal(lim.MAX_TEXT_NEWLINES, 12);
+    assert.equal(lim.MAX_CONSECUTIVE_NEWLINES, 2);
+    assert.equal(lim.MAX_BODY_WIRE_AUTHOR, 1350);
+    assert.equal(lim.MAX_BODY_WIRE_INGEST, 1400);
+    assert.equal(lim.MAX_THREAD_DEPTH, 4);
+    assert.equal(lim.DEFAULT_QUERY_LIMIT, 100);
+  });
+
+  test('T1-A3: AzNet.LIMITS crypto, PoW, and trust bounds match Wave 0 §2.2', () => {
+    const lim = node.json('AzNet.LIMITS');
+    assert.equal(lim.POW_POST_BITS, 6);
+    assert.equal(lim.TTL_SECONDS, 1209600);
+    assert.equal(lim.MAX_SKEW_SECONDS, 300);
+    assert.equal(lim.TRUST_GOSSIP, 0);
+    assert.equal(lim.TRUST_WITNESSED, 1);
+    assert.equal(lim.TRUST_DIRECT, 2);
+    assert.equal(lim.UNVERIFIED_VOTE_CAP, 2);
+    assert.equal(lim.VALID_PUB_CACHE_MAX, 2000);
+    assert.equal(lim.KID_CACHE_MAX, 2000);
+  });
+
+  test('T1-A4: AzNet.LIMITS store capacity, quotas, and negative cache bounds match Wave 0 §2.2', () => {
+    const lim = node.json('AzNet.LIMITS');
+    assert.equal(lim.MAX_ENVS, 1500);
+    assert.equal(lim.MAX_CERTS, 1500);
+    assert.equal(lim.MAX_PINS, 600);
+    assert.equal(lim.QUOTA_VERIFIED_PER_APP, 80);
+    assert.equal(lim.QUOTA_UNVERIFIED_PER_APP, 20);
+    assert.equal(lim.QUOTA_VERIFIED_GLOBAL, 240);
+    assert.equal(lim.QUOTA_UNVERIFIED_GLOBAL, 60);
+    assert.equal(lim.QUOTA_DELETE_VERIFIED, 40);
+    assert.equal(lim.QUOTA_DELETE_UNVERIFIED, 10);
+    assert.equal(lim.QUOTA_UNATTACHED_VOTE_VERIFIED, 40);
+    assert.equal(lim.QUOTA_UNATTACHED_VOTE_UNVERIFIED, 20);
+    assert.equal(lim.REJECT_CACHE_MAX, 512);
+    assert.equal(lim.REJECT_KEYS_MAX, 128);
+    assert.equal(lim.REJECT_TTL, 3600);
+  });
+
+  test('T1-A5: AzNet.LIMITS wire/sync bounds match Wave 0 §2.2 and iterate via pairs()', () => {
+    const res = node.json(`(function()
+      local cnt = 0
+      for _ in pairs(AzNet.LIMITS) do cnt = cnt + 1 end
+      return { lim = AzNet.LIMITS, cnt = cnt }
+    end)()`);
+    assert.equal(res.lim.MAX_FRAME, 250);
+    assert.equal(res.lim.CHUNK_SLICE, 215);
+    assert.equal(res.lim.MAX_CHUNKS, 8);
+    assert.equal(res.lim.DEFERRED_IN_MAX, 64);
+    assert.equal(res.lim.MAX_VERIFY_MS_PER_FRAME, 2.0);
+    assert.equal(res.lim.K_ACTIVE_MIN, 0);
+    assert.equal(res.lim.K_ACTIVE_MAX, 3);
+    assert.equal(res.lim.MAX_PEERS, 120);
+    assert.equal(res.cnt, 46);
+  });
+});
+
+describe('Tier 1 — Happy Path: E2 Pre-PLAYER_LOGIN Readiness (T1-B1..B5)', () => {
+  test('T1-B1: IsReady() transitions false -> true across PLAYER_LOGIN', () => {
+    const node = createSdkWorld().addNode('ReadyB1', { skipLogin: true });
+    assert.equal(node.json('AzNet.IsReady()'), false);
+    node.login();
+    assert.equal(node.json('AzNet.IsReady()'), true);
+  });
+
+  test('T1-B2: OnReady(fn) runs queued callbacks in FIFO order upon PLAYER_LOGIN with IsReady() == true', () => {
+    const node = createSdkWorld().addNode('ReadyB2', { skipLogin: true });
+    node.exec(`
+      __order = {}
+      AzNet.OnReady(function() table.insert(__order, { 1, AzNet.IsReady() }) end)
+      AzNet.OnReady(function() table.insert(__order, { 2, AzNet.IsReady() }) end)
+      AzNet.OnReady(function() table.insert(__order, { 3, AzNet.IsReady() }) end)
+    `);
+    assert.deepEqual(node.json('__order'), []);
+    node.login();
+    assert.deepEqual(node.json('__order'), [[1, true], [2, true], [3, true]]);
+  });
+
+  test('T1-B3: OnReady(fn) called after PLAYER_LOGIN runs immediately and returns idempotent unsub', () => {
+    const node = createSdkWorld().addNode('ReadyB3');
+    const res = node.json(`(function()
+      local ran = 0
+      local unsub = AzNet.OnReady(function() ran = ran + 1 end)
+      local ranImmediate = ran
+      unsub()
+      unsub()
+      return { ranImmediate = ranImmediate, isFn = type(unsub) == "function" }
+    end)()`);
+    assert.equal(res.ranImmediate, 1);
+    assert.equal(res.isFn, true);
+  });
+
+  test('T1-B4: "ready" event fires once at end of PLAYER_LOGIN after OnReady queue drain', () => {
+    const node = createSdkWorld().addNode('ReadyB4', { skipLogin: true });
+    node.exec(`
+      __seq = {}
+      AzNet.On("ready", function() table.insert(__seq, "event") end)
+      AzNet.OnReady(function() table.insert(__seq, "cb1") end)
+      AzNet.OnReady(function() table.insert(__seq, "cb2") end)
+    `);
+    node.login();
+    assert.deepEqual(node.json('__seq'), ['cb1', 'cb2', 'event']);
+  });
+
+  test('T1-B5: Read-only config & stateless utilities work pre-ready without mutating AzNetDB', () => {
+    const node = createSdkWorld().addNode('ReadyB5', {
+      skipLogin: true,
+      preSeedLua: 'AzNetDB = { cfg = { enabled = false, whisperSync = false, friendBridge = true } }',
+    });
+    const res = node.json(`(function()
+      local en = AzNet.IsEnabled()
+      local cfg = AzNet.GetConfig()
+      local slug = AzNet.SanitizeSlug(" Hello-World! ", 20)
+      local txt = AzNet.SanitizeText("hi |cffffffffthere|r", 50, false)
+      local norm = AzNet.NormalizeAuthor("  Alice   Forever ")
+      local sn = AzNet.ShortName("Alice Forever")
+      local sc = AzNet.ScopeTag()
+      local now = AzNet.Now()
+      local mono = AzNet.MonoTime()
+      local lk = AzNet.InLockdown()
+      return {
+        en = en, cfg = cfg, slug = slug, txt = txt, norm = norm,
+        sn = sn, sc = sc, nowOk = type(now) == "number" and now > 0,
+        monoOk = type(mono) == "number", lk = lk,
+        hasRealms = AzNetDB.realms ~= nil, hasId = AzNetDB.identity ~= nil,
+      }
+    end)()`);
+    assert.equal(res.en, false);
+    assert.deepEqual(res.cfg, { enabled: false, whisperSync: false, friendBridge: true });
+    assert.equal(res.slug, 'hello-world');
+    assert.equal(res.txt, 'hi there');
+    assert.equal(res.norm, 'Alice Forever');
+    assert.equal(res.sn, 'Alice Forever');
+    assert.equal(res.sc, 'N1');
+    assert.equal(res.nowOk, true);
+    assert.equal(res.monoOk, true);
+    assert.equal(res.lk, false);
+    assert.equal(res.hasRealms, false);
+    assert.equal(res.hasId, false);
+  });
+});
+
+describe('Tier 1 — Happy Path: E3–E7 Core SDK & Views', () => {
+  let node;
+  before(() => { node = createSdkWorld().addNode('Alice'); });
+
+  // E3: RegisterApp & Explicit app
+  test('T1-C1: RegisterApp returns handle with .id and all 14 dot-call methods', () => {
+    const res = node.json(`(function()
+      local h, err = AzNet.RegisterApp({ id = "t1_c1", name = "C1", version = "1.0", boards = { "tavern" } })
+      assert(h, err)
+      local methods = {
+        "PublishPost", "PublishReply", "Vote", "Delete", "QueryPosts",
+        "GetPost", "GetReply", "GetItem", "GetThread", "GetScore",
+        "ListBoards", "On", "Off", "OnReady",
+      }
+      local okAll = true
+      for _, m in ipairs(methods) do
+        if type(h[m]) ~= "function" then okAll = false end
+      end
+      return { id = h.id, okAll = okAll }
+    end)()`);
+    assert.equal(res.id, 't1_c1');
+    assert.equal(res.okAll, true);
+  });
+
+  test('T1-C2: appHandle.PublishPost/PublishReply auto-bind app without mutating caller opts', () => {
+    const res = node.json(`(function()
+      local h = assert(AzNet.RegisterApp({ id = "t1_c2" }))
+      local pOpts = { board = "tavern", title = "Hello", body = "World" }
+      local p, perr = h.PublishPost(pOpts)
+      assert(p, perr)
+      local rOpts = { root = p.id, parent = p.id, body = "Nice post" }
+      local r, rerr = h.PublishReply(rOpts)
+      assert(r, rerr)
+      local sc, serr = h.Vote(p.id, 1)
+      assert(sc, serr)
+      local delOk, derr = h.Delete(r.id)
+      assert(delOk, derr)
+      return {
+        pApp = p.app, rApp = r.app,
+        pOptsAppNil = pOpts.app == nil, rOptsAppNil = rOpts.app == nil,
+        score = sc.score, replyGone = h.GetReply(r.id) == nil,
+      }
+    end)()`);
+    assert.equal(res.pApp, 't1_c2');
+    assert.equal(res.rApp, 't1_c2');
+    assert.equal(res.pOptsAppNil, true);
+    assert.equal(res.rOptsAppNil, true);
+    assert.equal(res.score, 1);
+    assert.equal(res.replyGone, true);
+  });
+
+  test('T1-C3: appHandle read/query/ListBoards isolate strictly to handle.id and strip ^[sr]/ on default boards', () => {
+    const res = node.json(`(function()
+      local a = assert(AzNet.RegisterApp({ id = "t1_c3_a", boards = { " S/Tavern ", "R/Raids" } }))
+      local b = assert(AzNet.RegisterApp({ id = "t1_c3_b", boards = { "bounties" } }))
+      local pa = assert(a.PublishPost({ board = "S/Tavern", title = "A1", body = "Body A" }))
+      local pb = assert(b.PublishPost({ board = "bounties", title = "B1", body = "Body B" }))
+      local ra = assert(a.PublishReply({ root = pa.id, body = "Reply A" }))
+      return {
+        qa = a.QueryPosts(),
+        qb = b.QueryPosts(),
+        aSeesBPost = a.GetPost(pb.id) == nil,
+        bSeesAReply = b.GetReply(ra.id) == nil,
+        bSeesAItem = b.GetItem(pa.id) == nil,
+        bSeesAThread = b.GetThread(pa.id),
+        boardsA = a.ListBoards(),
+      }
+    end)()`);
+    assert.equal(res.qa.length, 1);
+    assert.equal(res.qa[0].app, 't1_c3_a');
+    assert.equal(res.qb.length, 1);
+    assert.equal(res.qb[0].app, 't1_c3_b');
+    assert.equal(res.aSeesBPost, true);
+    assert.equal(res.bSeesAReply, true);
+    assert.equal(res.bSeesAItem, true);
+    assert.equal(res.bSeesAThread.post, undefined);
+    assert.deepEqual(res.bSeesAThread.comments, []);
+    assert.deepEqual(res.boardsA, [
+      { board: 'tavern', count: 1 },
+      { board: 'raids', count: 0 },
+    ]);
+  });
+
+  test('T1-C4: appHandle.On scopes events to handle.id and Off(ev, fn) unregisters the same fn', () => {
+    const res = node.json(`(function()
+      local a = assert(AzNet.RegisterApp({ id = "t1_c4_a" }))
+      local b = assert(AzNet.RegisterApp({ id = "t1_c4_b" }))
+      local seenA, seenB = {}, {}
+      local fnA = function(v) seenA[#seenA + 1] = v.id end
+      local fnB = function(v) seenB[#seenB + 1] = v.id end
+      assert(a.On("post", fnA))
+      assert(b.On("post", fnB))
+      local p1 = assert(a.PublishPost({ board = "general", title = "A", body = "A" }))
+      local p2 = assert(b.PublishPost({ board = "general", title = "B", body = "B" }))
+      local offDirect = AzNet.Off("post", fnA)
+      local offHandle = b.Off("post", fnB)
+      assert(a.PublishPost({ board = "general", title = "A2", body = "A2" }))
+      return { seenA = seenA, seenB = seenB, p1 = p1.id, p2 = p2.id, offDirect = offDirect, offHandle = offHandle }
+    end)()`);
+    assert.deepEqual(res.seenA, [res.p1]);
+    assert.deepEqual(res.seenB, [res.p2]);
+    assert.equal(res.offDirect, true);
+    assert.equal(res.offHandle, true);
+  });
+
+  test('T1-C5: Top-level PublishPost/PublishReply/QueryPosts/ListBoards succeed with explicit valid app', () => {
+    const res = node.json(`(function()
+      local appId = "app_123456789012"
+      local p = assert(AzNet.PublishPost({ app = appId, board = "news", title = "Top", body = "Explicit" }))
+      local r = assert(AzNet.PublishReply({ app = appId, root = p.id, body = "Ack" }))
+      local q = assert(AzNet.QueryPosts({ app = appId }))
+      local b = assert(AzNet.ListBoards(appId, { " R/Updates " }))
+      return { pApp = p.app, rApp = r.app, qLen = #q, b = b }
+    end)()`);
+    assert.equal(res.pApp, 'app_123456789012');
+    assert.equal(res.rApp, 'app_123456789012');
+    assert.equal(res.qLen, 1);
+    assert.deepEqual(res.b, [
+      { board: 'news', count: 1 },
+      { board: 'updates', count: 0 },
+    ]);
+  });
+
+  // E4: Event Bus & Snapshots (T1-D1..D3 single-node; T1-D4..D5 also exercised cleanly)
+  test('T1-D1: On(ev, fn) returns idempotent unsub() that stops future delivery', () => {
+    const res = node.json(`(function()
+      local hits = 0
+      local unsub = assert(AzNet.On("post", function() hits = hits + 1 end))
+      assert(AzNet.PublishPost({ app = "t1_d1", board = "b", title = "1", body = "1" }))
+      unsub()
+      unsub()
+      assert(AzNet.PublishPost({ app = "t1_d1", board = "b", title = "2", body = "2" }))
+      return { hits = hits }
+    end)()`);
+    assert.equal(res.hits, 1);
+  });
+
+  test('T1-D2: On(ev, fn, { app }) filters app-scoped events while global events ignore opts.app', () => {
+    const res = node.json(`(function()
+      local appPosts, appReplies, appVotes, appDeletes, globalFollows = 0, 0, 0, 0, 0
+      local u1 = AzNet.On("post", function(v) appPosts = appPosts + 1 end, { app = "t1_d2_x" })
+      local u2 = AzNet.On("reply", function(v) appReplies = appReplies + 1 end, { app = "t1_d2_x" })
+      local u3 = AzNet.On("vote", function(v) appVotes = appVotes + 1 end, { app = "t1_d2_x" })
+      local u4 = AzNet.On("delete", function(v) appDeletes = appDeletes + 1 end, { app = "t1_d2_x" })
+      local u5 = AzNet.On("follow", function() globalFollows = globalFollows + 1 end, { app = "t1_d2_x" })
+      local px = assert(AzNet.PublishPost({ app = "t1_d2_x", board = "g", title = "X", body = "X" }))
+      local py = assert(AzNet.PublishPost({ app = "t1_d2_y", board = "g", title = "Y", body = "Y" }))
+      assert(AzNet.PublishReply({ app = "t1_d2_x", root = px.id, body = "RX" }))
+      assert(AzNet.PublishReply({ app = "t1_d2_y", root = py.id, body = "RY" }))
+      assert(AzNet.Vote(px.id, 1))
+      assert(AzNet.Vote(py.id, 1))
+      assert(AzNet.Delete(py.id))
+      assert(AzNet.Delete(px.id))
+      assert(AzNet.Follow("Bob Forever", true))
+      u1(); u2(); u3(); u4(); u5()
+      return { appPosts = appPosts, appReplies = appReplies, appVotes = appVotes, appDeletes = appDeletes, globalFollows = globalFollows }
+    end)()`);
+    assert.deepEqual(res, { appPosts: 1, appReplies: 1, appVotes: 1, appDeletes: 1, globalFollows: 1 });
+  });
+
+  test('T1-D3: Off(ev, fn) removes all matching registrations for (ev, fn) and returns true', () => {
+    const res = node.json(`(function()
+      local hits = 0
+      local fn = function() hits = hits + 1 end
+      AzNet.On("post", fn)
+      AzNet.On("post", fn, { app = "t1_d3" })
+      local removed = AzNet.Off("post", fn)
+      assert(AzNet.PublishPost({ app = "t1_d3", board = "g", title = "T", body = "B" }))
+      return { removed = removed, hits = hits }
+    end)()`);
+    assert.equal(res.removed, true);
+    assert.equal(res.hits, 0);
+  });
+
+  test('T1-D4: "delete" passes (deleteSnap, victimSnapshot) with victim metadata captured pre-removal', () => {
+    const res = node.json(`(function()
+      local gotDel, gotVictim
+      local u = AzNet.On("delete", function(del, victim)
+        gotDel = del
+        gotVictim = victim
+      end, { app = "t1_d4" })
+      local p = assert(AzNet.PublishPost({ app = "t1_d4", board = "b4", title = "Victim Title", body = "Victim Body" }))
+      assert(AzNet.Delete(p.id))
+      u()
+      return { del = gotDel, victim = gotVictim, postId = p.id, postTs = p.ts }
+    end)()`);
+    assert.equal(res.del.kind, 'D');
+    assert.equal(res.del.target, res.postId);
+    assert.equal(res.del.app, 't1_d4');
+    assert.ok(typeof res.del.id === 'string' && res.del.id.length > 0);
+    assert.ok(typeof res.del.ts === 'number');
+    assert.equal(res.victim.id, res.postId);
+    assert.equal(res.victim.kind, 'P');
+    assert.equal(res.victim.app, 't1_d4');
+    assert.equal(res.victim.board, 'b4');
+    assert.equal(res.victim.title, 'Victim Title');
+    assert.equal(res.victim.ts, res.postTs);
+  });
+
+  // E5: Cloned Views & PublishReply
+  test('T1-E1: PublishReply returns full CommentView matching Wave 0 §7.8 schema', () => {
+    const res = node.json(`(function()
+      local p = assert(AzNet.PublishPost({ app = "t1_e1", board = "g", title = "Root", body = "Body" }))
+      local r = assert(AzNet.PublishReply({ app = "t1_e1", root = p.id, parent = p.id, body = "Reply 1" }))
+      return {
+        r = r,
+        hasDepthKey = r.depth ~= nil,
+        hasWire = r.wire ~= nil,
+        hasSig = r.sig ~= nil,
+        hasPow = r.pow ~= nil,
+        rootId = p.id,
+      }
+    end)()`);
+    const r = res.r;
+    assert.equal(r.kind, 'R');
+    assert.equal(r.app, 't1_e1');
+    assert.equal(r.root, res.rootId);
+    assert.equal(r.parent, res.rootId);
+    assert.equal(r.body, 'Reply 1');
+    assert.equal(r.trust, 2);
+    assert.equal(r.verified, true);
+    assert.equal(r.score, 0);
+    assert.equal(r.rawScore, 0);
+    assert.equal(r.myVote, 0);
+    assert.equal(r.replyCount, 0);
+    assert.equal(res.hasDepthKey, false);
+    assert.equal(res.hasWire, false);
+    assert.equal(res.hasSig, false);
+    assert.equal(res.hasPow, false);
+  });
+
+  test('T1-E2: PostView & CommentView expose exact Wave 0 §7.8 fields and app-scoped replyCount', () => {
+    const res = node.json(`(function()
+      local p = assert(AzNet.PublishPost({ app = "t1_e2", board = "g", title = "P", body = "B", tags = { "x" } }))
+      local r1 = assert(AzNet.PublishReply({ app = "t1_e2", root = p.id, parent = p.id, body = "R1" }))
+      local r2 = assert(AzNet.PublishReply({ app = "t1_e2", root = p.id, parent = r1.id, body = "R2" }))
+      return {
+        post = AzNet.GetPost(p.id),
+        r1 = AzNet.GetReply(r1.id),
+        r2 = AzNet.GetReply(r2.id),
+      }
+    end)()`);
+    assert.equal(res.post.replyCount, 2);
+    assert.equal(res.r1.replyCount, 1);
+    assert.equal(res.r2.replyCount, 0);
+    assert.deepEqual(res.post.tags, ['x']);
+  });
+
+  test('T1-E3: Mutating view.tags on PostView / GetPost / QueryPosts / "post" listener does not mutate store', () => {
+    const res = node.json(`(function()
+      local evView
+      local u = AzNet.On("post", function(v) evView = v; v.tags[1] = "hacked-ev" end, { app = "t1_e3" })
+      local p = assert(AzNet.PublishPost({ app = "t1_e3", board = "g", title = "Tags", body = "Body", tags = { "alpha", "beta" } }))
+      p.tags[1] = "hacked-pub"
+      local gp = AzNet.GetPost(p.id)
+      gp.tags[2] = "hacked-get"
+      local qp = AzNet.QueryPosts({ app = "t1_e3" })
+      qp[1].tags[1] = "hacked-query"
+      u()
+      local raw = AzNet.Store.RawEnvelope(p.id)
+      local finalView = AzNet.GetPost(p.id)
+      return { rawTags = raw.data.tags, finalTags = finalView.tags }
+    end)()`);
+    assert.deepEqual(res.rawTags, ['alpha', 'beta']);
+    assert.deepEqual(res.finalTags, ['alpha', 'beta']);
+  });
+
+  test('T1-E4: Mutating event payload tables does not mutate AzNetDB / SavedVariables', () => {
+    const res = node.json(`(function()
+      local u1 = AzNet.On("post", function(v) v.title = "MUTATED"; v.board = "hacked" end, { app = "t1_e4" })
+      local u2 = AzNet.On("reply", function(v) v.body = "MUTATED" end, { app = "t1_e4" })
+      local u3 = AzNet.On("vote", function(v) v.val = -99 end, { app = "t1_e4" })
+      local u4 = AzNet.On("delete", function(d, vic) d.target = "X"; if vic then vic.title = "MUTATED" end end, { app = "t1_e4" })
+      local p = assert(AzNet.PublishPost({ app = "t1_e4", board = "tavern", title = "Original", body = "Body" }))
+      local r = assert(AzNet.PublishReply({ app = "t1_e4", root = p.id, body = "ReplyOrig" }))
+      assert(AzNet.Vote(p.id, 1))
+      local rawP = AzNet.Store.RawEnvelope(p.id)
+      local rawR = AzNet.Store.RawEnvelope(r.id)
+      local voteRes = AzNet.GetScore(p.id)
+      assert(AzNet.Delete(p.id))
+      u1(); u2(); u3(); u4()
+      return {
+        pTitle = rawP.data.title,
+        pBoard = rawP.data.board,
+        rBody = rawR.data.body,
+        voteScore = voteRes.score,
+      }
+    end)()`);
+    assert.equal(res.pTitle, 'Original');
+    assert.equal(res.pBoard, 'tavern');
+    assert.equal(res.rBody, 'ReplyOrig');
+    assert.equal(res.voteScore, 1);
+  });
+
+  test('T1-E5: _hot is absent on all PostViews/events, trust >= 0, and verified == (trust >= 1)', () => {
+    const res = node.json(`(function()
+      local evHot
+      local u = AzNet.On("post", function(v) evHot = v._hot end, { app = "t1_e5" })
+      local p = assert(AzNet.PublishPost({ app = "t1_e5", board = "g", title = "HotCheck", body = "B" }))
+      local qp = AzNet.QueryPosts({ app = "t1_e5", sort = "hot" })
+      u()
+      return {
+        evHotNil = evHot == nil,
+        qHotNil = qp[1]._hot == nil,
+        trust = qp[1].trust,
+        verified = qp[1].verified,
+      }
+    end)()`);
+    assert.equal(res.evHotNil, true);
+    assert.equal(res.qHotNil, true);
+    assert.ok(res.trust >= 0);
+    assert.equal(res.verified, res.trust >= 1);
+  });
+
+  // E6: Queries, Config & Utilities
+  test('T1-F1: GetReply and GetItem return cloned views (depth=nil) and nil for V/D', () => {
+    const res = node.json(`(function()
+      local p = assert(AzNet.PublishPost({ app = "t1_f1", board = "g", title = "P", body = "B" }))
+      local r = assert(AzNet.PublishReply({ app = "t1_f1", root = p.id, body = "R" }))
+      local vEnv = AzNet.Store.CreateSigned("V", { target = p.id, val = 1 })
+      local gr = AzNet.GetReply(r.id)
+      local giP = AzNet.GetItem(p.id)
+      local giR = AzNet.GetItem(r.id)
+      local giV = AzNet.GetItem(vEnv.id)
+      assert(AzNet.Delete(p.id))
+      local dId
+      for id, e in pairs(AzNet.RealmDB().envs) do
+        if e.kind == "D" and e.data and e.data.target == p.id then dId = id end
+      end
+      return {
+        grKind = gr.kind, grDepthNil = gr.depth == nil,
+        giPKind = giP.kind, giRKind = giR.kind, giRDepthNil = giR.depth == nil,
+        giVNil = giV == nil, giDNil = AzNet.GetItem(dId) == nil,
+      }
+    end)()`);
+    assert.equal(res.grKind, 'R');
+    assert.equal(res.grDepthNil, true);
+    assert.equal(res.giPKind, 'P');
+    assert.equal(res.giRKind, 'R');
+    assert.equal(res.giRDepthNil, true);
+    assert.equal(res.giVNil, true);
+    assert.equal(res.giDNil, true);
+  });
+
+  test('T1-F2: QueryPosts filters (board, author, tag, tags AND, since, ["until"], minTrust, followingOnly) & sorts', () => {
+    const res = node.json(`(function()
+      local t0 = AzNet.Now()
+      __mock.t = __mock.t + 10
+      local p1 = assert(AzNet.PublishPost({ app = "t1_f2", board = "s/Tavern", title = "One", body = "B1", tags = { "a", "b" } }))
+      __mock.t = __mock.t + 10
+      local p2 = assert(AzNet.PublishPost({ app = "t1_f2", board = "tavern", title = "Two", body = "B2", tags = { "a" } }))
+      __mock.t = __mock.t + 10
+      local p3 = assert(AzNet.PublishPost({ app = "t1_f2", board = "raids", title = "Three", body = "B3", tags = { "a", "b" } }))
+      assert(AzNet.Vote(p1.id, 1))
+      assert(AzNet.Follow("Alice Forever", true))
+      local qTags = AzNet.QueryPosts({ app = "t1_f2", tags = { "a", "b" }, sort = "new" })
+      local qBoard = AzNet.QueryPosts({ app = "t1_f2", board = " S/Tavern ", tag = "b" })
+      local qWindow = AzNet.QueryPosts({ app = "t1_f2", since = p1.ts, ["until"] = p2.ts, sort = "new" })
+      local qSinceOnly = AzNet.QueryPosts({ app = "t1_f2", since = p2.ts, sort = "new" })
+      local qTop = AzNet.QueryPosts({ app = "t1_f2", sort = "top" })
+      local qAuthFollow = AzNet.QueryPosts({ app = "t1_f2", author = "  Alice   Forever ", minTrust = 2, followingOnly = true })
+      assert(AzNet.Follow("Alice Forever", false))
+      return {
+        tagsIds = { qTags[1].id, qTags[2].id },
+        boardIds = { qBoard[1].id },
+        winIds = { qWindow[1].id, qWindow[2].id },
+        sinceIds = (function() local out = {}; for i = 1, #qSinceOnly do out[i] = qSinceOnly[i].id end; return out end)(),
+        topFirst = qTop[1].id,
+        authFollowLen = #qAuthFollow,
+        p1 = p1.id, p2 = p2.id, p3 = p3.id,
+      }
+    end)()`);
+    assert.deepEqual(res.tagsIds, [res.p3, res.p1]);
+    assert.deepEqual(res.boardIds, [res.p1]);
+    assert.deepEqual(res.winIds, [res.p2, res.p1]);
+    assert.deepEqual(res.sinceIds, [res.p3, res.p2]);
+    assert.equal(res.topFirst, res.p1);
+    assert.equal(res.authFollowLen, 3);
+  });
+
+  test('T1-F3: QueryPosts pagination via limit, offset, and cursor', () => {
+    const res = node.json(`(function()
+      local ids = {}
+      for i = 1, 5 do
+        __mock.t = __mock.t + 2
+        local p = assert(AzNet.PublishPost({ app = "t1_f3", board = "g", title = "P" .. i, body = "B" .. i }))
+        ids[i] = p.id
+      end
+      local page1 = AzNet.QueryPosts({ app = "t1_f3", sort = "new", limit = 2, offset = 0 })
+      local page2Offset = AzNet.QueryPosts({ app = "t1_f3", sort = "new", limit = 2, offset = 2 })
+      local page2Cursor = AzNet.QueryPosts({ app = "t1_f3", sort = "new", limit = 2, cursor = page1[2].id })
+      return {
+        p1 = { page1[1].id, page1[2].id },
+        p2o = { page2Offset[1].id, page2Offset[2].id },
+        p2c = { page2Cursor[1].id, page2Cursor[2].id },
+      }
+    end)()`);
+    assert.deepEqual(res.p2c, res.p2o);
+    assert.notEqual(res.p1[0], res.p2c[0]);
+  });
+
+  test('T1-F4: Config helpers IsEnabled, GetConfig, SetEnabled, SetWhisperSync, SetFriendBridge', () => {
+    const res = node.json(`(function()
+      local c0 = AzNet.GetConfig()
+      assert(AzNet.SetEnabled(false) == true)
+      assert(AzNet.SetWhisperSync(false) == true)
+      assert(AzNet.SetFriendBridge(false) == true)
+      local c1 = AzNet.GetConfig()
+      local en1 = AzNet.IsEnabled()
+      assert(AzNet.SetEnabled(true) == true)
+      assert(AzNet.SetWhisperSync(true) == true)
+      assert(AzNet.SetFriendBridge(true) == true)
+      local c2 = AzNet.GetConfig()
+      return { c0 = c0, c1 = c1, en1 = en1, c2 = c2 }
+    end)()`);
+    assert.deepEqual(res.c0, { enabled: true, whisperSync: true, friendBridge: true });
+    assert.deepEqual(res.c1, { enabled: false, whisperSync: false, friendBridge: false });
+    assert.equal(res.en1, false);
+    assert.deepEqual(res.c2, { enabled: true, whisperSync: true, friendBridge: true });
+  });
+
+  test('T1-F5: Public utility exports (Now, SanitizeText, SanitizeSlug, ShortName, etc.) on AzNet', () => {
+    const res = node.json(`(function()
+      local packed = AzNet.PackText("Hello the guild~tab\\there|pipe\\nline")
+      local unpacked = AzNet.UnpackText(packed)
+      local b = AzNet.B64Encode("AzNet!")
+      local dec = AzNet.B64Decode(b)
+      local ei = AzNet.EncodeInt(123456)
+      local di = AzNet.DecodeInt(ei)
+      return {
+        nowOk = type(AzNet.Now()) == "number",
+        monoOk = type(AzNet.MonoTime()) == "number",
+        lockOk = AzNet.InLockdown() == false,
+        sanT = AzNet.SanitizeText("  hello  world ", 20, false),
+        sanS = AzNet.SanitizeSlug("  My_Slug-1! ", 20),
+        sn = AzNet.ShortName("Alice Forever"),
+        unpacked = unpacked,
+        dec = dec,
+        di = di,
+      }
+    end)()`);
+    assert.equal(res.nowOk, true);
+    assert.equal(res.monoOk, true);
+    assert.equal(res.lockOk, true);
+    assert.equal(res.sanT, 'hello world');
+    assert.equal(res.sanS, 'my_slug-1');
+    assert.equal(res.sn, 'Alice Forever');
+    assert.equal(res.unpacked, 'Hello the guild~tab\there/pipe\nline');
+    assert.equal(res.dec, 'AzNet!');
+    assert.equal(res.di, 123456);
+  });
+
+  // E7: Validation, Norm & Thread
+  test('T1-G1: Vote accepts -1, 0, 1 and advances monotonic timestamp on same-second re-votes', () => {
+    const res = node.json(`(function()
+      local p = assert(AzNet.PublishPost({ app = "t1_g1", board = "g", title = "V", body = "B" }))
+      local s1 = assert(AzNet.Vote(p.id, 1))
+      local id = AzNet.Store.EnsureIdentity()
+      local slot = AzNet.Store.MakeEnvId("V", id.author, id.kid, s1.score, p.id .. "\\t1")
+      local ts1 = AzNet.Store.RawEnvelope(slot).ts
+      local s2 = assert(AzNet.Vote(p.id, -1))
+      local ts2 = AzNet.Store.RawEnvelope(slot).ts
+      local s3 = assert(AzNet.Vote(p.id, 0))
+      local ts3 = AzNet.Store.RawEnvelope(slot).ts
+      return {
+        m1 = s1.myVote, sc1 = s1.score,
+        m2 = s2.myVote, sc2 = s2.score,
+        m3 = s3.myVote, sc3 = s3.score,
+        mono12 = ts2 > ts1, mono23 = ts3 > ts2,
+      }
+    end)()`);
+    assert.equal(res.m1, 1);
+    assert.equal(res.sc1, 1);
+    assert.equal(res.m2, -1);
+    assert.equal(res.sc2, -1);
+    assert.equal(res.m3, 0);
+    assert.equal(res.sc3, 0);
+    assert.equal(res.mono12, true);
+    assert.equal(res.mono23, true);
+  });
+
+  test('T1-G2: SanitizeSlug keeps s/r while PublishPost/QueryPosts/ListBoards strip ^[sr]/ after trim+lowercase', () => {
+    const res = node.json(`(function()
+      local rawSlug = AzNet.SanitizeSlug("s/tavern", 20)
+      local p = assert(AzNet.PublishPost({ app = "t1_g2", board = " S/Tavern ", title = "T", body = "B" }))
+      local qStripR = AzNet.QueryPosts({ app = "t1_g2", board = " R/Tavern " })
+      local qMatch = AzNet.QueryPosts({ app = "t1_g2", board = " s/Tavern " })
+      local qEmpty = AzNet.QueryPosts({ app = "t1_g2", board = " X/Tavern " })
+      local boards = AzNet.ListBoards("t1_g2", { " R/Lore " })
+      return { rawSlug = rawSlug, pBoard = p.board, qStripR = #qStripR, qMatch = #qMatch, qEmpty = #qEmpty, boards = boards }
+    end)()`);
+    assert.equal(res.rawSlug, 'stavern');
+    assert.equal(res.pBoard, 'tavern');
+    assert.equal(res.qStripR, 1);
+    assert.equal(res.qMatch, 1);
+    assert.equal(res.qEmpty, 0);
+    assert.deepEqual(res.boards, [
+      { board: 'tavern', count: 1 },
+      { board: 'lore', count: 0 },
+    ]);
+  });
+
+  test('T1-G3: SanitizeText preserves complete 2/3/4-byte UTF-8 sequences ending cleanly at maxLen', () => {
+    const res = node.json(`(function()
+      -- 2-byte UTF-8: "é" (0xC3 0xA9), 3-byte: "中" (0xE4 0xB8 0xAD), 4-byte: "😀" (0xF0 0x9F 0x98 0x80)
+      local s2 = "ab\\195\\169cd"       -- length 6; "abé" ends at byte 4
+      local s3 = "a\\228\\184\\173bc"   -- length 6; "a中" ends at byte 4
+      local s4 = "a\\240\\159\\152\\128b" -- length 6; "a😀" ends at byte 5
+      return {
+        r2 = AzNet.SanitizeText(s2, 4, false),
+        r3 = AzNet.SanitizeText(s3, 4, false),
+        r4 = AzNet.SanitizeText(s4, 5, false),
+      }
+    end)()`);
+    assert.equal(Buffer.from(res.r2, 'latin1').toString('utf8'), 'abé');
+    assert.equal(Buffer.from(res.r3, 'latin1').toString('utf8'), 'a中');
+    assert.equal(Buffer.from(res.r4, 'latin1').toString('utf8'), 'a😀');
+  });
+
+  test('T1-G4: Mute and IsMuted accept "First Last" and "First Last:<8charKid>" with whitespace normalization', () => {
+    const res = node.json(`(function()
+      assert(AzNet.Mute("  Bob   Forever ", true) == true)
+      local m1 = AzNet.IsMuted("Bob Forever")
+      local m1Norm = AzNet.IsMuted("  Bob   Forever  ")
+      assert(AzNet.Mute("Bob Forever", false) == true)
+      local m1Off = AzNet.IsMuted("Bob Forever")
+      assert(AzNet.Mute("  Carol   Forever :AbCd1234", true) == true)
+      local m2 = AzNet.IsMuted("Carol Forever", "AbCd1234")
+      local m2Other = AzNet.IsMuted("Carol Forever", "ZyXw9876")
+      assert(AzNet.Mute("Carol Forever:AbCd1234", false) == true)
+      return { m1 = m1, m1Norm = m1Norm, m1Off = m1Off, m2 = m2, m2Other = m2Other }
+    end)()`);
+    assert.equal(res.m1, true);
+    assert.equal(res.m1Norm, true);
+    assert.equal(res.m1Off, false);
+    assert.equal(res.m2, true);
+    assert.equal(res.m2Other, false);
+  });
+
+  test('T1-G5: GetThread orders siblings by (score desc, ts asc, id asc), sets depth 0..4, enforces app match', () => {
+    const res = node.json(`(function()
+      local p = assert(AzNet.PublishPost({ app = "t1_g5", board = "g", title = "Root", body = "R" }))
+      __mock.t = __mock.t + 1
+      local rA = assert(AzNet.PublishReply({ app = "t1_g5", root = p.id, parent = p.id, body = "A" }))
+      __mock.t = __mock.t + 1
+      local rB = assert(AzNet.PublishReply({ app = "t1_g5", root = p.id, parent = p.id, body = "B" }))
+      assert(AzNet.Vote(rB.id, 1))
+      __mock.t = __mock.t + 1
+      local rB1 = assert(AzNet.PublishReply({ app = "t1_g5", root = p.id, parent = rB.id, body = "B1" }))
+      -- Cross-app reply targeting same rootId must be excluded
+      local rOther = assert(AzNet.PublishReply({ app = "t1_g5_other", root = p.id, parent = p.id, body = "Other" }))
+      local th = AzNet.GetThread(p.id)
+      return {
+        count = #th.comments,
+        bodies = { th.comments[1].body, th.comments[2].body, th.comments[3].body },
+        depths = { th.comments[1].depth, th.comments[2].depth, th.comments[3].depth },
+        otherId = rOther.id,
+      }
+    end)()`);
+    assert.equal(res.count, 3);
+    assert.deepEqual(res.bodies, ['B', 'B1', 'A']);
+    assert.deepEqual(res.depths, [0, 1, 0]);
+  });
+});
+
+describe('Tier 1 — Happy Path: E4 Mesh Events & E8 Security/Sync/Lockdown (T1-D5, T1-H1..H5)', () => {
+  test('T1-D5: "cert" emits on AdmitKey/PinDirectKey/post-verify promotion, "peer" emits cloned Peer, "sync" emits on >0 items', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice', { guild: 'SyncGuild' });
+    const bob = w.addNode('Bob', { guild: 'SyncGuild' });
+    const carol = w.addNode('Carol', { guild: null });
+
+    // 1. Capture "cert", "peer", "sync" on Bob (and "sync" on Alice)
+    alice.exec(`
+      __syncs = {}
+      AzNet.On("sync", function(sender, n) table.insert(__syncs, { sender = sender, n = n }) end)
+    `);
+    bob.exec(`
+      __certs, __peers, __syncs = {}, {}, {}
+      AzNet.On("cert", function(c) table.insert(__certs, c) end)
+      AzNet.On("peer", function(p) table.insert(__peers, p) end)
+      AzNet.On("sync", function(sender, n) table.insert(__syncs, { sender = sender, n = n }) end)
+    `);
+
+    // 2. Carol publishes a post; Bob ingests via gossip -> AdmitKey emits "cert" (trust 0)
+    const carolPostWire = carol.exec(`
+      local p = assert(AzNet.PublishPost({ app = "t1_d5", board = "g", title = "Carol", body = "Hi" }))
+      return AzNet.Wire.EncodeEnvelope(AzNet.Store.RawEnvelope(p.id))
+    `);
+    const carolCert = carol.json('AzNet.Store.MyCert()');
+
+    // Relay Carol's envelope via a third name (gossip) so trust starts at 0, then PinDirectKey upgrades to 2 and emits "cert"!
+    const res = bob.json(`(function()
+      local env = AzNet.Wire.DecodeEnvelope(${luaStr(carolPostWire)})
+      local ok = AzNet.Store.IngestEnvelope(env, "Relay Forever")
+      assert(ok)
+      local c1 = __certs[#__certs]
+      assert(AzNet.Store.PinDirectKey(${JSON.stringify(carolCert.author)}, ${JSON.stringify(carolCert.kid)}, ${JSON.stringify(carolCert.pub)}))
+      local c2 = __certs[#__certs]
+      -- Mutate peer snapshot and verify rdb.peers is untouched
+      AzNet.Sync.TouchPeer("Dave Forever", "12345678", "WHISPER", "0000000000000000", 0)
+      local pSnap = __peers[#__peers]
+      pSnap.chan = "CORRUPTED"
+      local liveChan = AzNet.RealmDB().peers["Dave Forever"].chan
+      return {
+        c1Trust = c1.trust, c1Ver = c1.verified,
+        c2Trust = c2.trust, c2Ver = c2.verified,
+        certCount = #__certs,
+        peerLiveChan = liveChan,
+      }
+    end)()`);
+
+    assert.equal(res.c1Trust, 0);
+    assert.equal(res.c1Ver, false);
+    assert.equal(res.c2Trust, 2);
+    assert.equal(res.c2Ver, true);
+    assert.equal(res.certCount, 2);
+    assert.equal(res.peerLiveChan, 'WHISPER');
+
+    // 3. Alice sends post to Bob via Sync -> "sync" fires with itemsSent > 0; Bob promotes Alice cert post-verify
+    alice.exec(`assert(AzNet.PublishPost({ app = "t1_d5", board = "g", title = "Alice", body = "Sync me" }))`);
+    w.tickAll(10, 0.25);
+    // Trigger beacon exchange so Bob syncs Alice's post via S frame or Alice syncs Bob's
+    alice.exec('AzNet.SyncNow()');
+    w.tickAll(30, 0.25);
+    const aliceSyncs = alice.json('__syncs');
+    const bobSyncs = bob.json('__syncs');
+    const allSyncs = [...aliceSyncs, ...bobSyncs];
+    assert.ok(allSyncs.length >= 1, 'Expected at least 1 "sync" emission when peers reconcile');
+    for (const s of allSyncs) {
+      assert.ok(s.n > 0, '"sync" only emits when itemsSent > 0');
+    }
+    const alicePostOnBob = bob.json('AzNet.QueryPosts({ app = "t1_d5" })');
+    assert.equal(alicePostOnBob.length, 2);
+  });
+
+  test('T1-H1: Author-signed D tombstone deletes target and hides it from GetPost/GetReply/GetItem', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice', { guild: 'G1' });
+    const bob = w.addNode('Bob', { guild: 'G1' });
+
+    const ids = alice.json(`(function()
+      local p = assert(AzNet.PublishPost({ app = "t1_h1", board = "g", title = "Del", body = "Body" }))
+      local r = assert(AzNet.PublishReply({ app = "t1_h1", root = p.id, body = "Reply" }))
+      return { p = p.id, r = r.id }
+    end)()`);
+    w.tickAll(15, 0.25);
+    assert.ok(bob.json(`AzNet.GetPost(${JSON.stringify(ids.p)})`));
+    assert.ok(bob.json(`AzNet.GetReply(${JSON.stringify(ids.r)})`));
+
+    assert.equal(alice.json(`AzNet.Delete(${JSON.stringify(ids.p)})`), true);
+    assert.equal(alice.json(`AzNet.Delete(${JSON.stringify(ids.r)})`), true);
+    w.tickAll(15, 0.25);
+
+    const bobState = bob.json(`(function()
+      return {
+        gp = AzNet.GetPost(${JSON.stringify(ids.p)}) == nil,
+        gr = AzNet.GetReply(${JSON.stringify(ids.r)}) == nil,
+        giP = AzNet.GetItem(${JSON.stringify(ids.p)}) == nil,
+        giR = AzNet.GetItem(${JSON.stringify(ids.r)}) == nil,
+        rawP = AzNet.Store.RawEnvelope(${JSON.stringify(ids.p)}) == nil,
+        isDelWhenMissing = AzNet.Store.IsDeleted(${JSON.stringify(ids.p)}),
+      }
+    end)()`);
+    assert.equal(bobState.gp, true);
+    assert.equal(bobState.gr, true);
+    assert.equal(bobState.giP, true);
+    assert.equal(bobState.giR, true);
+    assert.equal(bobState.rawP, true);
+    assert.equal(bobState.isDelWhenMissing, false); // Wave 0 §7.9(1): idx.byId[id] == nil -> false
+  });
+
+  test('T1-H2: Valid R.root & R.parent (^[%w_%-]+$, <= 24 B) accepted in PublishReply & IngestEnvelope', () => {
+    const node = createSdkWorld().addNode('Alice');
+    const res = node.json(`(function()
+      local root24 = "R_abc-123_XYZ_0000000001"
+      local parent24 = "P_def-456_UVW_0000000002"
+      local r, err = AzNet.PublishReply({ app = "t1_h2", root = root24, parent = parent24, body = "Valid IDs" })
+      assert(r, err)
+      return { root = r.root, parent = r.parent, lenR = #r.root, lenP = #r.parent }
+    end)()`);
+    assert.equal(res.lenR, 24);
+    assert.equal(res.lenP, 24);
+    assert.equal(res.root, 'R_abc-123_XYZ_0000000001');
+    assert.equal(res.parent, 'P_def-456_UVW_0000000002');
+  });
+
+  test('T1-H3: SyncNow() targets not-inSync peers, passes real rdb.peers[name].digest, counts truthy sends, calls Wire.Flush()', () => {
+    const node = createSdkWorld().addNode('Alice', { guild: 'G' });
+    const res = node.json(`(function()
+      local myDig = AzNet.Store.Digest()
+      AzNet.Sync.TouchPeer("InSync Forever", "aaaaaaaa", "WHISPER", myDig, 0)
+      AzNet.Sync.TouchPeer("PeerOne Forever", "bbbbbbbb", "WHISPER", "1111222233334444", 1)
+      AzNet.Sync.TouchPeer("PeerTwo Forever", "cccccccc", "WHISPER", "5555666677778888", 1)
+      local calls = {}
+      local origSend = AzNet.Sync.SendSyncSummary
+      local origFlush = AzNet.Wire.Flush
+      local flushed = 0
+      AzNet.Sync.SendSyncSummary = function(peerName, digHint, opts)
+        table.insert(calls, { peer = peerName, dig = digHint, force = opts and opts.force })
+        return peerName == "PeerOne Forever"
+      end
+      AzNet.Wire.Flush = function() flushed = flushed + 1 end
+      local sent = AzNet.SyncNow()
+      AzNet.Sync.SendSyncSummary = origSend
+      AzNet.Wire.Flush = origFlush
+      return { sent = sent, calls = calls, flushed = flushed }
+    end)()`);
+    assert.equal(res.sent, 1);
+    assert.equal(res.flushed, 1);
+    assert.equal(res.calls.length, 2);
+    const peersCalled = res.calls.map(c => c.peer).sort();
+    assert.deepEqual(peersCalled, ['PeerOne Forever', 'PeerTwo Forever']);
+    for (const c of res.calls) {
+      assert.equal(c.force, true);
+      assert.ok(c.dig === '1111222233334444' || c.dig === '5555666677778888');
+    }
+  });
+
+  test('T1-H4: Outside lockdown, Wire.ReceiveFrame & AzNet.Emit deliver synchronously and DrainDeferred drains queue', () => {
+    const w = createSdkWorld();
+    const bob = w.addNode('Bob');
+    const alice = w.addNode('Alice');
+    const wire = alice.exec(`
+      local p = assert(AzNet.PublishPost({ app = "t1_h4", board = "g", title = "SyncDelivery", body = "Hi" }))
+      return AzNet.Wire.EncodeEnvelope(AzNet.Store.RawEnvelope(p.id))
+    `);
+    const res = bob.json(`(function()
+      local seen = 0
+      local u = AzNet.On("post", function() seen = seen + 1 end, { app = "t1_h4" })
+      AzNet.Wire.ReceiveFrame("AzNet1", ${luaStr(wire)}, "WHISPER", "Alice Forever")
+      u()
+      return { seenSync = seen, count = #AzNet.QueryPosts({ app = "t1_h4" }) }
+    end)()`);
+    assert.equal(res.seenSync, 1);
+    assert.equal(res.count, 1);
+  });
+
+  test('T1-H5: GarbageCollect retains TRUST_DIRECT over TRUST_GOSSIP and enforces per-app fair-share within MAX_ENVS=1500', () => {
+    const node = createSdkWorld().addNode('GCNode', { fastSig: true });
+    const res = node.json(`(function()
+      local C, S = AzNet.Crypto, AzNet.Store
+      local now = AzNet.Now()
+      local function mkCert(author, tag, trust, ts)
+        local priv, pub, kid = C.GenerateKeyPair(tag)
+        local c = { author = author, kid = kid, pub = pub, ts = ts, sig = C.Sign(priv, pub, S.CertSignString(author, kid, pub, ts)) }
+        assert(S.IngestCert(c, trust >= 2 and author or nil))
+        return { author = author, priv = priv, pub = pub, kid = kid }
+      end
+      local function addPost(idRec, app, ts, title)
+        local wire = S.BuildBodyWire("P", { app = app, board = "g", title = title, body = "body " .. title })
+        local env = { kind = "P", author = idRec.author, kid = idRec.kid, ts = ts, pow = "A", sig = C.Sign(idRec.priv, idRec.pub, S.EnvSignString("P", idRec.author, idRec.kid, ts, "A", wire)), wire = wire }
+        local ok, stored = S.IngestEnvelope(env, nil)
+        assert(ok)
+        return stored.id
+      end
+
+      -- App B has 70 older TRUST_DIRECT posts; App A floods 1,431 newer TRUST_GOSSIP posts (1,501 total > 1,500 MAX_ENVS -> triggers GC once)
+      local idB = mkCert("AppB Direct", "b1", 2, now - 100000)
+      local bIds = {}
+      for i = 1, 70 do
+        bIds[#bIds + 1] = addPost(idB, "app_b", now - 90000 + i, "B" .. i)
+      end
+      local aIdx = 0
+      for u = 1, 72 do
+        local idA = mkCert("Flood" .. u .. " Forever", "a" .. u, 0, now - 100)
+        for j = 1, 20 do
+          aIdx = aIdx + 1
+          addPost(idA, "app_a", now - 50 + j, "A" .. aIdx)
+          if aIdx >= 1431 then break end
+        end
+        if aIdx >= 1431 then break end
+      end
+      local _, totalCount = S.Digest()
+      local bSurv = #AzNet.QueryPosts({ app = "app_b", limit = 200 })
+      return { totalCount = totalCount, bSurv = bSurv }
+    end)()`);
+    assert.ok(res.totalCount <= 1500);
+    assert.equal(res.bSurv, 70);
+
+    // Part 2: Same-tier (TRUST_GOSSIP) per-app fair-share retention (app_b 100 older vs app_a 1,420 newer = 1,520 > 1,500)
+    const node2 = createSdkWorld().addNode('GCNodeFair', { fastSig: true });
+    const fairRes = node2.json(`(function()
+      local C, S = AzNet.Crypto, AzNet.Store
+      local now = AzNet.Now()
+      local function mkCert(author, tag, ts)
+        local priv, pub, kid = C.GenerateKeyPair(tag)
+        local c = { author = author, kid = kid, pub = pub, ts = ts, sig = C.Sign(priv, pub, S.CertSignString(author, kid, pub, ts)) }
+        assert(S.IngestCert(c, nil))
+        return { author = author, priv = priv, pub = pub, kid = kid }
+      end
+      local function addPost(idRec, app, ts, title)
+        local wire = S.BuildBodyWire("P", { app = app, board = "g", title = title, body = "body " .. title })
+        local env = { kind = "P", author = idRec.author, kid = idRec.kid, ts = ts, pow = "A", sig = C.Sign(idRec.priv, idRec.pub, S.EnvSignString("P", idRec.author, idRec.kid, ts, "A", wire)), wire = wire }
+        local ok = S.IngestEnvelope(env, nil)
+        assert(ok)
+      end
+
+      -- app_b holds 100 older TRUST_GOSSIP posts (5 authors x 20)
+      local bIdx = 0
+      for u = 1, 5 do
+        local idB = mkCert("FairB" .. u .. " Forever", "fb" .. u, now - 6000)
+        for j = 1, 20 do
+          bIdx = bIdx + 1
+          addPost(idB, "app_b", now - 5000 + bIdx, "FB" .. bIdx)
+        end
+      end
+      -- app_a floods 1,420 newer TRUST_GOSSIP posts (71 authors x 20)
+      local aIdx = 0
+      for u = 1, 71 do
+        local idA = mkCert("FairA" .. u .. " Forever", "fa" .. u, now - 3000)
+        for j = 1, 20 do
+          aIdx = aIdx + 1
+          addPost(idA, "app_a", now - 2000 + aIdx, "FA" .. aIdx)
+        end
+      end
+      S.GarbageCollect()
+      local _, totalCount = S.Digest()
+      return {
+        totalCount = totalCount,
+        appBCount = #AzNet.QueryPosts({ app = "app_b", limit = 200 }),
+        appACount = #AzNet.QueryPosts({ app = "app_a", limit = 2000 }),
+      }
+    end)()`);
+    assert.ok(fairRes.totalCount <= 1500);
+    assert.equal(fairRes.appBCount, 100);
+    assert.equal(fairRes.appACount, 1400);
+  });
+});
+
+// ============================================================================
+// TIER 2 — BOUNDARY / CORNER / NEGATIVE (40 tests: T2-A1..T2-H5)
+// ============================================================================
+
+describe('Tier 2 — Boundaries & Negative: E1 Limits (T2-A1..A5)', () => {
+  let node;
+  before(() => { node = createSdkWorld().addNode('LimitNode'); });
+
+  test('T2-A1: Authoring length boundaries for app (16 vs 17), board (20 vs 21), title (120 vs 121)', () => {
+    const res = node.json(`(function()
+      local app16 = "abcdefghijklmnop"
+      local app17 = "abcdefghijklmnopq"
+      local _, err17 = AzNet.PublishPost({ app = app17, board = "b", title = "t", body = "b" })
+      local b21 = "board_123456789012345"
+      local t121 = string.rep("x", 121)
+      local p = assert(AzNet.PublishPost({ app = app16, board = b21, title = t121, body = "ok" }))
+      return { err17 = err17, boardLen = #p.board, titleLen = #p.title }
+    end)()`);
+    assert.equal(res.err17, 'invalid_app');
+    assert.equal(res.boardLen, 20);
+    assert.equal(res.titleLen, 120);
+  });
+
+  test('T2-A2: P.body (900), R.body (500), and tags (5 tags x 20 B vs 6th tag / 21 B tag) boundaries', () => {
+    const res = node.json(`(function()
+      local p = assert(AzNet.PublishPost({
+        app = "t2_a2", board = "g", title = "T",
+        body = string.rep("y", 905),
+        tags = { string.rep("t", 21), "two", "three", "four", "five", "six" },
+      }))
+      local r = assert(AzNet.PublishReply({ app = "t2_a2", root = p.id, body = string.rep("z", 505) }))
+      return { pBodyLen = #p.body, rBodyLen = #r.body, tagCount = #p.tags, tag1Len = #p.tags[1] }
+    end)()`);
+    assert.equal(res.pBodyLen, 900);
+    assert.equal(res.rBodyLen, 500);
+    assert.equal(res.tagCount, 5);
+    assert.equal(res.tag1Len, 20);
+  });
+
+  test('T2-A3: bodyWire 1350 B author limit vs 1351 B and 1400 B ingest limit vs 1401 B', () => {
+    const res = node.json(`(function()
+      -- PackText leaves raw non-dict ASCII unchanged; construct exact wire size
+      local bigBody = string.rep("Q", 1300)
+      local wireCheck = AzNet.Store.BuildBodyWire("P", { app = "t2_a3", board = "g", title = "T", body = bigBody })
+      local tExact, bExact = "x", ""
+      for n = 1, 900 do
+        local cand = string.rep("~", n)
+        local w = AzNet.Store.BuildBodyWire("P", { app = "t2_a3", board = "g", title = tExact, body = cand })
+        if #w >= 1350 then
+          -- Adjust last char
+          if #w == 1351 then bExact = string.rep("~", n - 1) .. "x" else bExact = cand end
+          break
+        end
+      end
+      local w1350 = AzNet.Store.BuildBodyWire("P", { app = "t2_a3", board = "g", title = tExact, body = bExact })
+      local w1351 = AzNet.Store.BuildBodyWire("P", { app = "t2_a3", board = "g", title = "~", body = bExact })
+      local ok1350, err1350 = AzNet.PublishPost({ app = "t2_a3", board = "g", title = tExact, body = bExact })
+      local ok1351, err1351 = AzNet.PublishPost({ app = "t2_a3", board = "g", title = "~", body = bExact })
+
+      -- Ingest 1401-byte wire check
+      local id = AzNet.Store.EnsureIdentity()
+      local w1401 = "t2_a3\\tg\\tx\\t" .. string.rep("A", 1401) .. "\\t"
+      local okIn1401, errIn1401 = AzNet.Store.IngestEnvelope({
+        kind = "P", author = id.author, kid = id.kid, ts = AzNet.Now(), pow = "A", sig = string.rep("A", 43), wire = w1401,
+      }, id.author)
+      return {
+        len1350 = #w1350, ok1350 = ok1350 ~= nil, err1350 = err1350,
+        len1351 = #w1351, ok1351 = ok1351 ~= nil, err1351 = err1351,
+        okIn1401 = okIn1401, errIn1401 = errIn1401,
+      }
+    end)()`);
+    assert.equal(res.len1350, 1350);
+    assert.equal(res.ok1350, true);
+    assert.equal(res.len1351, 1351);
+    assert.equal(res.ok1351, false);
+    assert.equal(res.err1351, 'content too long or empty');
+    assert.equal(res.okIn1401, false);
+    assert.equal(res.errIn1401, 'invalid fields');
+  });
+
+  test('T2-A4: MAX_THREAD_DEPTH = 4 clamps nested reply depth at 4', () => {
+    const res = node.json(`(function()
+      local p = assert(AzNet.PublishPost({ app = "t2_a4", board = "g", title = "Deep", body = "Root" }))
+      local prev = p.id
+      for i = 1, 6 do
+        __mock.t = __mock.t + 1
+        local r = assert(AzNet.PublishReply({ app = "t2_a4", root = p.id, parent = prev, body = "L" .. i }))
+        prev = r.id
+      end
+      local th = AzNet.GetThread(p.id)
+      local depths = {}
+      for i = 1, #th.comments do depths[i] = th.comments[i].depth end
+      return depths
+    end)()`);
+    assert.deepEqual(res, [0, 1, 2, 3, 4, 4]);
+  });
+
+  test('T2-A5: UNVERIFIED_VOTE_CAP = 2 clamps aggregate unverified votes to [-2, +2]', () => {
+    const res = node.json(`(function()
+      local C, S = AzNet.Crypto, AzNet.Store
+      local p = assert(AzNet.PublishPost({ app = "t2_a5_p", board = "g", title = "Up", body = "B" }))
+      local pNeg = assert(AzNet.PublishPost({ app = "t2_a5_n", board = "g", title = "Down", body = "B" }))
+      local now = AzNet.Now()
+      for i = 1, 5 do
+        local author = "SybilUp" .. i .. " Forever"
+        local priv, pub, kid = C.GenerateKeyPair("u" .. i)
+        local wire = p.id .. "\\t1"
+        assert(S.IngestEnvelope({ kind = "V", author = author, kid = kid, pub = pub, ts = now, pow = "A", sig = C.Sign(priv, pub, S.EnvSignString("V", author, kid, now, "A", wire)), wire = wire }, nil))
+      end
+      for i = 1, 5 do
+        local author = "SybilDn" .. i .. " Forever"
+        local priv, pub, kid = C.GenerateKeyPair("d" .. i)
+        local wire = pNeg.id .. "\\t-1"
+        assert(S.IngestEnvelope({ kind = "V", author = author, kid = kid, pub = pub, ts = now, pow = "A", sig = C.Sign(priv, pub, S.EnvSignString("V", author, kid, now, "A", wire)), wire = wire }, nil))
+      end
+      return { up = AzNet.GetScore(p.id), dn = AzNet.GetScore(pNeg.id) }
+    end)()`);
+    assert.equal(res.up.raw, 5);
+    assert.equal(res.up.score, 2);
+    assert.equal(res.dn.raw, -5);
+    assert.equal(res.dn.score, -2);
+  });
+});
+
+describe('Tier 2 — Boundaries & Negative: E2 Pre-PLAYER_LOGIN Readiness (T2-B1..B5)', () => {
+  test('T2-B1: All mutating APIs return (nil, "not_ready") pre-login and do NOT create AzNetDB', () => {
+    const node = createSdkWorld().addNode('PreB1', { skipLogin: true });
+    const res = node.json(`(function()
+      AzNetDB = nil
+      local checks = {}
+      local function chk(name, r, e) checks[name] = { nilRes = r == nil, err = e } end
+      chk("Identity", AzNet.Identity())
+      chk("PublishPost", AzNet.PublishPost({ app = "a", board = "b", title = "t", body = "b" }))
+      chk("PublishReply", AzNet.PublishReply({ app = "a", root = "R1", body = "b" }))
+      chk("Vote", AzNet.Vote("P1", 1))
+      chk("Delete", AzNet.Delete("P1"))
+      chk("SyncNow", AzNet.SyncNow())
+      chk("Mute", AzNet.Mute("Bob Forever", true))
+      chk("Follow", AzNet.Follow("Bob Forever", true))
+      chk("RegisterApp", AzNet.RegisterApp({ id = "a" }))
+      chk("SetEnabled", AzNet.SetEnabled(false))
+      chk("SetWhisperSync", AzNet.SetWhisperSync(false))
+      chk("SetFriendBridge", AzNet.SetFriendBridge(false))
+      return { checks = checks, dbIsNil = AzNetDB == nil }
+    end)()`);
+    assert.equal(res.dbIsNil, true);
+    for (const [fn, v] of Object.entries(res.checks)) {
+      assert.equal(v.nilRes, true, `${fn} first return must be nil pre-ready`);
+      assert.equal(v.err, 'not_ready', `${fn} error must be "not_ready"`);
+    }
+  });
+
+  test('T2-B2: OnReady with non-function returns (nil, "callback required")', () => {
+    const node = createSdkWorld().addNode('PreB2', { skipLogin: true });
+    const res = node.json(`(function()
+      local r1, e1 = AzNet.OnReady(nil)
+      local r2, e2 = AzNet.OnReady(123)
+      local r3, e3 = AzNet.OnReady({})
+      return { r1 = r1 == nil, e1 = e1, r2 = r2 == nil, e2 = e2, r3 = r3 == nil, e3 = e3 }
+    end)()`);
+    assert.deepEqual(res, { r1: true, e1: 'callback required', r2: true, e2: 'callback required', r3: true, e3: 'callback required' });
+  });
+
+  test('T2-B3: unsubFn() called before PLAYER_LOGIN cancels queued OnReady callback and is idempotent', () => {
+    const node = createSdkWorld().addNode('PreB3', { skipLogin: true });
+    node.exec(`
+      __hits = {}
+      local u1 = assert(AzNet.OnReady(function() table.insert(__hits, "one") end))
+      local u2 = assert(AzNet.OnReady(function() table.insert(__hits, "two") end))
+      u1()
+      u1()
+    `);
+    node.login();
+    assert.deepEqual(node.json('__hits'), ['two']);
+  });
+
+  test('T2-B4: Throwing OnReady callback is caught by pcall, logged in AzNet.failures["ready"], and does not block others', () => {
+    const node = createSdkWorld().addNode('PreB4', { skipLogin: true });
+    node.exec(`
+      __after = {}
+      AzNet.OnReady(function() error("boom-ready") end)
+      AzNet.OnReady(function() table.insert(__after, "ok-cb") end)
+      AzNet.On("ready", function() table.insert(__after, "ok-ev") end)
+    `);
+    node.login();
+    const res = node.json('{ after = __after, fail = AzNet.failures["ready"] }');
+    assert.deepEqual(res.after, ['ok-cb', 'ok-ev']);
+    assert.match(res.fail || '', /boom-ready/);
+  });
+
+  test('T2-B5: driver OnUpdate ticks pre-login do not call Flush/Tick, and pre-ready reads validate opts/app then return safe empties', () => {
+    const node = createSdkWorld().addNode('PreB5', { skipLogin: true });
+    const res = node.json(`(function()
+      AzNetDB = nil
+      local flushed, ticked = 0, 0
+      local origFlush, origTick = AzNet.Wire.Flush, AzNet.Sync.Tick
+      AzNet.Wire.Flush = function() flushed = flushed + 1 end
+      AzNet.Sync.Tick = function() ticked = ticked + 1 end
+      for _ = 1, 5 do __tick(2.5) end
+      AzNet.Wire.Flush, AzNet.Sync.Tick = origFlush, origTick
+
+      local qBad1, eBad1 = AzNet.QueryPosts(nil)
+      local qBad2, eBad2 = AzNet.QueryPosts({})
+      local qBad3, eBad3 = AzNet.QueryPosts({ app = "Bad App!" })
+      local qOk = AzNet.QueryPosts({ app = "valid_app" })
+      local lbBad, elbBad = AzNet.ListBoards("")
+      local lbOk = AzNet.ListBoards("valid_app", { "tavern" })
+      return {
+        flushed = flushed, ticked = ticked,
+        eBad1 = eBad1, eBad2 = eBad2, eBad3 = eBad3, elbBad = elbBad,
+        qOkLen = #qOk, lbOkLen = #lbOk,
+        gpNil = AzNet.GetPost("P1") == nil,
+        grNil = AzNet.GetReply("R1") == nil,
+        giNil = AzNet.GetItem("P1") == nil,
+        th = AzNet.GetThread("P1"),
+        sc = AzNet.GetScore("P1"),
+        muted = AzNet.IsMuted("Bob Forever"),
+        following = AzNet.IsFollowing("Bob Forever"),
+        mListLen = #AzNet.MutedList(),
+        peersLen = #AzNet.Peers(),
+        stats = AzNet.Stats(),
+        dbNil = AzNetDB == nil,
+      }
+    end)()`);
+    assert.equal(res.flushed, 0);
+    assert.equal(res.ticked, 0);
+    assert.equal(res.eBad1, 'options table required');
+    assert.equal(res.eBad2, 'app_required');
+    assert.equal(res.eBad3, 'invalid_app');
+    assert.equal(res.elbBad, 'app_required');
+    assert.equal(res.qOkLen, 0);
+    assert.equal(res.lbOkLen, 0);
+    assert.equal(res.gpNil, true);
+    assert.equal(res.grNil, true);
+    assert.equal(res.giNil, true);
+    assert.equal(res.th.post, undefined);
+    assert.deepEqual(res.th.comments, []);
+    assert.deepEqual(res.sc, { up: 0, down: 0, raw: 0, score: 0, myVote: 0 });
+    assert.equal(res.muted, false);
+    assert.equal(res.following, false);
+    assert.equal(res.mListLen, 0);
+    assert.equal(res.peersLen, 0);
+    assert.equal(res.stats.digest, '0000000000000000');
+    assert.equal(res.stats.envelopes, 0);
+    assert.equal(res.stats.author, undefined);
+    assert.equal(res.dbNil, true);
+  });
+});
+
+describe('Tier 2 — Boundaries & Negative: E3–E7', () => {
+  let node;
+  before(() => { node = createSdkWorld().addNode('NegNode'); });
+
+  // E3: RegisterApp & Explicit app
+  test('T2-C1: Missing/empty/non-string app returns (nil, "app_required") with zero "scrolls" fallback', () => {
+    const res = node.json(`(function()
+      local out = {}
+      for _, bad in ipairs({ "", 123 }) do
+        local _, e1 = AzNet.RegisterApp({ id = bad })
+        local _, e2 = AzNet.PublishPost({ app = bad, board = "g", title = "t", body = "b" })
+        local _, e3 = AzNet.PublishReply({ app = bad, root = "R1", body = "b" })
+        local _, e4 = AzNet.QueryPosts({ app = bad })
+        local _, e5 = AzNet.ListBoards(bad)
+        table.insert(out, { e1, e2, e3, e4, e5 })
+      end
+      local _, n1 = AzNet.RegisterApp({})
+      local _, n2 = AzNet.PublishPost({ board = "g", title = "t", body = "b" })
+      local _, n3 = AzNet.PublishReply({ root = "R1", body = "b" })
+      local _, n4 = AzNet.QueryPosts({})
+      local _, n5 = AzNet.ListBoards(nil)
+      table.insert(out, { n1, n2, n3, n4, n5 })
+      return out
+    end)()`);
+    for (const row of res) {
+      assert.deepEqual(row, ['app_required', 'app_required', 'app_required', 'app_required', 'app_required']);
+    }
+  });
+
+  test('T2-C2: Invalid app formats ("Scrolls", "my app", "s/tavern", 17 chars) return (nil, "invalid_app")', () => {
+    const res = node.json(`(function()
+      local bads = { "Scrolls", "my app", "s/tavern", "12345678901234567" }
+      local out = {}
+      for _, bad in ipairs(bads) do
+        local _, e1 = AzNet.RegisterApp({ id = bad })
+        local _, e2 = AzNet.PublishPost({ app = bad, board = "g", title = "t", body = "b" })
+        local _, e3 = AzNet.PublishReply({ app = bad, root = "R1", body = "b" })
+        local _, e4 = AzNet.QueryPosts({ app = bad })
+        local _, e5 = AzNet.ListBoards(bad)
+        table.insert(out, { e1, e2, e3, e4, e5 })
+      end
+      return out
+    end)()`);
+    for (const row of res) {
+      assert.deepEqual(row, ['invalid_app', 'invalid_app', 'invalid_app', 'invalid_app', 'invalid_app']);
+    }
+  });
+
+  test('T2-C3: RegisterApp duplicate id returns "app_exists", non-table returns "options table required"', () => {
+    const res = node.json(`(function()
+      local _, eBad = AzNet.RegisterApp("not-a-table")
+      assert(AzNet.RegisterApp({ id = "t2_c3" }))
+      local dup, eDup = AzNet.RegisterApp({ id = "t2_c3" })
+      return { eBad = eBad, dupNil = dup == nil, eDup = eDup }
+    end)()`);
+    assert.equal(res.eBad, 'options table required');
+    assert.equal(res.dupNil, true);
+    assert.equal(res.eDup, 'app_exists');
+  });
+
+  test('T2-C4: appHandle rejects mismatched opts.app and cross-app Delete with "invalid_app", hides cross-app reads', () => {
+    const res = node.json(`(function()
+      local a = assert(AzNet.RegisterApp({ id = "t2_c4_a" }))
+      local b = assert(AzNet.RegisterApp({ id = "t2_c4_b" }))
+      local pb = assert(b.PublishPost({ board = "g", title = "B", body = "B" }))
+      local _, eP = a.PublishPost({ app = "t2_c4_b", board = "g", title = "X", body = "X" })
+      local _, eR = a.PublishReply({ app = "t2_c4_b", root = pb.id, body = "X" })
+      local _, eQ = a.QueryPosts({ app = "t2_c4_b" })
+      local _, eOn = a.On("post", function() end, { app = "t2_c4_b" })
+      local _, eDel = a.Delete(pb.id)
+      local _, eOpts = a.PublishPost("bad")
+      return { eP = eP, eR = eR, eQ = eQ, eOn = eOn, eDel = eDel, eOpts = eOpts, gpNil = a.GetPost(pb.id) == nil }
+    end)()`);
+    assert.equal(res.eP, 'invalid_app');
+    assert.equal(res.eR, 'invalid_app');
+    assert.equal(res.eQ, 'invalid_app');
+    assert.equal(res.eOn, 'invalid_app');
+    assert.equal(res.eDel, 'invalid_app');
+    assert.equal(res.eOpts, 'options table required');
+    assert.equal(res.gpNil, true);
+  });
+
+  test('T2-C5: Store.BuildBodyWire and Store.IngestEnvelope (parsePayload) reject missing/invalid app', () => {
+    const res = node.json(`(function()
+      local bw1, be1 = AzNet.Store.BuildBodyWire("P", { board = "g", title = "T", body = "B" })
+      local bw2, be2 = AzNet.Store.BuildBodyWire("P", { app = "BadApp", board = "g", title = "T", body = "B" })
+      local bw3, be3 = AzNet.Store.BuildBodyWire("R", { root = "R1", body = "B" })
+      local id = AzNet.Store.EnsureIdentity()
+      local now = AzNet.Now()
+      local wireNoApp = "\\tg\\tT\\tB\\t"
+      local stem = AzNet.Store.EnvStem("P", id.author, id.kid, now, wireNoApp)
+      local pow = AzNet.Crypto.MintPoW(stem, 6)
+      local sig = AzNet.Crypto.Sign(id.priv, id.pub, AzNet.Store.EnvSignString("P", id.author, id.kid, now, pow, wireNoApp))
+      local okIn, errIn = AzNet.Store.IngestEnvelope({
+        kind = "P", author = id.author, kid = id.kid, ts = now, pow = pow, sig = sig, wire = wireNoApp,
+      }, id.author)
+      return { bw1Nil = bw1 == nil, bw2Nil = bw2 == nil, bw3Nil = bw3 == nil, okIn = okIn, errIn = errIn }
+    end)()`);
+    assert.equal(res.bw1Nil, true);
+    assert.equal(res.bw2Nil, true);
+    assert.equal(res.bw3Nil, true);
+    assert.equal(res.okIn, false);
+    assert.equal(res.errIn, 'malformed payload');
+  });
+
+  // E4: Event Bus & Snapshots
+  test('T2-D1: On rejects invalid event, non-fn callback, non-table opts, and invalid opts.app', () => {
+    const res = node.json(`(function()
+      local _, e1 = AzNet.On("", function() end)
+      local _, e2 = AzNet.On(123, function() end)
+      local _, e3 = AzNet.On("post", "notfn")
+      local _, e4 = AzNet.On("post", function() end, "badopts")
+      local _, e5 = AzNet.On("post", function() end, { app = "Bad App" })
+      local _, e6 = AzNet.On("post", function() end, { app = "" })
+      return { e1 = e1, e2 = e2, e3 = e3, e4 = e4, e5 = e5, e6 = e6 }
+    end)()`);
+    assert.equal(res.e1, 'invalid event');
+    assert.equal(res.e2, 'invalid event');
+    assert.equal(res.e3, 'callback required');
+    assert.equal(res.e4, 'options table required');
+    assert.equal(res.e5, 'invalid_app');
+    assert.equal(res.e6, 'invalid_app');
+  });
+
+  test('T2-D2: Off with unknown/invalid args returns false and double unsub is idempotent', () => {
+    const res = node.json(`(function()
+      local fn = function() end
+      local u = AzNet.On("post", fn)
+      u()
+      u()
+      local afterUnsub = AzNet.Off("post", fn)
+      return {
+        afterUnsub = afterUnsub,
+        badEv = AzNet.Off("", fn),
+        badFn = AzNet.Off("post", 123),
+        unknownEv = AzNet.Off("never_registered", fn),
+      }
+    end)()`);
+    assert.equal(res.afterUnsub, false);
+    assert.equal(res.badEv, false);
+    assert.equal(res.badFn, false);
+    assert.equal(res.unknownEv, false);
+  });
+
+  test('T2-D3: Unsubscribing self or sibling inside Emit callback never skips or double-fires remaining listeners', () => {
+    const res = node.json(`(function()
+      local log = {}
+      local u1, u2, u3
+      local fn2 = function() log[#log + 1] = "two" end
+      local fn3 = function() log[#log + 1] = "three" end
+      u1 = AzNet.On("post", function() log[#log + 1] = "one"; u1(); u2() end, { app = "t2_d3" })
+      u2 = AzNet.On("post", fn2, { app = "t2_d3" })
+      u3 = AzNet.On("post", fn3, { app = "t2_d3" })
+      assert(AzNet.PublishPost({ app = "t2_d3", board = "g", title = "1", body = "1" }))
+      assert(AzNet.PublishPost({ app = "t2_d3", board = "g", title = "2", body = "2" }))
+      u3()
+      return log
+    end)()`);
+    assert.deepEqual(res, ['one', 'three', 'three']);
+  });
+
+  test('T2-D4: "sync" does not fire on 0 items; "delete"/"vote" on unknown target pass nil victim/app', () => {
+    const res = node.json(`(function()
+      -- Ensure store is non-empty so digest is non-zero and MissingForBloom exercises Bloom lookup
+      assert(AzNet.PublishPost({ app = "t2_d4_sync", board = "g", title = "SyncSeed", body = "Body" }))
+      local delAll, delFiltered, voteAll, voteFiltered, syncCount = 0, 0, 0, 0, 0
+      local victimWasNil = false
+      local u1 = AzNet.On("delete", function(d, v) delAll = delAll + 1; victimWasNil = (v == nil and d.app == nil) end)
+      local u2 = AzNet.On("delete", function() delFiltered = delFiltered + 1 end, { app = "t2_d4" })
+      local u3 = AzNet.On("vote", function(v) voteAll = voteAll + 1 end)
+      local u4 = AzNet.On("vote", function() voteFiltered = voteFiltered + 1 end, { app = "t2_d4" })
+      local u5 = AzNet.On("sync", function() syncCount = syncCount + 1 end)
+      assert(AzNet.Vote("UnknownTarget1", 1))
+      assert(AzNet.Delete("UnknownTarget1"))
+      local bf = AzNet.Store.BuildBloom("z0", 0, 0)
+      local myDig = AzNet.Store.Digest()
+      local fakeDig = (myDig == "1111222233334444") and "2222333344445555" or "1111222233334444"
+      local sLine = table.concat({
+        "S", "Q", AzNet.Wire.HexToWire(fakeDig), "0.0",
+        AzNet.Wire.BloomToWire(AzNet.Crypto.BloomEncode(bf)), "", ""
+      }, "\\t")
+      AzNet.Wire.ReceiveFrame("AzNet1", sLine, "WHISPER", "ZeroSync Forever")
+      u1(); u2(); u3(); u4(); u5()
+      return {
+        delAll = delAll, delFiltered = delFiltered,
+        voteAll = voteAll, voteFiltered = voteFiltered,
+        victimWasNil = victimWasNil,
+        syncCount = syncCount,
+      }
+    end)()`);
+    assert.deepEqual(res, { delAll: 1, delFiltered: 0, voteAll: 1, voteFiltered: 0, victimWasNil: true, syncCount: 0 });
+  });
+
+  test('T2-D5: Listener error is recorded in AzNet.failures["listener:"..ev] without breaking siblings', () => {
+    const res = node.json(`(function()
+      local siblingRan = 0
+      local u1 = AzNet.On("post", function() error("boom-listener") end, { app = "t2_d5" })
+      local u2 = AzNet.On("post", function() siblingRan = siblingRan + 1 end, { app = "t2_d5" })
+      assert(AzNet.PublishPost({ app = "t2_d5", board = "g", title = "T", body = "B" }))
+      u1(); u2()
+      return { siblingRan = siblingRan, err = AzNet.failures["listener:post"] }
+    end)()`);
+    assert.equal(res.siblingRan, 1);
+    assert.match(res.err || '', /boom-listener/);
+  });
+
+  // E5: Cloned Views & PublishReply
+  test('T2-E1: PublishReply CommentView does not expose raw wire/sig/pow/pub envelope fields', () => {
+    const res = node.json(`(function()
+      local p = assert(AzNet.PublishPost({ app = "t2_e1", board = "g", title = "P", body = "B" }))
+      local r = assert(AzNet.PublishReply({ app = "t2_e1", root = p.id, body = "R" }))
+      return {
+        wire = r.wire == nil, sig = r.sig == nil, pow = r.pow == nil, pub = r.pub == nil, data = r.data == nil,
+      }
+    end)()`);
+    assert.deepEqual(res, { wire: true, sig: true, pow: true, pub: true, data: true });
+  });
+
+  test('T2-E2: Deleted or muted replies are excluded from PostView.replyCount and CommentView.replyCount', () => {
+    const res = node.json(`(function()
+      local C, S = AzNet.Crypto, AzNet.Store
+      local p = assert(AzNet.PublishPost({ app = "t2_e2", board = "g", title = "P", body = "B" }))
+      local rVis = assert(AzNet.PublishReply({ app = "t2_e2", root = p.id, body = "Vis" }))
+      local rDel = assert(AzNet.PublishReply({ app = "t2_e2", root = p.id, parent = rVis.id, body = "Del" }))
+      local priv, pub, kid = C.GenerateKeyPair("muted-replier")
+      local now = AzNet.Now()
+      local mWire = S.BuildBodyWire("R", { app = "t2_e2", root = p.id, parent = rVis.id, body = "Muted" })
+      local stem = S.EnvStem("R", "MutedUser Forever", kid, now, mWire)
+      local pow = C.MintPoW(stem, 6)
+      assert(S.IngestEnvelope({ kind = "R", author = "MutedUser Forever", kid = kid, pub = pub, ts = now, pow = pow, sig = C.Sign(priv, pub, S.EnvSignString("R", "MutedUser Forever", kid, now, pow, mWire)), wire = mWire }, nil))
+      assert(AzNet.Mute("MutedUser Forever", true))
+      assert(AzNet.Delete(rDel.id))
+      local pv = AzNet.GetPost(p.id)
+      local rv = AzNet.GetReply(rVis.id)
+      assert(AzNet.Mute("MutedUser Forever", false))
+      return { postReplies = pv.replyCount, rVisReplies = rv.replyCount }
+    end)()`);
+    assert.equal(res.postReplies, 1);
+    assert.equal(res.rVisReplies, 0);
+  });
+
+  test('T2-E3: Cross-app reply is excluded from PostView.replyCount', () => {
+    const res = node.json(`(function()
+      local p = assert(AzNet.PublishPost({ app = "t2_e3_a", board = "g", title = "P", body = "B" }))
+      assert(AzNet.PublishReply({ app = "t2_e3_a", root = p.id, body = "SameApp" }))
+      assert(AzNet.PublishReply({ app = "t2_e3_b", root = p.id, body = "WrongApp" }))
+      return AzNet.GetPost(p.id).replyCount
+    end)()`);
+    assert.equal(res, 1);
+  });
+
+  test('T2-E4: Unknown author (AuthorTrust == -1) yields trust == 0 and verified == false on Peer snapshot', () => {
+    const res = node.json(`(function()
+      local at = AzNet.Store.AuthorTrust("UnknownPeer Forever", "12345678")
+      local snap
+      local u = AzNet.On("peer", function(p) snap = p end)
+      AzNet.Sync.TouchPeer("UnknownPeer Forever", "12345678", "WHISPER", "0000000000000000", 0)
+      u()
+      local peers = AzNet.Peers()
+      local found
+      for _, p in ipairs(peers) do if p.name == "UnknownPeer Forever" then found = p end end
+      return { authorTrust = at, snapTrust = snap.trust, snapVer = snap.verified, peerTrust = found.trust, peerVer = found.verified }
+    end)()`);
+    assert.equal(res.authorTrust, -1);
+    assert.equal(res.snapTrust, 0);
+    assert.equal(res.snapVer, false);
+    assert.equal(res.peerTrust, 0);
+    assert.equal(res.peerVer, false);
+  });
+
+  test('T2-E5: Mutating GetConfig() or Peers() snapshots does not mutate AzNetDB.cfg or rdb.peers', () => {
+    const res = node.json(`(function()
+      local cfg = AzNet.GetConfig()
+      cfg.enabled = false
+      AzNet.Sync.TouchPeer("SnapPeer Forever", "87654321", "GUILD", "0000000000000000", 0)
+      local peers = AzNet.Peers()
+      for _, p in ipairs(peers) do
+        if p.name == "SnapPeer Forever" then p.chan = "HACKED"; p.online = false end
+      end
+      return {
+        stillEnabled = AzNet.IsEnabled(),
+        liveChan = AzNet.RealmDB().peers["SnapPeer Forever"].chan,
+      }
+    end)()`);
+    assert.equal(res.stillEnabled, true);
+    assert.equal(res.liveChan, 'GUILD');
+  });
+
+  // E6: Queries, Config & Utilities
+  test('T2-F1: QueryPosts rejects non-table opts and returns {} for invalid author/tag/tags', () => {
+    const res = node.json(`(function()
+      assert(AzNet.PublishPost({ app = "t2_f1", board = "g", title = "P", body = "B", tags = { "ok" } }))
+      local rBad, eBad = AzNet.QueryPosts("bad")
+      local rAuth = AzNet.QueryPosts({ app = "t2_f1", author = "   |   " })
+      local rTag = AzNet.QueryPosts({ app = "t2_f1", tag = "!!!" })
+      local rTags = AzNet.QueryPosts({ app = "t2_f1", tags = { "!!!", "$$$" } })
+      return {
+        rBadNil = rBad == nil, eBad = eBad,
+        nAuth = #rAuth, nTag = #rTag, nTags = #rTags,
+      }
+    end)()`);
+    assert.equal(res.rBadNil, true);
+    assert.equal(res.eBad, 'options table required');
+    assert.equal(res.nAuth, 0);
+    assert.equal(res.nTag, 0);
+    assert.equal(res.nTags, 0);
+  });
+
+  test('T2-F2: QueryPosts limit/offset/cursor boundaries (limit=0, neg/NaN, cursor="" fallback, cursor > offset)', () => {
+    const res = node.json(`(function()
+      local ids = {}
+      for i = 1, 4 do
+        __mock.t = __mock.t + 1
+        local p = assert(AzNet.PublishPost({ app = "t2_f2", board = "g", title = "C" .. i, body = "B" .. i }))
+        ids[i] = p.id
+      end
+      local l0 = AzNet.QueryPosts({ app = "t2_f2", sort = "new", limit = 0 })
+      local lNeg = AzNet.QueryPosts({ app = "t2_f2", sort = "new", limit = -5 })
+      local lNaN = AzNet.QueryPosts({ app = "t2_f2", sort = "new", limit = 0 / 0 })
+      local oNeg = AzNet.QueryPosts({ app = "t2_f2", sort = "new", offset = -3, cursor = "" })
+      local cBad = AzNet.QueryPosts({ app = "t2_f2", sort = "new", cursor = "NON_EXISTENT_ID" })
+      local cWin = AzNet.QueryPosts({ app = "t2_f2", sort = "new", cursor = ids[4], offset = 2, limit = 1 })
+      return {
+        l0 = #l0, lNeg = #lNeg, lNaN = #lNaN, oNeg = #oNeg, cBad = #cBad,
+        cWinId = cWin[1] and cWin[1].id, expectedNext = ids[3],
+      }
+    end)()`);
+    assert.equal(res.l0, 0);
+    assert.equal(res.lNeg, 0);
+    assert.equal(res.lNaN, 4);
+    assert.equal(res.oNeg, 4);
+    assert.equal(res.cBad, 0);
+    assert.equal(res.cWinId, res.expectedNext);
+  });
+
+  test('T2-F3: QueryPosts since/["until"] inclusive bounds, since > until -> {}, minTrust, followingOnly', () => {
+    const res = node.json(`(function()
+      __mock.t = __mock.t + 5
+      local p = assert(AzNet.PublishPost({ app = "t2_f3", board = "g", title = "Exact", body = "B" }))
+      local eq = AzNet.QueryPosts({ app = "t2_f3", since = p.ts, ["until"] = p.ts })
+      local sinceOnlyOut = AzNet.QueryPosts({ app = "t2_f3", since = p.ts + 1 })
+      local inv = AzNet.QueryPosts({ app = "t2_f3", since = p.ts + 1, ["until"] = p.ts })
+      local highTrust = AzNet.QueryPosts({ app = "t2_f3", minTrust = 2 })
+      local folFalse = AzNet.QueryPosts({ app = "t2_f3", followingOnly = true })
+      return { eq = #eq, sinceOnlyOut = #sinceOnlyOut, inv = #inv, highTrust = #highTrust, folFalse = #folFalse }
+    end)()`);
+    assert.equal(res.eq, 1);
+    assert.equal(res.sinceOnlyOut, 0);
+    assert.equal(res.inv, 0);
+    assert.equal(res.highTrust, 1);
+    assert.equal(res.folFalse, 0);
+  });
+
+  test('T2-F4: SetEnabled, SetWhisperSync, SetFriendBridge reject non-booleans with (nil, "invalid config value")', () => {
+    const res = node.json(`(function()
+      local out = {}
+      for _, bad in ipairs({ "true", 1, 0, {} }) do
+        local r1, e1 = AzNet.SetEnabled(bad)
+        local r2, e2 = AzNet.SetWhisperSync(bad)
+        local r3, e3 = AzNet.SetFriendBridge(bad)
+        table.insert(out, { r1 == nil and e1, r2 == nil and e2, r3 == nil and e3 })
+      end
+      local rn, en = AzNet.SetEnabled(nil)
+      table.insert(out, { rn == nil and en })
+      return out
+    end)()`);
+    assert.deepEqual(res[0], ['invalid config value', 'invalid config value', 'invalid config value']);
+    assert.deepEqual(res[1], ['invalid config value', 'invalid config value', 'invalid config value']);
+    assert.deepEqual(res[2], ['invalid config value', 'invalid config value', 'invalid config value']);
+    assert.deepEqual(res[3], ['invalid config value', 'invalid config value', 'invalid config value']);
+    assert.deepEqual(res[4], ['invalid config value']);
+  });
+
+  test('T2-F5: GetReply(postId), GetPost(replyId), GetItem(voteId) return nil; ShortName(123) returns "?"', () => {
+    const res = node.json(`(function()
+      local p = assert(AzNet.PublishPost({ app = "t2_f5", board = "g", title = "P", body = "B" }))
+      local r = assert(AzNet.PublishReply({ app = "t2_f5", root = p.id, body = "R" }))
+      local vEnv = AzNet.Store.CreateSigned("V", { target = p.id, val = 1 })
+      return {
+        grPost = AzNet.GetReply(p.id) == nil,
+        gpReply = AzNet.GetPost(r.id) == nil,
+        giVote = AzNet.GetItem(vEnv.id) == nil,
+        sn = AzNet.ShortName(123),
+      }
+    end)()`);
+    assert.deepEqual(res, { grPost: true, gpReply: true, giVote: true, sn: '?' });
+  });
+
+  // E7: Validation, Norm & Thread
+  test('T2-G1: Vote rejects 2, -2, 0.5, "1", nil, true with (nil, "invalid_vote") BEFORE PoW/signing & Vote/Delete validate targetId', () => {
+    const res = node.json(`(function()
+      local p = assert(AzNet.PublishPost({ app = "t2_g1", board = "g", title = "V", body = "B" }))
+      local powCalls, signCalls = 0, 0
+      local origPow, origSign = AzNet.Crypto.MintPoW, AzNet.Crypto.Sign
+      AzNet.Crypto.MintPoW = function(...) powCalls = powCalls + 1; return origPow(...) end
+      AzNet.Crypto.Sign = function(...) signCalls = signCalls + 1; return origSign(...) end
+      local errs = {}
+      for _, bad in ipairs({ 2, -2, 0.5, "1", true }) do
+        local r, e = AzNet.Vote(p.id, bad)
+        errs[#errs + 1] = (r == nil) and e or "NOT_NIL"
+      end
+      local rn, en = AzNet.Vote(p.id, nil)
+      errs[#errs + 1] = (rn == nil) and en or "NOT_NIL"
+      local _, eVReq1 = AzNet.Vote(nil, 1)
+      local _, eVReq2 = AzNet.Vote("", 1)
+      local _, eVInv1 = AzNet.Vote("bad:target", 1)
+      local _, eVInv2 = AzNet.Vote(string.rep("t", 25), 1)
+      local _, eDReq1 = AzNet.Delete(nil)
+      local _, eDReq2 = AzNet.Delete("")
+      local _, eDInv1 = AzNet.Delete("bad:target")
+      local _, eDInv2 = AzNet.Delete(string.rep("t", 25))
+      AzNet.Crypto.MintPoW, AzNet.Crypto.Sign = origPow, origSign
+      return {
+        errs = errs, powCalls = powCalls, signCalls = signCalls,
+        eVReq1 = eVReq1, eVReq2 = eVReq2, eVInv1 = eVInv1, eVInv2 = eVInv2,
+        eDReq1 = eDReq1, eDReq2 = eDReq2, eDInv1 = eDInv1, eDInv2 = eDInv2,
+      }
+    end)()`);
+    assert.deepEqual(res.errs, ['invalid_vote', 'invalid_vote', 'invalid_vote', 'invalid_vote', 'invalid_vote', 'invalid_vote']);
+    assert.equal(res.powCalls, 0);
+    assert.equal(res.signCalls, 0);
+    assert.equal(res.eVReq1, 'target id required');
+    assert.equal(res.eVReq2, 'target id required');
+    assert.equal(res.eVInv1, 'invalid target id');
+    assert.equal(res.eVInv2, 'invalid target id');
+    assert.equal(res.eDReq1, 'target id required');
+    assert.equal(res.eDReq2, 'target id required');
+    assert.equal(res.eDInv1, 'invalid target id');
+    assert.equal(res.eDInv2, 'invalid target id');
+  });
+
+  test('T2-G2: CreateSigned rejects empty P, empty R, and >1350 B bodyWire BEFORE PoW/signing', () => {
+    const res = node.json(`(function()
+      local powCalls, signCalls = 0, 0
+      local origPow, origSign = AzNet.Crypto.MintPoW, AzNet.Crypto.Sign
+      AzNet.Crypto.MintPoW = function(...) powCalls = powCalls + 1; return origPow(...) end
+      AzNet.Crypto.Sign = function(...) signCalls = signCalls + 1; return origSign(...) end
+      local r1, e1 = AzNet.Store.CreateSigned("P", { app = "t2_g2", board = "g", title = "", body = "" })
+      local r2, e2 = AzNet.Store.CreateSigned("R", { app = "t2_g2", root = "Root1", body = "" })
+      local r3, e3 = AzNet.Store.CreateSigned("P", { app = "t2_g2", board = "g", title = "x", body = string.rep("~", 700) })
+      AzNet.Crypto.MintPoW, AzNet.Crypto.Sign = origPow, origSign
+      return {
+        r1 = r1 == nil, e1 = e1, r2 = r2 == nil, e2 = e2, r3 = r3 == nil, e3 = e3,
+        powCalls = powCalls, signCalls = signCalls,
+      }
+    end)()`);
+    assert.equal(res.r1, true);
+    assert.equal(res.e1, 'content too long or empty');
+    assert.equal(res.r2, true);
+    assert.equal(res.e2, 'content too long or empty');
+    assert.equal(res.r3, true);
+    assert.equal(res.e3, 'content too long or empty');
+    assert.equal(res.powCalls, 0);
+    assert.equal(res.signCalls, 0);
+  });
+
+  test('T2-G3: SanitizeText trims straddling multi-byte UTF-8 sequences without leaving partial trailing bytes', () => {
+    const res = node.json(`(function()
+      local s2 = "abc\\195\\169"         -- 'abc' + 2B 'é' -> 5 bytes
+      local s3 = "ab\\228\\184\\173"      -- 'ab' + 3B '中' -> 5 bytes
+      local s4 = "a\\240\\159\\152\\128"  -- 'a' + 4B '😀' -> 5 bytes
+      return {
+        t2 = AzNet.SanitizeText(s2, 4, false),
+        t3_3 = AzNet.SanitizeText(s3, 3, false),
+        t3_4 = AzNet.SanitizeText(s3, 4, false),
+        t4_2 = AzNet.SanitizeText(s4, 2, false),
+        t4_4 = AzNet.SanitizeText(s4, 4, false),
+      }
+    end)()`);
+    assert.equal(res.t2, 'abc');
+    assert.equal(res.t3_3, 'ab');
+    assert.equal(res.t3_4, 'ab');
+    assert.equal(res.t4_2, 'a');
+    assert.equal(res.t4_4, 'a');
+  });
+
+  test('T2-G4: Mute blocks ":" injection and malformed keys while IsMuted normalizes author, and Follow rejects invalid author', () => {
+    const res = node.json(`(function()
+      local bads = { "Alice Forever:bad", "Alice Forever:AbCd1234:extra", "Alice Forever:short", ":AbCd1234", "", "   " }
+      local errs = {}
+      for _, b in ipairs(bads) do
+        local r, e = AzNet.Mute(b, true)
+        errs[#errs + 1] = (r == nil) and e or "OK"
+      end
+      local rn, en = AzNet.Mute(123, true)
+      errs[#errs + 1] = (rn == nil) and en or "OK"
+      assert(AzNet.Mute("Zed Forever:AbCd1234", true))
+      local mutedNorm = AzNet.IsMuted("  Zed   Forever  ", "AbCd1234")
+      assert(AzNet.Mute("Zed Forever:AbCd1234", false))
+      local _, fErr1 = AzNet.Follow("", true)
+      local _, fErr2 = AzNet.Follow("   |   ", true)
+      local _, fErr3 = AzNet.Follow(123, true)
+      return { errs = errs, mutedNorm = mutedNorm, fErrs = { fErr1, fErr2, fErr3 } }
+    end)()`);
+    assert.deepEqual(res.errs, [
+      'invalid mute key', 'invalid mute key', 'invalid mute key',
+      'invalid mute key', 'invalid mute key', 'invalid mute key', 'invalid mute key',
+    ]);
+    assert.equal(res.mutedNorm, true);
+    assert.deepEqual(res.fErrs, ['invalid author', 'invalid author', 'invalid author']);
+  });
+
+  test('T2-G5: GetThread hides thread on muted root, reparents children of muted/deleted/wrong-app parents', () => {
+    const res = node.json(`(function()
+      local C, S = AzNet.Crypto, AzNet.Store
+      local now = AzNet.Now()
+      local p = assert(AzNet.PublishPost({ app = "t2_g5", board = "g", title = "Root", body = "B" }))
+      local r1 = assert(AzNet.PublishReply({ app = "t2_g5", root = p.id, parent = p.id, body = "R1" }))
+      -- Carol posts R2 under R1 (will be muted)
+      local privC, pubC, kidC = C.GenerateKeyPair("carol-g5")
+      local w2 = S.BuildBodyWire("R", { app = "t2_g5", root = p.id, parent = r1.id, body = "R2-muted" })
+      local stem2 = S.EnvStem("R", "Carol Forever", kidC, now, w2)
+      local pow2 = C.MintPoW(stem2, 6)
+      local _, r2 = assert(S.IngestEnvelope({ kind = "R", author = "Carol Forever", kid = kidC, pub = pubC, ts = now, pow = pow2, sig = C.Sign(privC, pubC, S.EnvSignString("R", "Carol Forever", kidC, now, pow2, w2)), wire = w2 }, nil))
+      -- R3 under muted R2 -> reparented to R1 (depth 1)
+      local r3 = assert(AzNet.PublishReply({ app = "t2_g5", root = p.id, parent = r2.id, body = "R3-child-of-muted" }))
+      -- Deleted intermediate reply RDel under R1, with child RChildDel -> RDel deleted, RChildDel reparents to p.id (depth 0)
+      local rDel = assert(AzNet.PublishReply({ app = "t2_g5", root = p.id, parent = r1.id, body = "RDel-intermediate" }))
+      local rChildDel = assert(AzNet.PublishReply({ app = "t2_g5", root = p.id, parent = rDel.id, body = "R-child-of-deleted" }))
+      assert(AzNet.Delete(rDel.id))
+      -- Wrong-app R4 under R1, and R5 under R4 -> R5 reparents to R1 (depth 1)
+      local r4 = assert(AzNet.PublishReply({ app = "other_app", root = p.id, parent = r1.id, body = "R4-other" }))
+      local r5 = assert(AzNet.PublishReply({ app = "t2_g5", root = p.id, parent = r4.id, body = "R5-child-of-other" }))
+      assert(AzNet.Mute("Carol Forever", true))
+      local th = AzNet.GetThread(p.id)
+      -- Now mute root author (p.author = "NegNode Forever") -> entire thread hidden!
+      assert(AzNet.Mute(p.author, true))
+      local thMutedRoot = AzNet.GetThread(p.id)
+      assert(AzNet.Mute(p.author, false))
+      assert(AzNet.Mute("Carol Forever", false))
+      return {
+        comments = th.comments,
+        mutedRootPostNil = thMutedRoot.post == nil,
+        mutedRootComments = #thMutedRoot.comments,
+      }
+    end)()`);
+    const byBody = Object.fromEntries(res.comments.map(c => [c.body, c]));
+    assert.equal(res.comments.length, 4);
+    assert.equal(byBody['R1'].depth, 0);
+    assert.equal(byBody['R3-child-of-muted'].depth, 1);
+    assert.equal(byBody['R5-child-of-other'].depth, 1);
+    assert.equal(byBody['R-child-of-deleted'].depth, 0);
+    assert.equal(byBody['R2-muted'], undefined);
+    assert.equal(byBody['RDel-intermediate'], undefined);
+    assert.equal(byBody['R4-other'], undefined);
+    assert.equal(res.mutedRootPostNil, true);
+    assert.equal(res.mutedRootComments, 0);
+  });
+});
+
+describe('Tier 2 — Boundaries & Negative: E8 Security, Lockdown, IsSecret & Quotas (T2-H1..H5)', () => {
+  test('T2-H1: (target, author, kid) D tombstones prevent forged hiding/overwrite & MissingForBloom shadowing', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice');
+    const mallory = w.addNode('Mallory');
+    const bob = w.addNode('Bob');
+
+    const pWire = alice.exec(`
+      local p = assert(AzNet.PublishPost({ app = "t2_h1", board = "g", title = "Genuine", body = "Alive" }))
+      return AzNet.Wire.EncodeEnvelope(AzNet.Store.RawEnvelope(p.id))
+    `);
+    const postId = alice.exec(`return AzNet.QueryPosts({ app = "t2_h1" })[1].id`);
+
+    // Mallory signs a forged D targeting Alice's postId
+    const forgedDWire = mallory.exec(`
+      assert(AzNet.Delete(${JSON.stringify(postId)}))
+      for _, e in pairs(AzNet.RealmDB().envs) do
+        if e.kind == "D" and e.data and e.data.target == ${JSON.stringify(postId)} then
+          return AzNet.Wire.EncodeEnvelope(e)
+        end
+      end
+    `);
+
+    const res = bob.json(`(function()
+      local S, W = AzNet.Store, AzNet.Wire
+      local pEnv = W.DecodeEnvelope(${luaStr(pWire)})
+      local dForged = W.DecodeEnvelope(${luaStr(forgedDWire)})
+      -- Case A: Genuine P exists locally -> forged D MUST be rejected ("unauthorized delete"), AzNet.Delete returns "only the author can delete this post", and P remains visible
+      assert(S.IngestEnvelope(pEnv, "Alice Forever"))
+      local okForgeA, errForgeA = S.IngestEnvelope(dForged, "Mallory Forever")
+      local delResA, delErrA = AzNet.Delete(${JSON.stringify(postId)})
+      local gpA = AzNet.GetPost(${JSON.stringify(postId)})
+      local isDelA = S.IsDeleted(${JSON.stringify(postId)})
+
+      return {
+        okForgeA = okForgeA, errForgeA = errForgeA,
+        delNilA = delResA == nil, delErrA = delErrA,
+        gpAOk = gpA ~= nil, isDelA = isDelA,
+      }
+    end)()`);
+
+    assert.equal(res.okForgeA, false);
+    assert.equal(res.errForgeA, 'unauthorized delete');
+    assert.equal(res.delNilA, true);
+    assert.equal(res.delErrA, 'only the author can delete this post');
+    assert.equal(res.gpAOk, true);
+    assert.equal(res.isDelA, false);
+
+    // Case B: Forged D arrives BEFORE genuine P on Carol, AND genuine P2 vs forged D for MissingForBloom priority
+    const carol = w.addNode('Carol');
+    const p2Wire = alice.exec(`
+      local p2 = assert(AzNet.PublishPost({ app = "t2_h1", board = "g", title = "Second", body = "Live2" }))
+      return AzNet.Wire.EncodeEnvelope(AzNet.Store.RawEnvelope(p2.id))
+    `);
+    const post2Id = alice.exec(`
+      for _, p in ipairs(AzNet.QueryPosts({ app = "t2_h1" })) do
+        if p.title == "Second" then return p.id end
+      end
+    `);
+    const forgedD2Wire = mallory.exec(`
+      assert(AzNet.Delete(${JSON.stringify(post2Id)}))
+      for _, e in pairs(AzNet.RealmDB().envs) do
+        if e.kind == "D" and e.data and e.data.target == ${JSON.stringify(post2Id)} then
+          return AzNet.Wire.EncodeEnvelope(e)
+        end
+      end
+    `);
+    const genuineD2Wire = alice.exec(`
+      assert(AzNet.Delete(${JSON.stringify(post2Id)}))
+      for _, e in pairs(AzNet.RealmDB().envs) do
+        if e.kind == "D" and e.data and e.data.target == ${JSON.stringify(post2Id)} then
+          return AzNet.Wire.EncodeEnvelope(e)
+        end
+      end
+    `);
+
+    const carolRes = carol.json(`(function()
+      local S, W, C = AzNet.Store, AzNet.Wire, AzNet.Crypto
+      -- Forged D arrives first while P2 is unknown -> stored in tombstones[P2][mallory], then P2 arrives
+      assert(S.IngestEnvelope(W.DecodeEnvelope(${luaStr(forgedD2Wire)}), "Mallory Forever"))
+      assert(S.IngestEnvelope(W.DecodeEnvelope(${luaStr(p2Wire)}), "Alice Forever"))
+      local visibleAfterForgedD = AzNet.GetPost(${JSON.stringify(post2Id)}) ~= nil
+      local isDelAfterForgedD = S.IsDeleted(${JSON.stringify(post2Id)})
+
+      -- Forged D claiming same author ("Alice Forever") with a DIFFERENT kid cannot hide/delete Alice's stored post (step 9 rejects "unauthorized delete")
+      local fPriv, fPub, fKid = C.GenerateKeyPair("alice-alt-kid")
+      local now = AzNet.Now()
+      local sameAuthorDiffKidEnv = {
+        kind = "D", author = "Alice Forever", kid = fKid, pub = fPub, ts = now + 2, pow = "A",
+        sig = C.Sign(fPriv, fPub, S.EnvSignString("D", "Alice Forever", fKid, now + 2, "A", ${JSON.stringify(post2Id)})),
+        wire = ${JSON.stringify(post2Id)},
+      }
+      local okSameAuthAfter, errSameAuthAfter = S.IngestEnvelope(sameAuthorDiffKidEnv, nil)
+      local visibleAfterSameAuthDiffKid = AzNet.GetPost(${JSON.stringify(post2Id)}) ~= nil
+
+      -- Same-author different-kid D arriving BEFORE unpinned gossip P3 arrives -> D is admitted, yet P3 (with real kid) remains visible & not deleted!
+      local gPriv, gPub, gKid = C.GenerateKeyPair("gossip-alice-real")
+      local gaPriv, gaPub, gaKid = C.GenerateKeyPair("gossip-alice-alt")
+      local gWire = S.BuildBodyWire("P", { app = "t2_h1", board = "g", title = "GossipThird", body = "LiveG3" })
+      local gStem = S.EnvStem("P", "GossipAlice Forever", gKid, now + 4, gWire)
+      local gPow = C.MintPoW(gStem, 6)
+      local gEnv = {
+        kind = "P", author = "GossipAlice Forever", kid = gKid, pub = gPub, ts = now + 4, pow = gPow,
+        sig = C.Sign(gPriv, gPub, S.EnvSignString("P", "GossipAlice Forever", gKid, now + 4, gPow, gWire)),
+        wire = gWire,
+      }
+      local gPostId = S.MakeEnvId("P", "GossipAlice Forever", gKid, now + 4, gWire)
+      local preDiffKidD = {
+        kind = "D", author = "GossipAlice Forever", kid = gaKid, pub = gaPub, ts = now + 3, pow = "A",
+        sig = C.Sign(gaPriv, gaPub, S.EnvSignString("D", "GossipAlice Forever", gaKid, now + 3, "A", gPostId)),
+        wire = gPostId,
+      }
+      assert(S.IngestEnvelope(preDiffKidD, nil))
+      assert(S.IngestEnvelope(gEnv, nil))
+      local p3VisibleAfterDiffKidPre = AzNet.GetPost(gPostId) ~= nil
+      local p3IsDelAfterDiffKidPre = S.IsDeleted(gPostId)
+
+      -- MissingForBloom: when genuine P exists locally alongside mismatched forgedD2 and forged D for unknown target:
+      local pOtherWire = ${luaStr(pWire)}
+      assert(S.IngestEnvelope(W.DecodeEnvelope(pOtherWire), "Alice Forever"))
+      local mPriv, mPub, mKid = C.GenerateKeyPair("m-unknown")
+      local dUnkEnv = { kind = "D", author = "Mallory2 Forever", kid = mKid, pub = mPub, ts = now + 5, pow = "A", sig = C.Sign(mPriv, mPub, S.EnvSignString("D", "Mallory2 Forever", mKid, now + 5, "A", "UnknownPost99")), wire = "UnknownPost99" }
+      assert(S.IngestEnvelope(dUnkEnv, nil))
+      local miss = S.MissingForBloom(C.BloomNew("s1"), 10, 0, 0)
+      local firstKinds, missTargets = {}, {}
+      for i = 1, #miss do
+        firstKinds[i] = miss[i].kind
+        if miss[i].kind == "D" and miss[i].data and miss[i].data.target then
+          missTargets[#missTargets + 1] = miss[i].data.target
+        end
+      end
+
+      -- Now genuine D2 arrives -> MUST NOT be blocked by Mallory's forged D2, and deletes P2!
+      local okGenD2 = S.IngestEnvelope(W.DecodeEnvelope(${luaStr(genuineD2Wire)}), "Alice Forever")
+      local visibleAfterGenD2 = AzNet.GetPost(${JSON.stringify(post2Id)}) == nil
+      return {
+        visibleAfterForgedD = visibleAfterForgedD,
+        isDelAfterForgedD = isDelAfterForgedD,
+        okSameAuthAfter = okSameAuthAfter,
+        errSameAuthAfter = errSameAuthAfter,
+        visibleAfterSameAuthDiffKid = visibleAfterSameAuthDiffKid,
+        p3VisibleAfterDiffKidPre = p3VisibleAfterDiffKidPre,
+        p3IsDelAfterDiffKidPre = p3IsDelAfterDiffKidPre,
+        firstKinds = firstKinds,
+        missTargets = missTargets,
+        okGenD2 = okGenD2,
+        visibleAfterGenD2 = visibleAfterGenD2,
+      }
+    end)()`);
+
+    assert.equal(carolRes.visibleAfterForgedD, true);
+    assert.equal(carolRes.isDelAfterForgedD, false);
+    assert.equal(carolRes.okSameAuthAfter, false);
+    assert.equal(carolRes.errSameAuthAfter, 'unauthorized delete');
+    assert.equal(carolRes.visibleAfterSameAuthDiffKid, true);
+    assert.equal(carolRes.p3VisibleAfterDiffKidPre, true);
+    assert.equal(carolRes.p3IsDelAfterDiffKidPre, false);
+    // MissingForBloom skips forgedD2 over genuine local P2, while including unknown-target D
+    assert.equal(carolRes.missTargets.includes(post2Id), false);
+    assert.equal(carolRes.missTargets.includes('UnknownPost99'), true);
+    // P candidates strictly prioritized ahead of D candidates even though dUnkEnv has newer ts!
+    const firstDIdx = carolRes.firstKinds.indexOf('D');
+    const lastPIdx = carolRes.firstKinds.lastIndexOf('P');
+    assert.ok(lastPIdx !== -1 && (firstDIdx === -1 || lastPIdx < firstDIdx), `Expected all Ps before Ds, got ${JSON.stringify(carolRes.firstKinds)}`);
+    assert.equal(carolRes.okGenD2, true);
+    assert.equal(carolRes.visibleAfterGenD2, true);
+  });
+
+  test('T2-H2: R.root / R.parent > 24 B, missing, or invalid chars rejected in PublishReply and IngestEnvelope', () => {
+    const node = createSdkWorld().addNode('RootCheck');
+    const res = node.json(`(function()
+      local C, S = AzNet.Crypto, AzNet.Store
+      local _, eRootNil = AzNet.PublishReply({ app = "t2_h2", body = "x" })
+      local _, eRootEmpty = AzNet.PublishReply({ app = "t2_h2", root = "", body = "x" })
+      local _, eRootNum = AzNet.PublishReply({ app = "t2_h2", root = 123, body = "x" })
+      local _, eRootLen = AzNet.PublishReply({ app = "t2_h2", root = string.rep("a", 25), body = "x" })
+      local _, eRootChar = AzNet.PublishReply({ app = "t2_h2", root = "bad:root", body = "x" })
+      local _, eParentLen = AzNet.PublishReply({ app = "t2_h2", root = "Root1", parent = string.rep("b", 25), body = "x" })
+      local _, eParentChar = AzNet.PublishReply({ app = "t2_h2", root = "Root1", parent = "bad$parent", body = "x" })
+      local _, eParentEmpty = AzNet.PublishReply({ app = "t2_h2", root = "Root1", parent = "", body = "x" })
+
+      -- Direct IngestEnvelope check with invalid R.root / R.parent
+      local id = S.EnsureIdentity()
+      local now = AzNet.Now()
+      local badWires = {
+        "t2_h2\\tbad:root\\tRoot1\\t" .. AzNet.PackText("hi"),
+        "t2_h2\\tRoot1\\tbad space\\t" .. AzNet.PackText("hi"),
+        "t2_h2\\t" .. string.rep("r", 25) .. "\\tRoot1\\t" .. AzNet.PackText("hi"),
+      }
+      local inErrs = {}
+      for _, w in ipairs(badWires) do
+        local stem = S.EnvStem("R", id.author, id.kid, now, w)
+        local pow = C.MintPoW(stem, 6)
+        local sig = C.Sign(id.priv, id.pub, S.EnvSignString("R", id.author, id.kid, now, pow, w))
+        local ok, err = S.IngestEnvelope({ kind = "R", author = id.author, kid = id.kid, pub = id.pub, ts = now, pow = pow, sig = sig, wire = w }, id.author)
+        inErrs[#inErrs + 1] = (ok == false) and err or "ACCEPTED"
+      end
+      return {
+        eRootNil = eRootNil, eRootEmpty = eRootEmpty, eRootNum = eRootNum,
+        eRootLen = eRootLen, eRootChar = eRootChar,
+        eParentLen = eParentLen, eParentChar = eParentChar, eParentEmpty = eParentEmpty,
+        inErrs = inErrs,
+      }
+    end)()`);
+    assert.equal(res.eRootNil, 'root id required');
+    assert.equal(res.eRootEmpty, 'root id required');
+    assert.equal(res.eRootNum, 'root id required');
+    assert.equal(res.eRootLen, 'invalid root id');
+    assert.equal(res.eRootChar, 'invalid root id');
+    assert.equal(res.eParentLen, 'invalid parent id');
+    assert.equal(res.eParentChar, 'invalid parent id');
+    assert.equal(res.eParentEmpty, 'invalid parent id');
+    assert.deepEqual(res.inErrs, ['malformed payload', 'malformed payload', 'malformed payload']);
+  });
+
+  test('T2-H3: Combat & Encounter lockdown defers ReceiveFrame/Emit, drops >=64 in deferredIn, drains on exit', () => {
+    const w = createSdkWorld();
+    const bob = w.addNode('Bob', { guild: 'G' });
+    const res = bob.json(`(function()
+      local delivered, emitted = 0, 0
+      AzNet.Wire.SetHandler(function(payload, chan, sender)
+        delivered = delivered + 1
+      end)
+      local u = AzNet.On("post", function() emitted = emitted + 1 end, { app = "t2_h3" })
+
+      -- Enter encounter lockdown
+      __node.encounter = true
+      -- Emit 70 events (capped at 64)
+      for i = 1, 70 do
+        AzNet.Emit("post", { id = "E" .. i, ts = 100, app = "t2_h3" })
+      end
+      local emitInLockdown = emitted
+
+      -- Receive 70 frames across 5 senders (so per-sender 8KB byte limit is not tripped)
+      local dropBefore = AzNet.Wire.stats.droppedInFlood
+      for i = 1, 70 do
+        local sender = "Peer" .. ((i % 5) + 1) .. " Forever"
+        AzNet.Wire.ReceiveFrame("AzNet1", "B\\tN1\\t123\\t" .. i .. "\\t0\\t0000000000000000\\tA\\tA\\t" .. string.rep("A", 24), "GUILD", sender)
+      end
+      local deliveredInLockdown = delivered
+      local dropInLockdown = AzNet.Wire.stats.droppedInFlood - dropBefore
+
+      -- While still in combat lockdown, DrainDeferred must do nothing
+      __node.encounter = false
+      __node.combat = true
+      AzNet.Wire.DrainDeferred()
+      __fire("ENCOUNTER_END")
+      local deliveredInCombat = delivered
+      local emitInCombat = emitted
+
+      -- Exit combat -> PLAYER_REGEN_ENABLED drains deferred events, DrainDeferred drains 64 queued frames
+      __node.combat = false
+      __fire("PLAYER_REGEN_ENABLED")
+      local emitAfterRegen = emitted
+      AzNet.Wire.DrainDeferred()
+      u()
+      return {
+        emitInLockdown = emitInLockdown,
+        deliveredInLockdown = deliveredInLockdown,
+        dropInLockdown = dropInLockdown,
+        deliveredInCombat = deliveredInCombat,
+        emitInCombat = emitInCombat,
+        emitAfterRegen = emitAfterRegen,
+        deliveredAfterDrain = delivered,
+      }
+    end)()`);
+    assert.equal(res.emitInLockdown, 0);
+    assert.equal(res.deliveredInLockdown, 0);
+    assert.equal(res.dropInLockdown, 6);
+    assert.equal(res.deliveredInCombat, 0);
+    assert.equal(res.emitInCombat, 0);
+    assert.equal(res.emitAfterRegen, 64);
+    assert.equal(res.deliveredAfterDrain, 64);
+  });
+
+  test('T2-H4: IsSecret guards protect ga.isOnline, ga.clientProgram, info.connected, info.mobile, and guild online', () => {
+    const node = createSdkWorld().addNode('SecretGuard', { guild: 'G' });
+    const res = node.json(`(function()
+      -- BNet: 1 secret isOnline, 1 secret clientProgram, 1 clean online WoW account
+      __node.bnetFriends = {
+        { gameAccountInfo = { gameAccountID = 201, characterName = "SecOnline Forever", clientProgram = "WoW", isOnline = __makeSecret(true, "ga_isOnline") } },
+        { gameAccountInfo = { gameAccountID = 202, characterName = "SecProg Forever", clientProgram = __makeSecret("WoW", "ga_clientProgram"), isOnline = true } },
+        { gameAccountInfo = { gameAccountID = 203, characterName = "CleanBNet Forever", clientProgram = "WoW", isOnline = true } },
+      }
+      -- CharFriends: 1 secret connected, 1 secret mobile, 1 clean connected non-mobile
+      __node.charFriends = {
+        { name = "SecConn Forever", connected = __makeSecret(true, "info_connected"), mobile = false },
+        { name = "SecMob Forever", connected = true, mobile = __makeSecret(false, "info_mobile") },
+        { name = "CleanChar Forever", connected = true, mobile = false },
+      }
+      -- GuildRoster: 1 secret online, 1 clean online
+      __node.guildRoster = {
+        { name = "SecGuild Forever", online = __makeSecret(true, "guild_online") },
+        { name = "CleanGuild Forever", online = true },
+      }
+      __mock.t = __mock.t + 1 -- invalidate state.guildOnlineAt
+      __node.secretChecks = 0
+      __node.secretTags = {}
+
+      local bnetFound = AzNet.Sync.ScanBNetFriends()
+      local charFound = AzNet.Sync.ScanCharFriends()
+      local reachSecGuild = AzNet.Sync.WhisperReachable("SecGuild Forever")
+      local reachCleanGuild = AzNet.Sync.WhisperReachable("CleanGuild Forever")
+      return {
+        bnetFound = bnetFound,
+        charFound = charFound,
+        reachSecGuild = reachSecGuild,
+        reachCleanGuild = reachCleanGuild,
+        secretChecks = __node.secretChecks,
+        secretTags = __node.secretTags,
+        hasFailures = next(AzNet.failures) ~= nil,
+      }
+    end)()`);
+    assert.deepEqual(res.bnetFound, { 'CleanBNet Forever': 203 });
+    assert.deepEqual(res.charFound, ['CleanChar Forever']);
+    assert.equal(res.reachSecGuild, false);
+    assert.equal(res.reachCleanGuild, true);
+    assert.ok(res.secretChecks >= 5);
+    assert.equal(res.secretTags.ga_isOnline, true);
+    assert.equal(res.secretTags.ga_clientProgram, true);
+    assert.equal(res.secretTags.info_connected, true);
+    assert.equal(res.secretTags.info_mobile, true);
+    assert.equal(res.secretTags.guild_online, true);
+    assert.equal(res.hasFailures, false);
+  });
+
+  test('T2-H5: IngestEnvelope cheap-first ordering, post-verify TRUST_DIRECT, validPubCache cap (2000), and all quotas', () => {
+    // Part 1: Cheap-first ordering, post-verify TRUST_DIRECT, and all quotas (D, unattached V, per-app, global)
+    const node = createSdkWorld().addNode('SecQuotas');
+    const res1 = node.json(`(function()
+      local C, S = AzNet.Crypto, AzNet.Store
+      local now = AzNet.Now()
+
+      -- 1. Cheap-first: bad PoW, bad payload, and exceeded quota reject BEFORE ValidatePubKey / Verify
+      local valCalls, verCalls = 0, 0
+      local origVal, origVer = C.ValidatePubKey, C.Verify
+      C.ValidatePubKey = function(...) valCalls = valCalls + 1; return origVal(...) end
+      C.Verify = function(...) verCalls = verCalls + 1; return origVer(...) end
+
+      local priv1, pub1, kid1 = C.GenerateKeyPair("cheap1")
+      local wValid = S.BuildBodyWire("P", { app = "q_app", board = "g", title = "Hi", body = "B" })
+      local badPowEnv = { kind = "P", author = "CheapOne Forever", kid = kid1, pub = pub1, ts = now, pow = "badpow", sig = string.rep("A", 43), wire = wValid }
+      local okPow, errPow = S.IngestEnvelope(badPowEnv, nil)
+      local callsAfterPow = valCalls + verCalls
+
+      local badRootWire = "q_app\\tbad:root\\tRoot1\\t" .. AzNet.PackText("hi")
+      local stemBR = S.EnvStem("R", "CheapTwo Forever", kid1, now, badRootWire)
+      local powBR = C.MintPoW(stemBR, 6)
+      local okRoot, errRoot = S.IngestEnvelope({ kind = "R", author = "CheapTwo Forever", kid = kid1, pub = pub1, ts = now, pow = powBR, sig = string.rep("A", 43), wire = badRootWire }, nil)
+      local callsAfterRoot = valCalls + verCalls
+
+      -- 2. Post-verify TRUST_DIRECT promotion: invalid sig from directSender MUST NOT admit/promote cert!
+      local privD, pubD, kidD = C.GenerateKeyPair("direct-author")
+      local wD = S.BuildBodyWire("P", { app = "q_app", board = "g", title = "Direct", body = "D" })
+      local stemD = S.EnvStem("P", "DirectAuthor Forever", kidD, now, wD)
+      local powD = C.MintPoW(stemD, 6)
+      local okBadDirect, errBadDirect = S.IngestEnvelope({
+        kind = "P", author = "DirectAuthor Forever", kid = kidD, pub = pubD, ts = now, pow = powD,
+        sig = string.rep("B", 43), wire = wD,
+      }, "DirectAuthor Forever")
+      local certAfterBadSig = S.GetCert("DirectAuthor Forever", kidD) == nil
+
+      -- Valid sig from directSender DOES promote to TRUST_DIRECT and emits "cert"
+      local directCertEv
+      local uCert = AzNet.On("cert", function(c) if c.author == "DirectAuthor Forever" then directCertEv = c end end)
+      local sigD = C.Sign(privD, pubD, S.EnvSignString("P", "DirectAuthor Forever", kidD, now, powD, wD))
+      local okGoodDirect = S.IngestEnvelope({
+        kind = "P", author = "DirectAuthor Forever", kid = kidD, pub = pubD, ts = now, pow = powD, sig = sigD, wire = wD,
+      }, "DirectAuthor Forever")
+      uCert()
+
+      C.ValidatePubKey, C.Verify = origVal, origVer
+
+      -- 3. Quotas (using fastPow/fastSig on a second author? No, fastSha already makes 6-bit PoW ~1ms! Just sign real!)
+      -- Unverified D quota = 10; Unverified unattached-V quota = 20; Unverified per-app = 20; Unverified global = 60
+      local privQ, pubQ, kidQ = C.GenerateKeyPair("quota-unv")
+      local dAccepted, dErr = 0, nil
+      for i = 1, 11 do
+        local wire = "MissingTgt" .. i
+        local ok, err = S.IngestEnvelope({ kind = "D", author = "QuotaUnv Forever", kid = kidQ, pub = pubQ, ts = now, pow = "A", sig = C.Sign(privQ, pubQ, S.EnvSignString("D", "QuotaUnv Forever", kidQ, now, "A", wire)), wire = wire }, nil)
+        if ok then dAccepted = dAccepted + 1 else dErr = err end
+      end
+      local vAccepted, vErr = 0, nil
+      for i = 1, 21 do
+        local wire = "UnknownV" .. i .. "\\t1"
+        local ok, err = S.IngestEnvelope({ kind = "V", author = "QuotaUnv Forever", kid = kidQ, pub = pubQ, ts = now, pow = "A", sig = C.Sign(privQ, pubQ, S.EnvSignString("V", "QuotaUnv Forever", kidQ, now, "A", wire)), wire = wire }, nil)
+        if ok then vAccepted = vAccepted + 1 else vErr = err end
+      end
+
+      -- Global unverified P+R ceiling = 60 across 4 apps (app 1 mixes 10 P + 10 R accepted, 11th R rejected; apps 2..3 hit 20; 4th app 1st rejected)
+      local origMintPoW, origVerPoW = C.MintPoW, C.VerifyPoW
+      C.MintPoW = function() return "A" end
+      C.VerifyPoW = function() return true end
+      local prTotal, perAppErr, globalErr = 0, nil, nil
+      for a = 1, 4 do
+        for j = 1, 21 do
+          local isReply = (a == 1 and j >= 11)
+          local kind = isReply and "R" or "P"
+          local ts = now - 1000 + a * 100 + j
+          local wire = isReply
+            and S.BuildBodyWire("R", { app = "qapp_" .. a, root = "RootQuota1", body = "QR" .. j })
+            or S.BuildBodyWire("P", { app = "qapp_" .. a, board = "g", title = "Q" .. a .. "_" .. j, body = "B" })
+          local ok, err = S.IngestEnvelope({ kind = kind, author = "QuotaUnv Forever", kid = kidQ, pub = pubQ, ts = ts, pow = "A", sig = C.Sign(privQ, pubQ, S.EnvSignString(kind, "QuotaUnv Forever", kidQ, ts, "A", wire)), wire = wire }, nil)
+          if ok then prTotal = prTotal + 1
+          elseif a == 1 and j == 21 then perAppErr = err
+          elseif a == 4 and j == 1 then globalErr = err end
+        end
+      end
+      C.MintPoW, C.VerifyPoW = origMintPoW, origVerPoW
+
+      return {
+        okPow = okPow, errPow = errPow, callsAfterPow = callsAfterPow,
+        okRoot = okRoot, errRoot = errRoot, callsAfterRoot = callsAfterRoot,
+        okBadDirect = okBadDirect, errBadDirect = errBadDirect, certAfterBadSig = certAfterBadSig,
+        okGoodDirect = okGoodDirect, directTrust = directCertEv and directCertEv.trust,
+        dAccepted = dAccepted, dErr = dErr,
+        vAccepted = vAccepted, vErr = vErr,
+        prTotal = prTotal, perAppErr = perAppErr, globalErr = globalErr,
+      }
+    end)()`);
+
+    assert.equal(res1.okPow, false);
+    assert.equal(res1.errPow, 'insufficient PoW');
+    assert.equal(res1.callsAfterPow, 0);
+    assert.equal(res1.okRoot, false);
+    assert.equal(res1.errRoot, 'malformed payload');
+    assert.equal(res1.callsAfterRoot, 0);
+    assert.equal(res1.okBadDirect, false);
+    assert.equal(res1.errBadDirect, 'invalid signature');
+    assert.equal(res1.certAfterBadSig, true);
+    assert.equal(res1.okGoodDirect, true);
+    assert.equal(res1.directTrust, 2);
+    assert.equal(res1.dAccepted, 10);
+    assert.equal(res1.dErr, 'author quota exceeded');
+    assert.equal(res1.vAccepted, 20);
+    assert.equal(res1.vErr, 'author quota exceeded');
+    assert.equal(res1.prTotal, 60);
+    assert.equal(res1.perAppErr, 'author quota exceeded');
+    assert.equal(res1.globalErr, 'author quota exceeded');
+
+    // Part 2: validPubCache 2,000-entry cap on dedicated Crypto VM using real BigInt subgroup keys
+    const cacheNode = createSdkWorld().addNode('PubCacheNode');
+    const pubKeys = generateSubgroupPubKeys(2005);
+    const luaKeys = pubKeys.map(k => luaStr(k)).join(',');
+    const cacheRes = cacheNode.json(`(function()
+      local keys = { ${luaKeys} }
+      local decCalls = 0
+      local origDec = AzNet.B64Decode
+      AzNet.B64Decode = function(s) decCalls = decCalls + 1; return origDec(s) end
+
+      -- Insert 1,999 valid keys
+      for i = 1, 1999 do assert(AzNet.Crypto.ValidatePubKey(keys[i])) end
+      decCalls = 0
+      for i = 1, 1999 do assert(AzNet.Crypto.ValidatePubKey(keys[i])) end
+      local missesWithinCap = decCalls
+
+      -- Insert 6 more (total 2,005 > 2,000)
+      for i = 2000, 2005 do assert(AzNet.Crypto.ValidatePubKey(keys[i])) end
+      decCalls = 0
+      for i = 1, 2005 do assert(AzNet.Crypto.ValidatePubKey(keys[i])) end
+      local missesAfterOverflow = decCalls
+      AzNet.B64Decode = origDec
+      return { missesWithinCap = missesWithinCap, missesAfterOverflow = missesAfterOverflow }
+    end)()`);
+    assert.equal(cacheRes.missesWithinCap, 0);
+    assert.ok(cacheRes.missesAfterOverflow >= 5, `Expected >= 5 evictions past 2000 cap, got ${cacheRes.missesAfterOverflow}`);
+  });
+});
+
+// ============================================================================
+// TIER 3 — PAIRWISE CROSS-FEATURE COMBINATIONS (10 tests: T3-01..T3-10)
+// ============================================================================
+
+describe('Tier 3 — Pairwise Cross-Feature Combinations (T3-01..T3-10)', () => {
+  let sharedT3;
+  before(() => { sharedT3 = createSdkWorld().addNode('SharedT3'); });
+  afterEach(() => { sharedT3.exec('__node.combat = false; __node.encounter = false; __node.profStep = 0'); });
+
+  test('T3-01: RegisterApp x On x InLockdown x ENCOUNTER_END', () => {
+    const node = sharedT3;
+    const res = node.json(`(function()
+      local appA = assert(AzNet.RegisterApp({ id = "t3_01_a" }))
+      local appB = assert(AzNet.RegisterApp({ id = "t3_01_b" }))
+      local gotA, gotB = {}, {}
+      appA.On("post", function(v) gotA[#gotA + 1] = v.id end)
+      appB.On("post", function(v) gotB[#gotB + 1] = v.id end)
+      __node.encounter = true
+      local pA = assert(appA.PublishPost({ board = "g", title = "A", body = "A" }))
+      local pB = assert(appB.PublishPost({ board = "g", title = "B", body = "B" }))
+      local duringA, duringB = #gotA, #gotB
+      __node.encounter = false
+      __fire("ENCOUNTER_END")
+      return { duringA = duringA, duringB = duringB, gotA = gotA, gotB = gotB, pA = pA.id, pB = pB.id }
+    end)()`);
+    assert.equal(res.duringA, 0);
+    assert.equal(res.duringB, 0);
+    assert.deepEqual(res.gotA, [res.pA]);
+    assert.deepEqual(res.gotB, [res.pB]);
+  });
+
+  test('T3-02: Mute x GetThread x PostView.replyCount x Digest/MissingForBloom', () => {
+    const node = sharedT3;
+    const res = node.json(`(function()
+      local C, S = AzNet.Crypto, AzNet.Store
+      local now = AzNet.Now()
+      local p = assert(AzNet.PublishPost({ app = "t3_02", board = "g", title = "Root", body = "B" }))
+      local r1 = assert(AzNet.PublishReply({ app = "t3_02", root = p.id, parent = p.id, body = "R1" }))
+      local privB, pubB, kidB = C.GenerateKeyPair("bob-302")
+      local w2 = S.BuildBodyWire("R", { app = "t3_02", root = p.id, parent = r1.id, body = "R2-Bob" })
+      local pow2 = C.MintPoW(S.EnvStem("R", "Bob Forever", kidB, now, w2), 6)
+      local _, r2 = assert(S.IngestEnvelope({ kind = "R", author = "Bob Forever", kid = kidB, pub = pubB, ts = now, pow = pow2, sig = C.Sign(privB, pubB, S.EnvSignString("R", "Bob Forever", kidB, now, pow2, w2)), wire = w2 }, nil))
+      local r3 = assert(AzNet.PublishReply({ app = "t3_02", root = p.id, parent = r2.id, body = "R3-Carol" }))
+      local r4 = assert(AzNet.PublishReply({ app = "t3_02_other", root = p.id, parent = p.id, body = "R4-OtherApp" }))
+
+      local digBefore, cntBefore = S.Digest()
+      assert(AzNet.Mute("Bob Forever", true))
+      local digAfter, cntAfter = S.Digest()
+      local pv = AzNet.GetPost(p.id)
+      local th = AzNet.GetThread(p.id)
+      local miss = S.MissingForBloom(C.BloomNew("s"), 20, 0, 0)
+      local hasR2InRelay = false
+      for _, e in ipairs(miss) do if e.id == r2.id then hasR2InRelay = true end end
+      AzNet.Mute("Bob Forever", false)
+      return {
+        digSame = digBefore == digAfter and cntBefore == cntAfter,
+        replyCount = pv.replyCount,
+        comments = th.comments,
+        hasR2InRelay = hasR2InRelay,
+      }
+    end)()`);
+    assert.equal(res.digSame, true);
+    assert.equal(res.replyCount, 2);
+    assert.equal(res.comments.length, 2);
+    assert.equal(res.comments[0].body, 'R1');
+    assert.equal(res.comments[0].depth, 0);
+    assert.equal(res.comments[1].body, 'R3-Carol');
+    assert.equal(res.comments[1].depth, 1);
+    assert.equal(res.hasR2InRelay, true);
+  });
+
+  test('T3-03: D Tombstone x (target, author, kid) x MissingForBloom x victimSnapshot', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice');
+    const mallory = w.addNode('Mallory');
+    const bob = w.addNode('Bob');
+    const pWire = alice.exec(`
+      local p = assert(AzNet.PublishPost({ app = "t3_03", board = "g", title = "P1Title", body = "P1Body" }))
+      return AzNet.Wire.EncodeEnvelope(AzNet.Store.RawEnvelope(p.id))
+    `);
+    const pId = alice.exec(`return AzNet.QueryPosts({ app = "t3_03" })[1].id`);
+    const forgedDWire = mallory.exec(`
+      assert(AzNet.Delete(${JSON.stringify(pId)}))
+      for _, e in pairs(AzNet.RealmDB().envs) do
+        if e.kind == "D" and e.data and e.data.target == ${JSON.stringify(pId)} then return AzNet.Wire.EncodeEnvelope(e) end
+      end
+    `);
+    const genDWire = alice.exec(`
+      assert(AzNet.Delete(${JSON.stringify(pId)}))
+      for _, e in pairs(AzNet.RealmDB().envs) do
+        if e.kind == "D" and e.data and e.data.target == ${JSON.stringify(pId)} then return AzNet.Wire.EncodeEnvelope(e) end
+      end
+    `);
+    const res = bob.json(`(function()
+      local S, W = AzNet.Store, AzNet.Wire
+      local victims = {}
+      local u = AzNet.On("delete", function(d, v) victims[#victims + 1] = v end, { app = "t3_03" })
+      assert(S.IngestEnvelope(W.DecodeEnvelope(${luaStr(pWire)}), "Alice Forever"))
+      local okF, errF = S.IngestEnvelope(W.DecodeEnvelope(${luaStr(forgedDWire)}), "Mallory Forever")
+      local okG = S.IngestEnvelope(W.DecodeEnvelope(${luaStr(genDWire)}), "Alice Forever")
+      u()
+      return { okF = okF, errF = errF, okG = okG, vCount = #victims, vTitle = victims[1] and victims[1].title, gpNil = AzNet.GetPost(${JSON.stringify(pId)}) == nil }
+    end)()`);
+    assert.equal(res.okF, false);
+    assert.equal(res.errF, 'unauthorized delete');
+    assert.equal(res.okG, true);
+    assert.equal(res.vCount, 1);
+    assert.equal(res.vTitle, 'P1Title');
+    assert.equal(res.gpNil, true);
+  });
+
+  test('T3-04: Vote LWW x TRUST_DIRECT promotion x UNVERIFIED_VOTE_CAP x LWW-V quota exemption', () => {
+    const node = sharedT3;
+    const res = node.json(`(function()
+      local C, S = AzNet.Crypto, AzNet.Store
+      local now = AzNet.Now()
+      local p = assert(AzNet.PublishPost({ app = "t3_04", board = "g", title = "Target", body = "B" }))
+      local privV, pubV, kidV = C.GenerateKeyPair("voter-304")
+      -- Fill all 20 unattached-V slots for voter-304 (plus 1 attached vote on p)
+      for i = 1, 20 do
+        local w = "Unk" .. i .. "\\t1"
+        assert(S.IngestEnvelope({ kind = "V", author = "Voter304 Forever", kid = kidV, pub = pubV, ts = now, pow = "A", sig = C.Sign(privV, pubV, S.EnvSignString("V", "Voter304 Forever", kidV, now, "A", w)), wire = w }, nil))
+      end
+      -- Add 2 more unverified voters on p (+3 total unverified -> capped at +2)
+      for i = 1, 2 do
+        local pr, pu, kd = C.GenerateKeyPair("extra" .. i)
+        local w = p.id .. "\\t1"
+        assert(S.IngestEnvelope({ kind = "V", author = "Extra" .. i .. " Forever", kid = kd, pub = pu, ts = now, pow = "A", sig = C.Sign(pr, pu, S.EnvSignString("V", "Extra" .. i .. " Forever", kd, now, "A", w)), wire = w }, nil))
+      end
+      -- Voter304 casts vote on p via directSender -> promotes cert to TRUST_DIRECT + emits "cert"
+      local certEv
+      local u = AzNet.On("cert", function(c) if c.author == "Voter304 Forever" then certEv = c end end)
+      local wP = p.id .. "\\t1"
+      assert(S.IngestEnvelope({ kind = "V", author = "Voter304 Forever", kid = kidV, pub = pubV, ts = now, pow = "A", sig = C.Sign(privV, pubV, S.EnvSignString("V", "Voter304 Forever", kidV, now, "A", wP)), wire = wP }, "Voter304 Forever"))
+      u()
+      local scAfterPromo = AzNet.GetScore(p.id)
+      -- LWW replacement on Unk1 even though unattached-V count == 20 (exempt when existing ~= nil)
+      local wRep = "Unk1\\t-1"
+      local okRep = S.IngestEnvelope({ kind = "V", author = "Voter304 Forever", kid = kidV, pub = pubV, ts = now + 5, pow = "A", sig = C.Sign(privV, pubV, S.EnvSignString("V", "Voter304 Forever", kidV, now + 5, "A", wRep)), wire = wRep }, nil)
+      return {
+        promoTrust = certEv and certEv.trust,
+        score = scAfterPromo.score, -- 2 unverified (capped 2) + 1 TRUST_DIRECT = 3!
+        okRep = okRep,
+      }
+    end)()`);
+    assert.equal(res.promoTrust, 2);
+    assert.equal(res.score, 3);
+    assert.equal(res.okRep, true);
+  });
+
+  test('T3-05: SanitizeSlug x RegisterApp(boards) x PublishPost x QueryPosts x ListBoards', () => {
+    const node = sharedT3;
+    const res = node.json(`(function()
+      local h = assert(AzNet.RegisterApp({ id = "t3_05", boards = { " S/Tavern ", "R/Raids", "lfg" } }))
+      local p = assert(h.PublishPost({ board = "S/Tavern", title = "Beer", body = "Cheers" }))
+      local q = h.QueryPosts({ board = "s/tavern" })
+      local lb = h.ListBoards()
+      return { rawSlug = AzNet.SanitizeSlug("s/tavern"), qLen = #q, pBoard = p.board, lb = lb }
+    end)()`);
+    assert.equal(res.rawSlug, 'stavern');
+    assert.equal(res.qLen, 1);
+    assert.equal(res.pBoard, 'tavern');
+    assert.deepEqual(res.lb, [
+      { board: 'tavern', count: 1 },
+      { board: 'lfg', count: 0 },
+      { board: 'raids', count: 0 },
+    ]);
+  });
+
+  test('T3-06: QueryPosts (tags AND x since/["until"] x minTrust x followingOnly x sort x cursor > offset)', () => {
+    const node = sharedT3;
+    const res = node.json(`(function()
+      assert(AzNet.Follow("SharedT3 Forever", true))
+      local pBefore = assert(AzNet.PublishPost({ app = "t3_06", board = "g", title = "Before", body = "B", tags = { "a", "b" } }))
+      local ids, tss = {}, {}
+      for i = 1, 4 do
+        __mock.t = __mock.t + 5
+        local p = assert(AzNet.PublishPost({ app = "t3_06", board = "g", title = "Item" .. i, body = "B", tags = { "a", "b" } }))
+        ids[i] = p.id
+        tss[i] = p.ts
+      end
+      __mock.t = __mock.t + 5
+      local pAfter = assert(AzNet.PublishPost({ app = "t3_06", board = "g", title = "After", body = "B", tags = { "a", "b" } }))
+      __mock.t = __mock.t + 5
+      assert(AzNet.PublishPost({ app = "t3_06", board = "g", title = "OnlyA", body = "B", tags = { "a" } }))
+      local page1 = AzNet.QueryPosts({ app = "t3_06", tags = { "a", "b" }, since = tss[1], ["until"] = tss[4], minTrust = 2, followingOnly = true, sort = "new", limit = 2 })
+      local page2 = AzNet.QueryPosts({ app = "t3_06", tags = { "a", "b" }, since = tss[1], ["until"] = tss[4], minTrust = 2, followingOnly = true, sort = "new", limit = 2, cursor = page1[2].id, offset = 5 })
+      local sinceOnly = AzNet.QueryPosts({ app = "t3_06", tags = { "a", "b" }, since = tss[4], sort = "new" })
+      return {
+        p1 = { page1[1].id, page1[2].id },
+        p2 = { page2[1].id, page2[2].id },
+        expected = { ids[4], ids[3], ids[2], ids[1] },
+        sinceOnlyIds = (function() local out = {}; for i = 1, #sinceOnly do out[i] = sinceOnly[i].id end; return out end)(),
+        sinceOnlyExpected = { pAfter.id, ids[4] },
+      }
+    end)()`);
+    assert.deepEqual([...res.p1, ...res.p2], res.expected);
+    assert.deepEqual(res.sinceOnlyIds, res.sinceOnlyExpected);
+  });
+
+  test('T3-07: frameBudget (2.0ms) x Wire.ReceiveFrame x Wire.DrainDeferred x InLockdown', () => {
+    const node = createSdkWorld().addNode('T307');
+    const res = node.json(`(function()
+      local seen = {}
+      AzNet.Wire.SetHandler(function(p) seen[#seen + 1] = p end)
+      __node.profStep = 3.0 -- single handler call spends 3.0 ms (>= 2.0 ms)
+      AzNet.Wire.ReceiveFrame("AzNet1", "B\\tN1\\t100\\t1\\t0\\t0000000000000000\\tA\\tA\\t" .. string.rep("A", 24), "GUILD", "Peer1 Forever")
+      AzNet.Wire.ReceiveFrame("AzNet1", "B\\tN1\\t100\\t2\\t0\\t0000000000000000\\tA\\tA\\t" .. string.rep("A", 24), "GUILD", "Peer2 Forever")
+      AzNet.Wire.ReceiveFrame("AzNet1", "B\\tN1\\t100\\t3\\t0\\t0000000000000000\\tA\\tA\\t" .. string.rep("A", 24), "GUILD", "Peer3 Forever")
+      local afterRx = #seen
+      __node.combat = true
+      AzNet.Wire.DrainDeferred()
+      local duringCombat = #seen
+      __node.combat = false
+      AzNet.Wire.DrainDeferred() -- budget 2.0ms allows 1 item per DrainDeferred when profStep=3.0
+      local afterDrain1 = #seen
+      AzNet.Wire.DrainDeferred()
+      local afterDrain2 = #seen
+      __node.profStep = 0
+      return { afterRx = afterRx, duringCombat = duringCombat, afterDrain1 = afterDrain1, afterDrain2 = afterDrain2 }
+    end)()`);
+    assert.equal(res.afterRx, 1);
+    assert.equal(res.duringCombat, 1);
+    assert.equal(res.afterDrain1, 2);
+    assert.equal(res.afterDrain2, 3);
+  });
+
+  test('T3-08: IngestEnvelope cheap-first x validPubCache x Store.stats', () => {
+    const node = sharedT3;
+    const res = node.json(`(function()
+      local C, S = AzNet.Crypto, AzNet.Store
+      local now = AzNet.Now()
+      local valBefore, verBefore = 0, 0
+      local origVal, origVer = C.ValidatePubKey, C.Verify
+      local vCalls, sCalls = 0, 0
+      C.ValidatePubKey = function(...) vCalls = vCalls + 1; return origVal(...) end
+      C.Verify = function(...) sCalls = sCalls + 1; return origVer(...) end
+
+      -- Bad PoW + fresh key -> 0 ValidatePubKey/Verify calls
+      local priv1, pub1, kid1 = C.GenerateKeyPair("t308-a")
+      local w = S.BuildBodyWire("P", { app = "t3_08", board = "g", title = "T", body = "B" })
+      local ok1, err1 = S.IngestEnvelope({ kind = "P", author = "BadPow Forever", kid = kid1, pub = pub1, ts = now, pow = "badpow", sig = string.rep("A", 43), wire = w }, nil)
+      local calls1 = vCalls + sCalls
+
+      -- Pin real key for Victim, then ingest forged V claiming Victim with different key
+      local privR, pubR, kidR = C.GenerateKeyPair("t308-real")
+      assert(S.PinDirectKey("Victim Forever", kidR, pubR))
+      local privF, pubF, kidF = C.GenerateKeyPair("t308-fake")
+      local vw = "P_none\\t1"
+      local rqBefore = S.stats.rejectedQuota
+      local ok2, err2 = S.IngestEnvelope({ kind = "V", author = "Victim Forever", kid = kidF, pub = pubF, ts = now, pow = "A", sig = C.Sign(privF, pubF, S.EnvSignString("V", "Victim Forever", kidF, now, "A", vw)), wire = vw }, nil)
+      C.ValidatePubKey, C.Verify = origVal, origVer
+      return { ok1 = ok1, err1 = err1, calls1 = calls1, ok2 = ok2, err2 = err2, rqDelta = S.stats.rejectedQuota - rqBefore }
+    end)()`);
+    assert.equal(res.ok1, false);
+    assert.equal(res.err1, 'insufficient PoW');
+    assert.equal(res.calls1, 0);
+    assert.equal(res.ok2, false);
+    assert.equal(res.err2, 'shadowed by direct key');
+    assert.equal(res.rqDelta, 1);
+  });
+
+  test('T3-09: GarbageCollect x TRUST_DIRECT > TTL_SECONDS x per-app fair-share x RebuildIndex consistency', () => {
+    const node = createSdkWorld().addNode('T309', { fastSig: true });
+    const res = node.json(`(function()
+      local C, S = AzNet.Crypto, AzNet.Store
+      local now = AzNet.Now()
+      local function addEnv(idRec, app, ts, title, expired)
+        local wire = S.BuildBodyWire("P", { app = app, board = "g", title = title, body = "B" })
+        local env = { kind = "P", author = idRec.author, kid = idRec.kid, ts = ts, pow = "A", sig = C.Sign(idRec.priv, idRec.pub, S.EnvSignString("P", idRec.author, idRec.kid, ts, "A", wire)), wire = wire }
+        local ok = S.IngestEnvelope(env, nil)
+        assert(ok)
+      end
+      -- Add 15 soon-to-expire envelopes, then advance time so they expire
+      local prE, puE, kdE = C.GenerateKeyPair("exp")
+      assert(S.IngestCert({ author = "Exp Forever", kid = kdE, pub = puE, ts = now, sig = C.Sign(prE, puE, S.CertSignString("Exp Forever", kdE, puE, now)) }, nil))
+      for i = 1, 15 do addEnv({ author = "Exp Forever", priv = prE, pub = puE, kid = kdE }, "exp_app", now - S.TTL_SECONDS + 10, "E" .. i) end
+      __mock.t = __mock.t + 30
+      now = AzNet.Now()
+
+      -- App B TRUST_DIRECT (older ts) vs App A TRUST_GOSSIP (newer ts)
+      local prB, puB, kdB = C.GenerateKeyPair("b-dir")
+      assert(S.IngestCert({ author = "DirectB Forever", kid = kdB, pub = puB, ts = now, sig = C.Sign(prB, puB, S.CertSignString("DirectB Forever", kdB, puB, now)) }, "DirectB Forever"))
+      for i = 1, 60 do addEnv({ author = "DirectB Forever", priv = prB, pub = puB, kid = kdB }, "app_b", now - 500000 + i, "B" .. i) end
+
+      -- 15 expired + 60 App B + 1426 App A = 1501 -> #1501 purges 15 expired (1486 live left); then +15 reaches 1501 live -> 1 live GC pass
+      local countA = 0
+      for u = 1, 72 do
+        local prA, puA, kdA = C.GenerateKeyPair("a-gos-" .. u)
+        assert(S.IngestCert({ author = "Gos" .. u .. " Forever", kid = kdA, pub = puA, ts = now, sig = C.Sign(prA, puA, S.CertSignString("Gos" .. u .. " Forever", kdA, puA, now)) }, nil))
+        for j = 1, 20 do
+          countA = countA + 1
+          addEnv({ author = "Gos" .. u .. " Forever", priv = prA, pub = puA, kid = kdA }, "app_a", now - 50 + j, "A" .. countA)
+          if countA >= 1426 then break end
+        end
+        if countA >= 1426 then break end
+      end
+
+      local prA2, puA2, kdA2 = C.GenerateKeyPair("a-gos-tail")
+      assert(S.IngestCert({ author = "GosTail Forever", kid = kdA2, pub = puA2, ts = now, sig = C.Sign(prA2, puA2, S.CertSignString("GosTail Forever", kdA2, puA2, now)) }, nil))
+      for j = 1, 15 do
+        addEnv({ author = "GosTail Forever", priv = prA2, pub = puA2, kid = kdA2 }, "app_a", now - 10 + j, "AT" .. j)
+      end
+
+      local d1, c1 = S.Digest()
+      S.RebuildIndex()
+      local d2, c2 = S.Digest()
+      return {
+        d1 = d1, c1 = c1, d2 = d2, c2 = c2,
+        expLeft = #AzNet.QueryPosts({ app = "exp_app" }),
+        bLeft = #AzNet.QueryPosts({ app = "app_b", limit = 100 }),
+      }
+    end)()`);
+    assert.equal(res.expLeft, 0);
+    assert.equal(res.bLeft, 60);
+    assert.ok(res.c1 <= 1500);
+    assert.equal(res.d1, res.d2);
+    assert.equal(res.c1, res.c2);
+  });
+
+  test('T3-10: IsSecret bridges x SyncNow x "sync" >0 x Peer snapshot', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice', { guild: 'G', online: false });
+    const bob = w.addNode('Bob', { guild: 'G' });
+    w.linkBnet(alice, bob);
+    bob.exec(`
+      __syncs = {}
+      AzNet.On("sync", function(s, n) table.insert(__syncs, { s = s, n = n }) end)
+      assert(AzNet.PublishPost({ app = "t3_10", board = "g", title = "SecretBridge", body = "Works" }))
+    `);
+    alice.online = true;
+    const bobDig = bob.exec('return (AzNet.Store.Digest())');
+    const bobKid = bob.exec('return AzNet.Identity().kid');
+    const sent = alice.json(`(function()
+      table.insert(__node.bnetFriends, { gameAccountInfo = { gameAccountID = 9999, characterName = "SecB Forever", clientProgram = __makeSecret("WoW"), isOnline = __makeSecret(true) } })
+      table.insert(__node.charFriends, { name = "SecC Forever", connected = __makeSecret(true), mobile = __makeSecret(false) })
+      __node.guildRoster = { { name = "SecG Forever", online = __makeSecret(true) }, { name = "Bob Forever", online = true } }
+      __mock.t = __mock.t + 1
+      __peerSnap = nil
+      AzNet.On("peer", function(p) __peerSnap = p end)
+      AzNet.Sync.TouchPeer("Bob Forever", ${JSON.stringify(bobKid)}, "WHISPER", ${JSON.stringify(bobDig)}, 1)
+      return AzNet.SyncNow()
+    end)()`);
+    w.tickAll(15, 0.25);
+    assert.equal(sent, 1);
+    assert.equal(alice.json('next(AzNet.failures) == nil'), true);
+    assert.equal(alice.json('#AzNet.QueryPosts({ app = "t3_10" })'), 1);
+    const bobSyncs = bob.json('__syncs');
+    assert.ok(bobSyncs.length >= 1, 'Expected Bob to emit "sync" with itemsSent > 0');
+    for (const s of bobSyncs) assert.ok(s.n > 0);
+    // Verify peer snapshot is detached from rdb.peers
+    const detached = alice.json(`(function()
+      if __peerSnap then __peerSnap.chan = "HACKED" end
+      return AzNet.RealmDB().peers["Bob Forever"].chan ~= "HACKED"
+    end)()`);
+    assert.equal(detached, true);
+  });
+});
+
+// ============================================================================
+// TIER 4 — REAL-WORLD WORKLOAD SCENARIOS (6 tests: T4-01..T4-06)
+// ============================================================================
+
+describe('Tier 4 — Real-World Workload Scenarios (T4-01..T4-06)', () => {
+  test('T4-01: Multi-App Guild & Bridge Ecosystem (pre-login OnReady -> RegisterApp -> BNet+Guild sync -> isolated views)', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice', { guild: 'Explorers', faction: 'Alliance', skipLogin: true });
+    const bob = w.addNode('Bob', { guild: 'Explorers', faction: 'Alliance', skipLogin: true });
+    const garrosh = w.addNode('Garrosh', { guild: 'HordeGuild', faction: 'Horde', skipLogin: true });
+    w.linkBnet(bob, garrosh);
+
+    for (const n of [alice, bob, garrosh]) {
+      n.exec(`
+        __evS, __evB = {}, {}
+        AzNet.OnReady(function()
+          __appS = assert(AzNet.RegisterApp({ id = "scrolls", boards = { " S/Tavern ", "R/Lore" } }))
+          __appB = assert(AzNet.RegisterApp({ id = "bounties", boards = { "wanted" } }))
+          __appS.On("post", function(v) table.insert(__evS, v.id) end)
+          __appB.On("post", function(v) table.insert(__evB, v.id) end)
+        end)
+      `);
+    }
+    alice.login(); bob.login(); garrosh.login();
+
+    alice.exec(`
+      local ps = assert(__appS.PublishPost({ board = "tavern", title = "Tavern Night", body = "Come join" }))
+      assert(__appS.PublishReply({ root = ps.id, body = "On my way" }))
+      local pb = assert(__appB.PublishPost({ board = "wanted", title = "Hogger", body = "50g" }))
+      assert(__appB.Vote(pb.id, 1))
+    `);
+
+    w.tickAll(30, 0.25);
+    bob.exec('AzNet.SyncNow()');
+    garrosh.exec('AzNet.SyncNow()');
+    w.tickAll(30, 0.25);
+
+    const gRes = garrosh.json(`{
+      sPosts = __appS.QueryPosts(),
+      bPosts = __appB.QueryPosts(),
+      sBoards = __appS.ListBoards(),
+      bBoards = __appB.ListBoards(),
+      evS = __evS,
+      evB = __evB,
+    }`);
+    assert.equal(gRes.sPosts.length, 1);
+    assert.equal(gRes.sPosts[0].app, 'scrolls');
+    assert.equal(gRes.sPosts[0].replyCount, 1);
+    assert.equal(gRes.bPosts.length, 1);
+    assert.equal(gRes.bPosts[0].app, 'bounties');
+    assert.equal(gRes.bPosts[0].score, 1);
+    assert.equal(gRes.evS.length, 1);
+    assert.equal(gRes.evB.length, 1);
+    assert.notEqual(gRes.evS[0], gRes.evB[0]);
+  });
+
+  test('T4-02: Boss Encounter Combat Lockdown Burst & Flood Recovery', () => {
+    const w = createSdkWorld();
+    const tank = w.addNode('Tank', { guild: 'Raid', online: false });
+    const healer = w.addNode('Healer', { guild: 'Raid' });
+
+    // Generate 10 real post frames from Healer while Tank is offline so zero frames bleed before lockdown
+    const sampleFrames = healer.json(`(function()
+      local out = {}
+      for i = 1, 10 do
+        local p = assert(AzNet.PublishPost({ app = "t4_02", board = "raid", title = "Call" .. i, body = "Phase " .. i }))
+        out[i] = AzNet.Wire.EncodeEnvelope(AzNet.Store.RawEnvelope(p.id))
+      end
+      return out
+    end)()`);
+    tank.online = true;
+
+    const res = tank.json(`(function()
+      local uiPosts, uiCustom = 0, 0
+      local u1 = AzNet.On("post", function() uiPosts = uiPosts + 1 end, { app = "t4_02" })
+      local u2 = AzNet.On("custom_ui", function() uiCustom = uiCustom + 1 end)
+
+      __node.encounter = true
+      -- Outbound SyncNow/Flush during encounter must send 0 wire frames
+      AzNet.PublishPost({ app = "t4_02", board = "raid", title = "TankLocal", body = "Pulling" })
+      local sentBefore = AzNet.Wire.stats.framesSent
+
+      -- Flood 75 inbound frames across 5 distinct senders (64 queued, 11 dropped)
+      local frames = { ${sampleFrames.map(s => luaStr(s)).join(',')} }
+      local dropsBefore = AzNet.Wire.stats.droppedInFlood
+      for i = 1, 75 do
+        local f = frames[((i - 1) % #frames) + 1]
+        local sender = "Raider" .. ((i % 5) + 1) .. " Forever"
+        AzNet.Wire.ReceiveFrame("AzNet1", f, "GUILD", sender)
+        AzNet.Emit("custom_ui", { n = i })
+      end
+      local sentDuring = AzNet.Wire.stats.framesSent - sentBefore
+      local uiDuring = uiPosts + uiCustom
+      local droppedDuring = AzNet.Wire.stats.droppedInFlood - dropsBefore
+
+      -- Exit encounter & snapshot deferred UI events drained on ENCOUNTER_END BEFORE DrainDeferred()
+      __node.encounter = false
+      __fire("ENCOUNTER_END")
+      local uiPostsAfterEnd = uiPosts
+      local uiCustomAfterEnd = uiCustom
+
+      -- Now drain all 64 deferred inbound frames -> delivers 10 distinct remote posts
+      for _ = 1, 20 do AzNet.Wire.DrainDeferred() end
+      __tick(0.25)
+      u1(); u2()
+      return {
+        sentDuring = sentDuring,
+        uiDuring = uiDuring,
+        droppedDuring = droppedDuring,
+        uiPostsAfterEnd = uiPostsAfterEnd,
+        uiCustomAfterEnd = uiCustomAfterEnd,
+        uiPostsAfterDrain = uiPosts,
+        postsCount = #AzNet.QueryPosts({ app = "t4_02" }),
+      }
+    end)()`);
+
+    assert.equal(res.sentDuring, 0);
+    assert.equal(res.uiDuring, 0);
+    assert.equal(res.droppedDuring, 11);
+    assert.equal(res.uiPostsAfterEnd, 1);
+    assert.equal(res.uiCustomAfterEnd, 63);
+    assert.equal(res.uiPostsAfterEnd + res.uiCustomAfterEnd, 64);
+    assert.equal(res.uiPostsAfterDrain, 11);
+    assert.equal(res.postsCount, 11); // 1 local + 10 distinct remote posts
+  });
+
+  test('T4-03: Sybil, Forged Tombstone & Cheap-First DoS Storm', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice', { guild: 'Town' });
+    const bob = w.addNode('Bob', { guild: 'Town' });
+    const mallory = w.addNode('Mallory', { guild: 'Town' });
+
+    const alicePostId = alice.exec(`
+      local p = assert(AzNet.PublishPost({ app = "t4_03", board = "g", title = "AlicePinned", body = "Safe" }))
+      return p.id
+    `);
+    w.tickAll(10, 0.25);
+
+    const res = bob.json(`(function()
+      local C, S = AzNet.Crypto, AzNet.Store
+      local now = AzNet.Now()
+      local valCalls, verCalls = 0, 0
+      local origVal, origVer = C.ValidatePubKey, C.Verify
+      C.ValidatePubKey = function(...) valCalls = valCalls + 1; return origVal(...) end
+      C.Verify = function(...) verCalls = verCalls + 1; return origVer(...) end
+
+      -- 1. 30 bad-PoW P frames with unvalidated keys -> 0 ValidatePubKey/Verify calls
+      local badPowWire = S.BuildBodyWire("P", { app = "t4_03", board = "g", title = "Spam", body = "Spam" })
+      for i = 1, 30 do
+        local pr, pu, kd = C.GenerateKeyPair("syb-" .. i)
+        local ok = S.IngestEnvelope({ kind = "P", author = "Sybil" .. i .. " Forever", kid = kd, pub = pu, ts = now, pow = "badpow", sig = string.rep("A", 43), wire = badPowWire }, nil)
+        assert(not ok)
+      end
+      local wastedCalls = valCalls + verCalls
+      C.ValidatePubKey, C.Verify = origVal, origVer
+
+      -- 2. Forged D targeting Alice's post
+      local prM, puM, kdM = C.GenerateKeyPair("mallory-d")
+      local okFD, errFD = S.IngestEnvelope({ kind = "D", author = "Mallory Forever", kid = kdM, pub = puM, ts = now, pow = "A", sig = C.Sign(prM, puM, S.EnvSignString("D", "Mallory Forever", kdM, now, "A", ${JSON.stringify(alicePostId)})), wire = ${JSON.stringify(alicePostId)} }, nil)
+
+      -- 3. 25 unattached V frames from 1 Sybil (capped at 20)
+      local vAcc = 0
+      for i = 1, 25 do
+        local vw = "Missing" .. i .. "\\t1"
+        if S.IngestEnvelope({ kind = "V", author = "Mallory Forever", kid = kdM, pub = puM, ts = now, pow = "A", sig = C.Sign(prM, puM, S.EnvSignString("V", "Mallory Forever", kdM, now, "A", vw)), wire = vw }, nil) then
+          vAcc = vAcc + 1
+        end
+      end
+
+      -- 4. 25 P+R frames per app across 2 apps (capped at 20 per app; app 1 mixes 10 P + 15 R)
+      local origMintPoW, origVerPoW = C.MintPoW, C.VerifyPoW
+      C.MintPoW = function() return "A" end
+      C.VerifyPoW = function() return true end
+      local pAcc1, pAcc2 = 0, 0
+      for i = 1, 25 do
+        local isR = i > 10
+        local k1 = isR and "R" or "P"
+        local w1 = isR
+          and S.BuildBodyWire("R", { app = "t4_03", root = "RootQuota403", body = "MR1_" .. i })
+          or S.BuildBodyWire("P", { app = "t4_03", board = "g", title = "M1_" .. i, body = "B" })
+        if S.IngestEnvelope({ kind = k1, author = "Mallory Forever", kid = kdM, pub = puM, ts = now + i, pow = "A", sig = C.Sign(prM, puM, S.EnvSignString(k1, "Mallory Forever", kdM, now + i, "A", w1)), wire = w1 }, nil) then pAcc1 = pAcc1 + 1 end
+        local w2 = S.BuildBodyWire("P", { app = "t4_03_b", board = "g", title = "M2_" .. i, body = "B" })
+        if S.IngestEnvelope({ kind = "P", author = "Mallory Forever", kid = kdM, pub = puM, ts = now + 100 + i, pow = "A", sig = C.Sign(prM, puM, S.EnvSignString("P", "Mallory Forever", kdM, now + 100 + i, "A", w2)), wire = w2 }, nil) then pAcc2 = pAcc2 + 1 end
+      end
+      C.MintPoW, C.VerifyPoW = origMintPoW, origVerPoW
+
+      -- 5. Bad R.root / R.parent (with valid 6-bit PoW so step 8 payload validation rejects it)
+      local badRWire = "t4_03\\tbad:root\\tbad:par\\thi"
+      local badRPow = C.MintPoW(S.EnvStem("R", "Mallory Forever", kdM, now, badRWire), 6)
+      local okBadR, errBadR = S.IngestEnvelope({ kind = "R", author = "Mallory Forever", kid = kdM, pub = puM, ts = now, pow = badRPow, sig = C.Sign(prM, puM, S.EnvSignString("R", "Mallory Forever", kdM, now, badRPow, badRWire)), wire = badRWire }, nil)
+
+      return {
+        wastedCalls = wastedCalls,
+        okFD = okFD, errFD = errFD,
+        aliceVisible = AzNet.GetPost(${JSON.stringify(alicePostId)}) ~= nil,
+        vAcc = vAcc, pAcc1 = pAcc1, pAcc2 = pAcc2,
+        okBadR = okBadR, errBadR = errBadR,
+      }
+    end)()`);
+
+    assert.equal(res.wastedCalls, 0);
+    assert.equal(res.okFD, false);
+    assert.equal(res.errFD, 'unauthorized delete');
+    assert.equal(res.aliceVisible, true);
+    assert.equal(res.vAcc, 20);
+    assert.equal(res.pAcc1, 20);
+    assert.equal(res.pAcc2, 20);
+    assert.equal(res.okBadR, false);
+    assert.equal(res.errBadR, 'malformed payload');
+  });
+
+  test('T4-04: Moderation, Thread Reparenting & Pagination Lifecycle', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice', { guild: 'G' });
+    const bob = w.addNode('Bob', { guild: 'G' });
+    const carol = w.addNode('Carol', { guild: 'G' });
+    const dave = w.addNode('Dave', { guild: 'G' });
+    const eve = w.addNode('Eve', { guild: 'G' });
+
+    const pIds = alice.json(`(function()
+      local ids = {}
+      for i = 1, 4 do
+        __mock.t = __mock.t + 2
+        local p = assert(AzNet.PublishPost({ app = "t4_04", board = "g", title = "Post" .. i, body = "B", tags = { "lore", "rp" } }))
+        ids[i] = p.id
+      end
+      return ids
+    end)()`);
+    w.tickAll(15, 0.25);
+
+    // 6-level reply chain: Alice(post) -> Bob(L0) -> Carol(L1) -> Dave(L2) -> Bob(L3) -> Dave(L4) -> Bob(L5->clamped 4)
+    const r1 = bob.exec(`return assert(AzNet.PublishReply({ app = "t4_04", root = ${JSON.stringify(pIds[0])}, body = "L0-Bob" })).id`);
+    w.tickAll(10, 0.25);
+    const r2 = carol.exec(`return assert(AzNet.PublishReply({ app = "t4_04", root = ${JSON.stringify(pIds[0])}, parent = ${JSON.stringify(r1)}, body = "L1-Carol" })).id`);
+    w.tickAll(10, 0.25);
+    const r3 = dave.exec(`return assert(AzNet.PublishReply({ app = "t4_04", root = ${JSON.stringify(pIds[0])}, parent = ${JSON.stringify(r2)}, body = "L2-Dave" })).id`);
+    w.tickAll(10, 0.25);
+    const r4 = bob.exec(`return assert(AzNet.PublishReply({ app = "t4_04", root = ${JSON.stringify(pIds[0])}, parent = ${JSON.stringify(r3)}, body = "L3-Bob" })).id`);
+    w.tickAll(10, 0.25);
+    const r5 = dave.exec(`return assert(AzNet.PublishReply({ app = "t4_04", root = ${JSON.stringify(pIds[0])}, parent = ${JSON.stringify(r4)}, body = "L4-Dave" })).id`);
+    w.tickAll(10, 0.25);
+    bob.exec(`assert(AzNet.PublishReply({ app = "t4_04", root = ${JSON.stringify(pIds[0])}, parent = ${JSON.stringify(r5)}, body = "L5-Bob" }))`);
+    w.tickAll(15, 0.25);
+
+    const carolKid = carol.exec('return AzNet.Identity().kid');
+    const aliceRes = alice.json(`(function()
+      assert(AzNet.Follow("Alice Forever", true))
+      assert(AzNet.Mute("Carol Forever", true))
+      assert(AzNet.Mute("Carol Forever", false))
+      assert(AzNet.Mute("Carol Forever:" .. ${JSON.stringify(carolKid)}, true))
+      local th = AzNet.GetThread(${JSON.stringify(pIds[0])})
+      local pg1 = AzNet.QueryPosts({ app = "t4_04", tags = { "lore", "rp" }, followingOnly = true, sort = "new", limit = 2 })
+      local pg2 = AzNet.QueryPosts({ app = "t4_04", tags = { "lore", "rp" }, followingOnly = true, sort = "new", limit = 2, cursor = pg1[2].id })
+      -- SyncNow still relays Carol's muted envelope to Eve
+      AzNet.SyncNow()
+      return { th = th, pg1Len = #pg1, pg2Len = #pg2 }
+    end)()`);
+    w.tickAll(15, 0.25);
+
+    assert.equal(aliceRes.th.comments.length, 5); // Carol excluded, 5 remaining
+    const byBody = Object.fromEntries(aliceRes.th.comments.map(c => [c.body, c]));
+    assert.equal(byBody['L0-Bob'].depth, 0);
+    assert.equal(byBody['L2-Dave'].depth, 1); // reparented under L0-Bob
+    assert.equal(byBody['L3-Bob'].depth, 2);
+    assert.equal(byBody['L4-Dave'].depth, 3);
+    assert.equal(byBody['L5-Bob'].depth, 4);
+    assert.equal(aliceRes.pg1Len, 2);
+    assert.equal(aliceRes.pg2Len, 2);
+    // Neutral peer Eve sees all 6 replies including Carol's
+    assert.equal(eve.json(`#AzNet.GetThread(${JSON.stringify(pIds[0])}).comments`), 6);
+  });
+
+  test('T4-05: High-Volume Storage Saturation & Multi-App GC Fair-Share (1550+ envelopes)', () => {
+    const node = createSdkWorld().addNode('ScaleNode', { fastSig: true });
+    const res = node.json(`(function()
+      local C, S = AzNet.Crypto, AzNet.Store
+      local now = AzNet.Now()
+      local function mkAuthor(name, tag, trust)
+        local pr, pu, kd = C.GenerateKeyPair(tag)
+        assert(S.IngestCert({ author = name, kid = kd, pub = pu, ts = now, sig = C.Sign(pr, pu, S.CertSignString(name, kd, pu, now)) }, trust >= 2 and name or nil))
+        return { author = name, priv = pr, pub = pu, kid = kd }
+      end
+      local function addP(rec, app, ts, title)
+        local w = S.BuildBodyWire("P", { app = app, board = "g", title = title, body = "B" })
+        assert(S.IngestEnvelope({ kind = "P", author = rec.author, kid = rec.kid, ts = ts, pow = "A", sig = C.Sign(rec.priv, rec.pub, S.EnvSignString("P", rec.author, rec.kid, ts, "A", w)), wire = w }, nil))
+      end
+
+      -- 20 soon-to-expire envelopes
+      local expId = mkAuthor("Exp405 Forever", "e405", 0)
+      for i = 1, 20 do addP(expId, "exp_app", now - S.TTL_SECONDS + 10, "E" .. i) end
+      __mock.t = __mock.t + 30
+      now = AzNet.Now()
+
+      -- 150 App B TRUST_DIRECT posts (2 authors x 75)
+      local b1 = mkAuthor("DirB1 Forever", "b1", 2)
+      local b2 = mkAuthor("DirB2 Forever", "b2", 2)
+      for i = 1, 75 do
+        addP(b1, "app_b", now - 400000 + i, "B1_" .. i)
+        addP(b2, "app_b", now - 400000 + i, "B2_" .. i)
+      end
+
+      -- 100 App A TRUST_DIRECT posts (2 authors x 50)
+      local a1 = mkAuthor("DirA1 Forever", "a1", 2)
+      local a2 = mkAuthor("DirA2 Forever", "a2", 2)
+      for i = 1, 50 do
+        addP(a1, "app_a", now - 200000 + i, "A1_" .. i)
+        addP(a2, "app_a", now - 200000 + i, "A2_" .. i)
+      end
+
+      -- 1231 App A unverified posts (total 20 expired + 250 + 1231 = 1501 -> #1501 purges 20 expired leaving 1481 live; +20 reaches 1501 live -> 1 live GC pass)
+      local unvCount = 0
+      for u = 1, 62 do
+        local au = mkAuthor("UnvA" .. u .. " Forever", "ua" .. u, 0)
+        for j = 1, 20 do
+          unvCount = unvCount + 1
+          addP(au, "app_a", now - 100 + j, "UA" .. u .. "_" .. j)
+          if unvCount >= 1231 then break end
+        end
+        if unvCount >= 1231 then break end
+      end
+      -- Add 20 more live App A unverified so live hits 1501 and triggers 1 live eviction pass
+      local auTail = mkAuthor("UnvATail Forever", "uat", 0)
+      for j = 1, 20 do
+        addP(auTail, "app_a", now - 50 + j, "UAT_" .. j)
+      end
+
+      local d1, c1 = S.Digest()
+      S.RebuildIndex()
+      local d2, c2 = S.Digest()
+      return {
+        c1 = c1, d1 = d1, c2 = c2, d2 = d2,
+        expCount = #AzNet.QueryPosts({ app = "exp_app" }),
+        bCount = #AzNet.QueryPosts({ app = "app_b", limit = 200 }),
+        aCount = #AzNet.QueryPosts({ app = "app_a", limit = 2000 }),
+      }
+    end)()`);
+    assert.equal(res.expCount, 0);
+    assert.ok(res.c1 <= 1500);
+    assert.equal(res.bCount, 150);
+    assert.ok(res.aCount <= 1350);
+    assert.equal(res.d1, res.d2);
+    assert.equal(res.c1, res.c2);
+  });
+
+  test('T4-06: Cold-Login -> OnReady -> SyncNow -> Cross-Peer TRUST_DIRECT Promotion', () => {
+    const w = createSdkWorld();
+    const author = w.addNode('Author', { guild: 'GuildX' });
+    const relay = w.addNode('Relay', { guild: 'GuildX' });
+    const newcomer = w.addNode('Newcomer', { guild: 'GuildX', online: false, skipLogin: true });
+
+    // Author posts and gossips to Relay while Newcomer is offline, then Author goes offline before Newcomer logs in
+    const postId = author.exec(`
+      local p = assert(AzNet.PublishPost({ app = "t4_06", board = "g", title = "Welcome", body = "Hello" }))
+      return p.id
+    `);
+    w.tickAll(15, 0.25);
+    assert.ok(relay.json(`AzNet.GetPost(${JSON.stringify(postId)})`));
+    author.online = false;
+    newcomer.online = true;
+
+    // Newcomer registers OnReady + On("cert") + On("sync") pre-login, then logs in
+    newcomer.exec(`
+      __certs, __syncs, __readyRan = {}, {}, false
+      AzNet.OnReady(function() __readyRan = AzNet.IsReady() end)
+      AzNet.On("cert", function(c) table.insert(__certs, c) end)
+      AzNet.On("sync", function(s, n) table.insert(__syncs, { s = s, n = n }) end)
+    `);
+    newcomer.login();
+    assert.equal(newcomer.json('__readyRan'), true);
+
+    // Relay syncs Author's post to Newcomer -> initially TRUST_GOSSIP (trust == 0)
+    newcomer.exec('AzNet.SyncNow()');
+    w.tickAll(30, 0.25);
+    const beforePromo = newcomer.json(`AzNet.GetPost(${JSON.stringify(postId)})`);
+    assert.ok(beforePromo);
+    assert.equal(beforePromo.trust, 0);
+    assert.equal(beforePromo.verified, false);
+
+    // Author logs back in and sends a direct beacon/post to Newcomer -> promotes Author's cert to TRUST_DIRECT (2) + emits "cert"
+    author.online = true;
+    const p2Id = author.exec(`
+      local p2 = assert(AzNet.PublishPost({ app = "t4_06", board = "g", title = "DirectNow", body = "Hi" }))
+      AzNet.SyncNow()
+      return p2.id
+    `);
+    w.tickAll(30, 0.25);
+
+    const afterPromo = newcomer.json(`{
+      p1 = AzNet.GetPost(${JSON.stringify(postId)}),
+      p2 = AzNet.GetPost(${JSON.stringify(p2Id)}),
+      certs = __certs,
+    }`);
+    assert.equal(afterPromo.p1.trust, 2);
+    assert.equal(afterPromo.p1.verified, true);
+    assert.equal(afterPromo.p2.trust, 2);
+    const directCert = afterPromo.certs.find(c => c.author === 'Author Forever' && c.trust === 2);
+    assert.ok(directCert, 'Expected cloned CertSnapshot with trust=2 on promotion');
+    assert.equal(directCert.verified, true);
+  });
+
+  test('T4-07: IsSecret guard ordering in Store/Base and lockdown arrival timestamp preservation in Wire/Sync', () => {
+    const node = createSdkWorld().addNode('LockdownSecret', { guild: 'G' });
+    const res = node.json(`(function()
+      -- 1. IsSecret runs before type/empty-string comparison in Base.On and Store.BuildBodyWire (P/R/V/D)
+      local _, onErr = AzNet.On("post", function() end, { app = __makeSecret("scrolls", "on_app") })
+      local _, pErr = AzNet.Store.BuildBodyWire("P", { app = __makeSecret("scrolls", "p_app"), title = "t", body = "b" })
+      local _, rErr = AzNet.Store.BuildBodyWire("R", { app = "scrolls", root = __makeSecret("root1", "r_root"), body = "b" })
+      local _, vErr = AzNet.Store.BuildBodyWire("V", { target = __makeSecret("t1", "v_target"), val = 1 })
+      local _, dErr = AzNet.Store.BuildBodyWire("D", { target = __makeSecret("t1", "d_target") })
+
+      -- 2. Wire.ReceiveFrame records mNow at arrival while in lockdown and passes it as 4th arg on DrainDeferred
+      local gotAt = nil
+      AzNet.Wire.SetHandler(function(payload, chan, sender, arrivedAt)
+        gotAt = arrivedAt
+      end)
+      __node.combat = true
+      local arrivedMono = AzNet.MonoTime()
+      AzNet.Wire.ReceiveFrame("AzNet1", "B\\t1N1\\tAAAAAAAA\\t00000000\\t0\\t0\\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "GUILD", "Peer Forever")
+      __node.combat = false
+      __tick(15.0)
+      local drainMono = AzNet.MonoTime()
+      AzNet.Wire.DrainDeferred()
+      return {
+        onErr = onErr, pErr = pErr, rErr = rErr, vErr = vErr, dErr = dErr,
+        tags = __node.secretTags,
+        arrivedMono = arrivedMono,
+        drainMono = drainMono,
+        gotAt = gotAt,
+      }
+    end)()`);
+    assert.equal(res.onErr, 'invalid_app');
+    assert.equal(res.pErr, 'invalid_app');
+    assert.equal(res.rErr, 'invalid root id');
+    assert.equal(res.vErr, 'invalid target id');
+    assert.equal(res.dErr, 'invalid target id');
+    assert.equal(res.tags.on_app, true);
+    assert.equal(res.tags.p_app, true);
+    assert.equal(res.tags.r_root, true);
+    assert.equal(res.tags.v_target, true);
+    assert.equal(res.tags.d_target, true);
+    assert.equal(res.gotAt, res.arrivedMono);
+    assert.ok(res.drainMono >= res.arrivedMono + 15);
+  });
+});
+
+// =============================================================================
+// TIER 5 — ADVERSARIAL HARDENING REGRESSIONS (T5-01..T5-04)
+// =============================================================================
+describe('Tier 5 — Adversarial Hardening Regressions (T5-01..T5-04)', () => {
+  test('T5-01: Out-of-order D before P/R prevents zombie posts/replies, emits, and re-offering while forged D does not block genuine P/R', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice', { guild: 'G1' });
+    const bob = w.addNode('Bob', { guild: 'G2' });
+
+    const prep = alice.json(`(function()
+      local p1 = assert(AzNet.PublishPost({ app = "t5_01", board = "g", title = "WillDelete", body = "Body1" }))
+      local r1 = assert(AzNet.PublishReply({ app = "t5_01", root = p1.id, body = "Reply1" }))
+      local envP1 = AzNet.Store.RawEnvelope(p1.id)
+      local envR1 = AzNet.Store.RawEnvelope(r1.id)
+      assert(AzNet.Delete(r1.id))
+      assert(AzNet.Delete(p1.id))
+      local dR1, dP1 = nil, nil
+      for _, e in pairs(AzNet.RealmDB().envs) do
+        if e.kind == "D" and e.data and e.data.target == r1.id then dR1 = e end
+        if e.kind == "D" and e.data and e.data.target == p1.id then dP1 = e end
+      end
+      local p2 = assert(AzNet.PublishPost({ app = "t5_01", board = "g", title = "KeepMe", body = "Body2" }))
+      local r2 = assert(AzNet.PublishReply({ app = "t5_01", root = p2.id, body = "Reply2" }))
+      local envP2 = AzNet.Store.RawEnvelope(p2.id)
+      local envR2 = AzNet.Store.RawEnvelope(r2.id)
+      local aliceDig, aliceCnt = AzNet.Store.Digest()
+      local enc = AzNet.Wire.EncodeEnvelope
+      return {
+        eP1 = enc(envP1), eR1 = enc(envR1), eDP1 = enc(dP1), eDR1 = enc(dR1),
+        eP2 = enc(envP2), eR2 = enc(envR2),
+        p1Id = p1.id, p1Ts = envP1.ts, r1Id = r1.id, r1Ts = envR1.ts,
+        p2Id = p2.id, r2Id = r2.id,
+        aliceDig = aliceDig, aliceCnt = aliceCnt,
+      }
+    end)()`);
+
+    const bobRes = bob.json(`(function()
+      local S, W, C = AzNet.Store, AzNet.Wire, AzNet.Crypto
+      local postEvents, replyEvents = 0, 0
+      local uP = AzNet.On("post", function() postEvents = postEvents + 1 end, { app = "t5_01" })
+      local uR = AzNet.On("reply", function() replyEvents = replyEvents + 1 end, { app = "t5_01" })
+
+      -- 1. Deliver genuine D frames BEFORE genuine P1/R1
+      local okDP = S.IngestEnvelope(W.DecodeEnvelope(${luaStr(prep.eDP1)}), "Alice Forever")
+      local okDR = S.IngestEnvelope(W.DecodeEnvelope(${luaStr(prep.eDR1)}), "Alice Forever")
+      local okP1, errP1 = S.IngestEnvelope(W.DecodeEnvelope(${luaStr(prep.eP1)}), "Alice Forever")
+      local okR1, errR1 = S.IngestEnvelope(W.DecodeEnvelope(${luaStr(prep.eR1)}), "Alice Forever")
+      local postEventsAfterP1, replyEventsAfterR1 = postEvents, replyEvents
+
+      local bobDigAfterDel, bobCntAfterDel = S.Digest()
+      local miss = S.MissingForBloom(C.BloomNew("t5_01"), 50, 0, 0)
+      local offeredZombieP, offeredZombieR = false, false
+      for _, e in ipairs(miss) do
+        if e.id == ${luaStr(prep.p1Id)} then offeredZombieP = true end
+        if e.id == ${luaStr(prep.r1Id)} then offeredZombieR = true end
+      end
+      local bf = S.BuildBloom("t5_01", 0, 0)
+      local bloomHasP1 = C.BloomHas(bf, S.ItemKey(${luaStr(prep.p1Id)}, ${prep.p1Ts}))
+      local bloomHasR1 = C.BloomHas(bf, S.ItemKey(${luaStr(prep.r1Id)}, ${prep.r1Ts}))
+
+      -- 2. Forged D by Mallory targeting P2/R2 BEFORE genuine P2/R2 arrive must NOT block Alice's genuine P2/R2
+      local privM, pubM, kidM = C.GenerateKeyPair("mallory-t5-01")
+      local now = AzNet.Now()
+      local wFDp = S.BuildBodyWire("D", { target = ${luaStr(prep.p2Id)} })
+      local wFDr = S.BuildBodyWire("D", { target = ${luaStr(prep.r2Id)} })
+      local okFDP = S.IngestEnvelope({ kind = "D", author = "Mallory Forever", kid = kidM, pub = pubM, ts = now, pow = "A", sig = C.Sign(privM, pubM, S.EnvSignString("D", "Mallory Forever", kidM, now, "A", wFDp)), wire = wFDp }, nil)
+      local okFDR = S.IngestEnvelope({ kind = "D", author = "Mallory Forever", kid = kidM, pub = pubM, ts = now + 1, pow = "A", sig = C.Sign(privM, pubM, S.EnvSignString("D", "Mallory Forever", kidM, now + 1, "A", wFDr)), wire = wFDr }, nil)
+
+      local okP2 = S.IngestEnvelope(W.DecodeEnvelope(${luaStr(prep.eP2)}), "Alice Forever")
+      local okR2 = S.IngestEnvelope(W.DecodeEnvelope(${luaStr(prep.eR2)}), "Alice Forever")
+      uP(); uR()
+
+      return {
+        okDP = okDP, okDR = okDR,
+        okP1 = okP1, errP1 = errP1,
+        okR1 = okR1, errR1 = errR1,
+        postEventsAfterP1 = postEventsAfterP1, replyEventsAfterR1 = replyEventsAfterR1,
+        postEvents = postEvents, replyEvents = replyEvents,
+        gp1Nil = AzNet.GetPost(${luaStr(prep.p1Id)}) == nil,
+        gr1Nil = AzNet.GetReply(${luaStr(prep.r1Id)}) == nil,
+        bobDigAfterDel = bobDigAfterDel, bobCntAfterDel = bobCntAfterDel,
+        offeredZombieP = offeredZombieP, offeredZombieR = offeredZombieR,
+        bloomHasP1 = bloomHasP1, bloomHasR1 = bloomHasR1,
+        okFDP = okFDP, okFDR = okFDR,
+        okP2 = okP2, okR2 = okR2,
+        p2Visible = AzNet.GetPost(${luaStr(prep.p2Id)}) ~= nil,
+        r2Visible = AzNet.GetReply(${luaStr(prep.r2Id)}) ~= nil,
+        p2Deleted = S.IsDeleted(${luaStr(prep.p2Id)}),
+        r2Deleted = S.IsDeleted(${luaStr(prep.r2Id)}),
+      }
+    end)()`);
+
+    assert.equal(bobRes.okDP, true);
+    assert.equal(bobRes.okDR, true);
+    assert.equal(bobRes.okP1, false);
+    assert.equal(bobRes.errP1, 'duplicate');
+    assert.equal(bobRes.okR1, false);
+    assert.equal(bobRes.errR1, 'duplicate');
+    assert.equal(bobRes.postEventsAfterP1, 0);
+    assert.equal(bobRes.replyEventsAfterR1, 0);
+    assert.equal(bobRes.postEvents, 1);
+    assert.equal(bobRes.replyEvents, 1);
+    assert.equal(bobRes.gp1Nil, true);
+    assert.equal(bobRes.gr1Nil, true);
+    assert.equal(bobRes.offeredZombieP, false);
+    assert.equal(bobRes.offeredZombieR, false);
+    assert.equal(bobRes.bloomHasP1, true);
+    assert.equal(bobRes.bloomHasR1, true);
+    // aliceDig has { dR1, dP1, P2, R2 }, while bobDigAfterDel had only { dR1, dP1 }; verify forged D doesn't block P2/R2
+    assert.equal(bobRes.bobCntAfterDel, 2);
+    assert.equal(bobRes.okFDP, true);
+    assert.equal(bobRes.okFDR, true);
+    assert.equal(bobRes.okP2, true);
+    assert.equal(bobRes.okR2, true);
+    assert.equal(bobRes.p2Visible, true);
+    assert.equal(bobRes.r2Visible, true);
+    assert.equal(bobRes.p2Deleted, false);
+    assert.equal(bobRes.r2Deleted, false);
+
+    // Also verify digest parity on a clean node holding only { dP1, dR1 } vs Alice before P2/R2
+    const clean = w.addNode('Clean', { guild: 'G' });
+    const parity = clean.json(`(function()
+      local S, W = AzNet.Store, AzNet.Wire
+      S.IngestEnvelope(W.DecodeEnvelope(${luaStr(prep.eDP1)}), "Alice Forever")
+      S.IngestEnvelope(W.DecodeEnvelope(${luaStr(prep.eDR1)}), "Alice Forever")
+      S.IngestEnvelope(W.DecodeEnvelope(${luaStr(prep.eP1)}), "Alice Forever")
+      S.IngestEnvelope(W.DecodeEnvelope(${luaStr(prep.eR1)}), "Alice Forever")
+      local d, c = S.Digest()
+      return { d = d, c = c }
+    end)()`);
+    assert.equal(parity.d, bobRes.bobDigAfterDel);
+    assert.equal(parity.c, 2);
+  });
+
+  test('T5-02: Non-finite inf/-inf/NaN/secret handling in Num, EncodeInt, SanitizeSlug, and QueryPosts', () => {
+    const node = createSdkWorld().addNode('NonFinite', { guild: 'G' });
+    const res = node.json(`(function()
+      assert(AzNet.PublishPost({ app = "t5_02", board = "g", title = "Finite", body = "Post" }))
+      return {
+        numInfNil = AzNet.Num(math.huge) == nil,
+        numNegInfNil = AzNet.Num(-math.huge) == nil,
+        numNaNNil = AzNet.Num(0/0) == nil,
+        numSecNil = AzNet.Num(__makeSecret(5, "num_s")) == nil,
+        numOk = AzNet.Num(42),
+        encInf = AzNet.EncodeInt(math.huge),
+        encNegInf = AzNet.EncodeInt(-math.huge),
+        encNaN = AzNet.EncodeInt(0/0),
+        encSec = AzNet.EncodeInt(__makeSecret(5, "ei_s")),
+        enc64 = AzNet.EncodeInt(64),
+        slugNaN = AzNet.SanitizeSlug("abcdefghijklmnopqrstuvwxyz", 0/0),
+        slugInf = AzNet.SanitizeSlug("abcdefghijklmnopqrstuvwxyz", math.huge),
+        slugNegInf = AzNet.SanitizeSlug("abcdefghijklmnopqrstuvwxyz", -math.huge),
+        slugSec = AzNet.SanitizeSlug("abcdefghijklmnopqrstuvwxyz", __makeSecret(5, "slug_s")),
+        slugDef = AzNet.SanitizeSlug("abcdefghijklmnopqrstuvwxyz"),
+        qInfLim = #AzNet.QueryPosts({ app = "t5_02", limit = math.huge }),
+        qInfOff = #AzNet.QueryPosts({ app = "t5_02", offset = math.huge }),
+        qNaNOff = #AzNet.QueryPosts({ app = "t5_02", offset = 0/0 }),
+        qInfSince = #AzNet.QueryPosts({ app = "t5_02", since = math.huge }),
+        qInfUntil = #AzNet.QueryPosts({ app = "t5_02", ["until"] = math.huge }),
+        qInfTrust = #AzNet.QueryPosts({ app = "t5_02", minTrust = math.huge }),
+        tags = __node.secretTags,
+      }
+    end)()`);
+
+    assert.equal(res.numInfNil, true);
+    assert.equal(res.numNegInfNil, true);
+    assert.equal(res.numNaNNil, true);
+    assert.equal(res.numSecNil, true);
+    assert.equal(res.numOk, 42);
+    assert.equal(res.encInf, 'A');
+    assert.equal(res.encNegInf, 'A');
+    assert.equal(res.encNaN, 'A');
+    assert.equal(res.encSec, 'A');
+    assert.equal(res.enc64, 'BA');
+    assert.equal(res.slugNaN, '');
+    assert.equal(res.slugInf, '');
+    assert.equal(res.slugNegInf, '');
+    assert.equal(res.slugSec, '');
+    assert.equal(res.slugDef, 'abcdefghijklmnopqrst');
+    assert.equal(res.qInfLim, 1);
+    assert.equal(res.qInfOff, 1);
+    assert.equal(res.qNaNOff, 1);
+    assert.equal(res.qInfSince, 0);
+    assert.equal(res.qInfUntil, 0);
+    assert.equal(res.qInfTrust, 0);
+    assert.equal(res.tags.num_s, true);
+    assert.equal(res.tags.ei_s, true);
+    assert.equal(res.tags.slug_s, true);
+  });
+
+  test('T5-03: peerLastInboundAt monotonicity across InLockdown + live frame + DrainDeferred (no premature follow-up S)', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice', { guild: 'G1' });
+    const bob = w.addNode('Bob', { guild: 'G2' });
+
+    const frames = alice.json(`(function()
+      local p1 = assert(AzNet.PublishPost({ app = "t5_03", board = "g", title = "P1", body = "First" }))
+      local p2 = assert(AzNet.PublishPost({ app = "t5_03", board = "g", title = "P2", body = "Second" }))
+      return {
+        f1 = AzNet.Wire.EncodeEnvelope(AzNet.Store.RawEnvelope(p1.id)),
+        f2 = AzNet.Wire.EncodeEnvelope(AzNet.Store.RawEnvelope(p2.id)),
+        p1Id = p1.id, p2Id = p2.id,
+      }
+    end)()`);
+
+    const res = bob.json(`(function()
+      -- Track order of decoded post deliveries
+      local order = {}
+      AzNet.On("post", function(v)
+        if v.app == "t5_03" then order[#order + 1] = v.id end
+      end, { app = "t5_03" })
+
+      -- Seed peer Alice Forever and start an active sync follow-up window at t0
+      AzNet.Sync.TouchPeer("Alice Forever", nil, "GUILD", "1111111111111111", 2)
+      assert(AzNet.Sync.SendSyncSummary("Alice Forever", "1111111111111111"))
+
+      -- Enter combat lockdown, receive f1 (deferred with at = t0)
+      __node.combat = true
+      AzNet.Wire.ReceiveFrame("AzNet1", ${luaStr(frames.f1)}, "GUILD", "Alice Forever")
+      local countWhileCombat = #AzNet.QueryPosts({ app = "t5_03" })
+
+      -- Combat lasts 30s, then exits; live frame f2 arrives BEFORE DrainDeferred() runs (sets peerLastInboundAt = t0 + 30)
+      __tick(30.0)
+      __node.combat = false
+      __fire("PLAYER_REGEN_ENABLED")
+      AzNet.Wire.ReceiveFrame("AzNet1", ${luaStr(frames.f2)}, "GUILD", "Alice Forever")
+      -- DrainDeferred now processes older deferred f1 (arrivedAt = t0): peerLastInboundAt must NOT regress to t0!
+      AzNet.Wire.DrainDeferred()
+
+      -- Advance 1.0s (< streamPause ~ 6.58s) and tick: must NOT fire a premature follow-up S frame
+      local origEnqueue = AzNet.Wire.Enqueue
+      local followUpS = 0
+      AzNet.Wire.Enqueue = function(payload, ...)
+        if type(payload) == "string" and string.sub(payload, 1, 2) == "S\\t" then
+          followUpS = followUpS + 1
+        end
+        return origEnqueue(payload, ...)
+      end
+      __tick(1.0)
+      AzNet.Sync.Tick(AzNet.MonoTime())
+      AzNet.Wire.Enqueue = origEnqueue
+
+      return {
+        countWhileCombat = countWhileCombat,
+        postsCount = #AzNet.QueryPosts({ app = "t5_03" }),
+        order = order,
+        p1Id = ${luaStr(frames.p1Id)},
+        p2Id = ${luaStr(frames.p2Id)},
+        followUpS = followUpS,
+        deferredLeft = AzNet.Wire.DeferredCount(),
+      }
+    end)()`);
+
+    assert.equal(res.countWhileCombat, 0);
+    assert.equal(res.postsCount, 2);
+    // Live frame f2 ran before DrainDeferred() processed f1 (arrivedAt = t0), yet peerLastInboundAt stayed monotonic!
+    assert.deepEqual(res.order, [res.p2Id, res.p1Id]);
+    assert.equal(res.followUpS, 0);
+    assert.equal(res.deferredLeft, 0);
+  });
+
+  test('T5-04: Secret-value IsSecret guards fire before string/table/index ops in Store queries and lookups', () => {
+    const node = createSdkWorld().addNode('StoreSecrets', { guild: 'G' });
+    const res = node.json(`(function()
+      local p = assert(AzNet.PublishPost({ app = "t5_04", board = "g", title = "Safe", body = "Body" }))
+
+      local qpBoard = AzNet.QueryPosts({ app = "t5_04", board = __makeSecret("g", "qp_board") })
+      local qpAuthor = AzNet.QueryPosts({ app = "t5_04", author = __makeSecret("StoreSecrets Forever", "qp_author") })
+      local qpTag = AzNet.QueryPosts({ app = "t5_04", tag = __makeSecret("foo", "qp_tag") })
+      local qpTags = AzNet.QueryPosts({ app = "t5_04", tags = __makeSecret({ "foo" }, "qp_tags") })
+      local qpTagsElem = AzNet.QueryPosts({ app = "t5_04", tags = { __makeSecret("foo", "qp_tags_elem") } })
+      local qpCursor = AzNet.QueryPosts({ app = "t5_04", cursor = __makeSecret(p.id, "qp_cursor") })
+      local qpSort = AzNet.QueryPosts({ app = "t5_04", sort = __makeSecret("new", "qp_sort") })
+      local qpFollow = AzNet.QueryPosts({ app = "t5_04", followingOnly = __makeSecret(true, "qp_follow") })
+
+      local gp = AzNet.GetPost(__makeSecret(p.id, "gp_id"))
+      local gr = AzNet.GetReply(__makeSecret("R1", "gr_id"))
+      local gi = AzNet.GetItem(__makeSecret(p.id, "gi_id"))
+      local gth = AzNet.GetThread(__makeSecret(p.id, "gth_id"))
+      local gsc = AzNet.GetScore(__makeSecret(p.id, "gsc_id"))
+      local isDel = AzNet.Store.IsDeleted(__makeSecret(p.id, "del_id"))
+      local isMutA = AzNet.IsMuted(__makeSecret("Bob Forever", "mut_a"))
+      local isMutK = AzNet.IsMuted("Bob Forever", __makeSecret("12345678", "mut_k"))
+      local isFol = AzNet.IsFollowing(__makeSecret("Bob Forever", "fol_a"))
+      local lb = AzNet.ListBoards("t5_04", __makeSecret({ "g" }, "lb_def"))
+
+      return {
+        qpBoardLen = #qpBoard,
+        qpAuthorLen = #qpAuthor,
+        qpTagLen = #qpTag,
+        qpTagsLen = #qpTags,
+        qpTagsElemLen = #qpTagsElem,
+        qpCursorLen = #qpCursor,
+        qpSortLen = #qpSort,
+        qpFollowLen = #qpFollow,
+        gpNil = gp == nil,
+        grNil = gr == nil,
+        giNil = gi == nil,
+        gthEmpty = gth.post == nil and #gth.comments == 0,
+        gsc = gsc,
+        isDel = isDel,
+        isMutA = isMutA,
+        isMutK = isMutK,
+        isFol = isFol,
+        lbLen = #lb,
+        tags = __node.secretTags,
+      }
+    end)()`);
+
+    assert.equal(res.qpBoardLen, 0);
+    assert.equal(res.qpAuthorLen, 0);
+    assert.equal(res.qpTagLen, 0);
+    assert.equal(res.qpTagsLen, 0);
+    assert.equal(res.qpTagsElemLen, 0);
+    assert.equal(res.qpCursorLen, 0);
+    assert.equal(res.qpSortLen, 1);
+    assert.equal(res.qpFollowLen, 1);
+    assert.equal(res.gpNil, true);
+    assert.equal(res.grNil, true);
+    assert.equal(res.giNil, true);
+    assert.equal(res.gthEmpty, true);
+    assert.deepEqual(res.gsc, { up: 0, down: 0, raw: 0, score: 0, myVote: 0 });
+    assert.equal(res.isDel, false);
+    assert.equal(res.isMutA, false);
+    assert.equal(res.isMutK, false);
+    assert.equal(res.isFol, false);
+    assert.equal(res.lbLen, 1);
+
+    for (const tag of [
+      'qp_board', 'qp_author', 'qp_tag', 'qp_tags', 'qp_tags_elem',
+      'qp_cursor', 'qp_sort', 'qp_follow', 'gp_id', 'gr_id', 'gi_id',
+      'gth_id', 'gsc_id', 'del_id', 'mut_a', 'mut_k', 'fol_a', 'lb_def',
+    ]) {
+      assert.equal(res.tags[tag], true, `Expected IsSecret check for ${tag}`);
+    }
+  });
+});

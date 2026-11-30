@@ -551,10 +551,11 @@ class LuaEngine {
       const vm = this._vm(author);
       vm.exec('__net(false)');
       this.lastPublished = -1;
-      if (it.kind === 'P') this._luaPublish(vm, it, -1);
-      else if (it.seedPost.item >= 0) this._luaPublish(vm, it, it.seedPost.item);
+      const publishes = it.kind === 'P' || it.seedPost.item >= 0;
+      if (publishes) this._luaPublish(vm, it, it.kind === 'P' ? -1 : it.seedPost.item);
       const item = this.lastPublished;
       vm.exec('__net(true)');
+      if (publishes && item < 0) throw new Error(`preseed failed for ${it.kind} by P${author}`);
       if (item < 0) continue;
       it.item = item;
       const lines = vm.exec(`return __lines(${JSON.stringify(this.itemId[item])})`).split('\0');
@@ -570,6 +571,17 @@ class LuaEngine {
   // The Lua call that publishes action `a`. Draws the filler text from textRng, so every partition
   // of a multi-threaded run calls it for every publish to keep the stream in step.
   _publishCode(a, targetItem) {
+    if (this.seeding) {
+      if (a.kind === 'P') {
+        const title = filler(this.textRng, a.titleLen), body = filler(this.textRng, a.bodyLen);
+        return `assert(AzNet.Store.CreateSigned("P", { app = "scrolls", board = "tavern", title = ${JSON.stringify(title)}, body = ${JSON.stringify(body)} }))`;
+      }
+      if (a.kind === 'R') {
+        const root = JSON.stringify(this.itemId[targetItem]);
+        return `assert(AzNet.Store.CreateSigned("R", { app = "scrolls", root = ${root}, parent = ${root}, body = ${JSON.stringify(filler(this.textRng, a.bodyLen))} }))`;
+      }
+      return `assert(AzNet.Store.CreateSigned("V", { target = ${JSON.stringify(this.itemId[targetItem])}, val = ${a.val} }))`;
+    }
     if (a.kind === 'P') {
       const title = filler(this.textRng, a.titleLen), body = filler(this.textRng, a.bodyLen);
       return `AzNet.PublishPost({ app = "scrolls", board = "tavern", title = ${JSON.stringify(title)}, body = ${JSON.stringify(body)} })`;

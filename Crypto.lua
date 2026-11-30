@@ -13,8 +13,20 @@
 --       generator G (zero squarings during Sign/KeyGen!), and 4-bit windowed
 --       verification (< 0.3 ms in WoW Lua 5.1).
 --       Group parameters (p, q, g) are deterministically derived ("nothing up
---       my sleeve") from SHA-256("AzNet-Schnorr-192-v1").
+--       my sleeve") from SHA-256("AzNet-Schnorr-192-v1"), with RFC-6979-style
+--       deterministic Schnorr nonces (SHA-256("AzNet-Nonce-v1:...")).
 --    3. Lightweight Hashcash Proof-of-Work stamps to throttle Sybil spam floods.
+--
+--  Threat Model & Security Scope (189-bit F_p^* Discrete-Logarithm Disclosure):
+--    * Intended Goal: Anti-casual-in-game-Lua-spoofing and realm-local
+--      (ScopeTag()) attribution across multi-hop gossip relays, paired with
+--      server-authenticated direct key pinning (TRUST_DIRECT).
+--    * Explicit Limitation: A 189-bit prime field F_p^* is NOT resistant to
+--      offline Number Field Sieve (NFS) discrete-logarithm key recovery by a
+--      motivated external attacker.
+--    * Prohibited Uses: AzNet signatures and identities MUST NOT be used for
+--      high-stakes authentication, financial/item escrow, account-level
+--      authorization, or any out-of-game security boundary.
 -------------------------------------------------------------------------------
 local A = AzNet
 local C = {}
@@ -168,11 +180,13 @@ function C.HashId(msg, chars)
 end
 
 -------------------------------------------------------------------------------
---  Unrolled 24-bit Limb Schnorr Group Arithmetic (8 limbs for P, 6 limbs for Q)
+--  Unrolled 24-bit Limb Schnorr Group Arithmetic (8 24-bit limbs for P, 8 16-bit limbs for Q)
 --  Derived deterministically from SHA-256("AzNet-Schnorr-192-v1"):
 --    q = 0x8ce366521408f094b2b0e6191411ee61 (128-bit prime subgroup)
 --    p = 0x18290918b063e1522c5b15b271b1375bf6f144ea0dfe1105 (189-bit prime, q | p-1)
 --    g = 0x0db88a8ae0628661b1ee4d677127f1bb463eff8ba886889b (order q mod p)
+--  Note: 189-bit F_p^* is for casual in-game anti-spoofing only; NOT resistant to
+--  offline NFS discrete-log key recovery (see threat model in file header).
 -------------------------------------------------------------------------------
 local B24 = 16777216.0
 local B16 = 65536.0
@@ -518,7 +532,32 @@ end
 -------------------------------------------------------------------------------
 --  Public Key Generation, Subgroup Validation, Signing & Verification
 -------------------------------------------------------------------------------
+local MAX_VALID_PUB_CACHE = (A.LIMITS and A.LIMITS.VALID_PUB_CACHE_MAX) or 2000
 local validPubCache = {}
+local validPubQueue = {}
+local validPubHead, validPubTail = 1, 0
+
+local function cacheValidPub(pubB64, ok)
+    if validPubCache[pubB64] ~= nil then
+        validPubCache[pubB64] = ok
+        return ok
+    end
+    if (validPubTail - validPubHead + 1) >= MAX_VALID_PUB_CACHE then
+        local oldest = validPubQueue[validPubHead]
+        validPubQueue[validPubHead] = nil
+        validPubHead = validPubHead + 1
+        if oldest ~= nil then
+            validPubCache[oldest] = nil
+        end
+        if validPubHead > validPubTail then
+            validPubHead, validPubTail = 1, 0
+        end
+    end
+    validPubTail = validPubTail + 1
+    validPubQueue[validPubTail] = pubB64
+    validPubCache[pubB64] = ok
+    return ok
+end
 
 local function isZeroQ(x)
     for i = 1, 8 do if x[i] ~= 0 then return false end end
@@ -547,7 +586,7 @@ function C.PubFromPriv(privB64)
     if isZeroQ(x) or cmpQ(x, Q) >= 0 then return nil end
     local Y = powG(x)
     local pubB64 = A.B64Encode(limbs8ToBytes24(Y))
-    validPubCache[pubB64] = true
+    cacheValidPub(pubB64, true)
     return pubB64, C.KeyId(pubB64)
 end
 
@@ -577,28 +616,23 @@ end
 
 -- Defeats small-subgroup public-key attacks: 1 < Y < p - 1 and Y^q mod p == 1
 function C.ValidatePubKey(pubB64)
-    if validPubCache[pubB64] ~= nil then return validPubCache[pubB64] end
     if type(pubB64) ~= "string" or #pubB64 ~= 32 then
-        validPubCache[pubB64] = false
         return false
     end
+    if validPubCache[pubB64] ~= nil then return validPubCache[pubB64] end
     local raw = A.B64Decode(pubB64)
     if not raw or #raw ~= 24 then
-        validPubCache[pubB64] = false
-        return false
+        return cacheValidPub(pubB64, false)
     end
     local Y = bytes24ToLimbs8(raw)
     if isZero8(Y) or isOne8(Y) or cmp8(Y, P_MINUS_1) >= 0 then
-        validPubCache[pubB64] = false
-        return false
+        return cacheValidPub(pubB64, false)
     end
     local check = powY(Y, Q)
-    local ok = isOne8(check)
-    validPubCache[pubB64] = ok
-    return ok
+    return cacheValidPub(pubB64, isOne8(check))
 end
 
--- Deterministic Schnorr Signature: returns 43-char URL-safe Base64 (e_16B || s_16B)
+-- Deterministic Schnorr Signature (RFC-6979-style nonce): returns 43-char URL-safe Base64 (e_16B || s_16B)
 function C.Sign(privB64, pubB64, message)
     local privRaw = A.B64Decode(privB64)
     local pubRaw = A.B64Decode(pubB64)

@@ -44,18 +44,41 @@ local floor, max, min = math.floor, math.max, math.min
 local sub, find, gmatch, gsub = string.sub, string.find, string.gmatch, string.gsub
 local concat, sort = table.concat, table.sort
 
-S.MAX_ENVS = 1500
-S.MAX_CERTS = 1500             -- author keys (one per author of a stored envelope at most)
-S.TTL_SECONDS = 14 * 86400
-S.MAX_SKEW = 300
-S.POW_POST_BITS = 6
-S.QUOTA_VERIFIED = 80
-S.QUOTA_UNVERIFIED = 20
-S.UNVERIFIED_VOTE_CAP = 2
+local L = A.LIMITS or {}
+local MAX_APP_LEN = L.MAX_APP_LEN or 16
+local MAX_BOARD_LEN = L.MAX_BOARD_LEN or 20
+local MAX_TITLE_LEN = L.MAX_TITLE_LEN or 120
+local MAX_POST_BODY_LEN = L.MAX_POST_BODY_LEN or 900
+local MAX_REPLY_BODY_LEN = L.MAX_REPLY_BODY_LEN or 500
+local MAX_TAG_LEN = L.MAX_TAG_LEN or 20
+local MAX_TAGS = L.MAX_TAGS or 5
+local MAX_ID_LEN = L.MAX_ID_LEN or 24
+local MAX_BODY_WIRE_AUTHOR = L.MAX_BODY_WIRE_AUTHOR or 1350
+local MAX_BODY_WIRE_INGEST = L.MAX_BODY_WIRE_INGEST or 1400
+local MAX_THREAD_DEPTH = L.MAX_THREAD_DEPTH or 4
+local DEFAULT_QUERY_LIMIT = L.DEFAULT_QUERY_LIMIT or 100
 
-S.TRUST_GOSSIP = 0
-S.TRUST_WITNESSED = 1
-S.TRUST_DIRECT = 2
+S.MAX_ENVS = L.MAX_ENVS or 1500
+S.MAX_CERTS = L.MAX_CERTS or 1500 -- author keys (one per author of a stored envelope at most)
+S.MAX_PINS = L.MAX_PINS or 600
+S.TTL_SECONDS = L.TTL_SECONDS or (14 * 86400)
+S.MAX_SKEW = L.MAX_SKEW_SECONDS or 300
+S.POW_POST_BITS = L.POW_POST_BITS or 6
+S.QUOTA_VERIFIED_PER_APP = L.QUOTA_VERIFIED_PER_APP or 80
+S.QUOTA_UNVERIFIED_PER_APP = L.QUOTA_UNVERIFIED_PER_APP or 20
+S.QUOTA_VERIFIED_GLOBAL = L.QUOTA_VERIFIED_GLOBAL or 240
+S.QUOTA_UNVERIFIED_GLOBAL = L.QUOTA_UNVERIFIED_GLOBAL or 60
+S.QUOTA_DELETE_VERIFIED = L.QUOTA_DELETE_VERIFIED or 40
+S.QUOTA_DELETE_UNVERIFIED = L.QUOTA_DELETE_UNVERIFIED or 10
+S.QUOTA_UNATTACHED_VOTE_VERIFIED = L.QUOTA_UNATTACHED_VOTE_VERIFIED or 40
+S.QUOTA_UNATTACHED_VOTE_UNVERIFIED = L.QUOTA_UNATTACHED_VOTE_UNVERIFIED or 20
+S.QUOTA_VERIFIED = S.QUOTA_VERIFIED_PER_APP
+S.QUOTA_UNVERIFIED = S.QUOTA_UNVERIFIED_PER_APP
+S.UNVERIFIED_VOTE_CAP = L.UNVERIFIED_VOTE_CAP or 2
+
+S.TRUST_GOSSIP = L.TRUST_GOSSIP or 0
+S.TRUST_WITNESSED = L.TRUST_WITNESSED or 1
+S.TRUST_DIRECT = L.TRUST_DIRECT or 2
 
 S.stats = {
     accepted = 0, duplicate = 0, rejectedSig = 0, rejectedPoW = 0,
@@ -70,8 +93,12 @@ local idx = {
     postsByApp = {},   -- app -> { id, ... }
     repliesByRoot = {},-- rootId -> { id, ... }
     votesByTarget = {},-- targetId -> { [voterKey] = env }
-    tombstones = {},   -- targetId -> deleteEnv
-    authorCount = {},  -- authorKey -> number of stored posts + replies (what the per-author quota limits)
+    tombstones = {},   -- targetId -> { [author:kid] = deleteEnv }
+    authorCount = {},  -- authorKey -> global count of stored posts + replies
+    authorAppCount = {}, -- authorKey -> { [app] = count of stored posts + replies }
+    deleteCount = {},  -- authorKey -> count of stored D tombstones
+    unattachedSet = {}, -- voteEnvId -> authorKey for unattached V envelopes
+    unattachedVoteCount = {}, -- authorKey -> count of unattached V envelopes
     rej = {},          -- negative cache: item key (id:ts) -> monotonic expiry; survives RebuildIndex
     rejByte = {},      -- item key -> 9th byte of SHA-256(id:ts), for Bloom shard selection
     rejCount = 0,
@@ -126,9 +153,9 @@ S.ItemKey = itemKey
 --  own state are remembered. A bad signature or PoW is NOT: both lie outside
 --  the id, so a forger could otherwise poison the id of a genuine envelope.
 -------------------------------------------------------------------------------
-S.REJECT_CACHE_MAX = 512
-S.REJECT_KEYS_MAX = 128
-S.REJECT_TTL = 3600
+S.REJECT_CACHE_MAX = L.REJECT_CACHE_MAX or 512
+S.REJECT_KEYS_MAX = L.REJECT_KEYS_MAX or 128
+S.REJECT_TTL = L.REJECT_TTL or 3600
 S.BLOOM_MAX_PER_SHARD = 180
 S.BLOOM_MAX_BITS = 4
 
@@ -292,19 +319,34 @@ function S.AuthorTrust(author, kid)
     return c.trust or S.TRUST_GOSSIP
 end
 
+local function certSnapshot(c)
+    if not c then return nil end
+    local trust = max(0, c.trust or S.TRUST_GOSSIP)
+    return {
+        author = c.author,
+        shortAuthor = A.ShortName(c.author),
+        kid = c.kid,
+        pub = c.pub,
+        ts = c.ts,
+        trust = trust,
+        verified = trust >= S.TRUST_WITNESSED,
+    }
+end
+
 -- Direct key pin: the author itself (the chat server authenticates the sender name of every addon message)
 -- announced this public key, e.g. in its beacon. The pin does what holding the author's directly received cert
 -- did before - gossip certs that claim the same name with another key are refused, and the matching cert is
 -- trusted as DIRECT whoever relays it - without the cert having to be sent to every peer up front.
-S.MAX_PINS = 600
-
 function S.PinDirectKey(author, kid, pub)
     author = A.NormalizeAuthor(author)
     if not author or type(kid) ~= "string" or type(pub) ~= "string" then return false end
     if Crypto.KeyId(pub) ~= kid or not Crypto.ValidatePubKey(pub) then return false end
     local rdb = A.RealmDB()
     local c = rdb.certs[author .. ":" .. kid]
-    if c and c.pub == pub and (c.trust or 0) < S.TRUST_DIRECT then c.trust = S.TRUST_DIRECT end
+    if c and c.pub == pub and (c.trust or 0) < S.TRUST_DIRECT then
+        c.trust = S.TRUST_DIRECT
+        A.Emit("cert", certSnapshot(c))
+    end
     local pin = rdb.pins[author]
     local now = A.Now()
     if pin and pin.pub == pub then
@@ -374,7 +416,7 @@ function S.AdmitKey(author, kid, pub, ts, sig, directSender)
     if old then
         if incomingTrust > (old.trust or 0) then
             old.trust = incomingTrust
-            A.Emit("cert", old)
+            A.Emit("cert", certSnapshot(old))
             return true, "upgraded"
         end
         S.stats.duplicate = S.stats.duplicate + 1
@@ -404,7 +446,7 @@ function S.AdmitKey(author, kid, pub, ts, sig, directSender)
 
     local rec = { author = author, kid = kid, pub = pub, ts = ts, sig = sig, trust = incomingTrust }
     rdb.certs[ck] = rec
-    A.Emit("cert", rec)
+    A.Emit("cert", certSnapshot(rec))
     return true, "added"
 end
 
@@ -415,84 +457,168 @@ end
 --    V: targetId \t (-1|0|1)
 --    D: targetId
 -------------------------------------------------------------------------------
+local function isReady()
+    return not (A.IsReady and not A.IsReady())
+end
+
+local function validateApp(app)
+    if A.IsSecret(app) then return nil, "invalid_app" end
+    if type(app) ~= "string" or app == "" then return nil, "app_required" end
+    local clean = A.SanitizeSlug(app, MAX_APP_LEN)
+    if clean == "" or clean ~= app or #app > MAX_APP_LEN then
+        return nil, "invalid_app"
+    end
+    return app
+end
+
+local function normalizeBoard(board)
+    if A.IsSecret(board) or type(board) ~= "string" then return "" end
+    local b = string.lower(gsub(board, "^%s*(.-)%s*$", "%1"))
+    b = gsub(b, "^[sr]/", "")
+    return A.SanitizeSlug(b, MAX_BOARD_LEN)
+end
+
+local function isValidId(id)
+    return not A.IsSecret(id) and type(id) == "string" and id ~= "" and #id <= MAX_ID_LEN and find(id, "^[%w_%-]+$") ~= nil
+end
+
+local function isValidKid(kid)
+    return not A.IsSecret(kid) and type(kid) == "string" and #kid == 8 and find(kid, "^[A-Za-z0-9_%-]+$") ~= nil
+end
+
 local function parsePayload(kind, bodyWire)
     if type(bodyWire) ~= "string" then return nil end
     if kind == "P" then
-        local app, board, tPack, bPack, tags = string.match(bodyWire, "^([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)$")
+        local rawApp, rawBoard, tPack, bPack, tags = string.match(bodyWire, "^([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)$")
+        if not rawApp then return nil end
+        local app = validateApp(rawApp)
         if not app then return nil end
-        app = A.SanitizeSlug(app, 16)
-        board = A.SanitizeSlug(board, 20)
-        if app == "" then return nil end
-        if board == "" then board = "general" end
-        local title = A.SanitizeText(A.UnpackText(tPack), 120, false)
-        local body = A.SanitizeText(A.UnpackText(bPack), 900, true)
+        local board = normalizeBoard(rawBoard)
+        if board == "" then board = "tavern" end
+        local title = A.SanitizeText(A.UnpackText(tPack), MAX_TITLE_LEN, false)
+        local body = A.SanitizeText(A.UnpackText(bPack), MAX_POST_BODY_LEN, true)
         if title == "" and body == "" then return nil end
         local tagList = {}
         for tg in gmatch(tags or "", "[a-z0-9_%-]+") do
-            if #tagList < 5 and #tg <= 20 then tagList[#tagList + 1] = tg end
+            if #tagList < MAX_TAGS and #tg <= MAX_TAG_LEN then tagList[#tagList + 1] = tg end
         end
         return { app = app, board = board, title = title, body = body, tags = tagList }
     elseif kind == "R" then
-        local app, root, parent, bPack = string.match(bodyWire, "^([^\t]+)\t([^\t]+)\t([^\t]+)\t(.*)$")
-        if not app then return nil end
-        app = A.SanitizeSlug(app, 16)
-        local body = A.SanitizeText(A.UnpackText(bPack), 500, true)
-        if app == "" or #root > 24 or #parent > 24 or body == "" then return nil end
+        local rawApp, root, parent, bPack = string.match(bodyWire, "^([^\t]+)\t([^\t]+)\t([^\t]+)\t(.*)$")
+        if not rawApp then return nil end
+        local app = validateApp(rawApp)
+        if not app or not isValidId(root) or not isValidId(parent) then return nil end
+        local body = A.SanitizeText(A.UnpackText(bPack), MAX_REPLY_BODY_LEN, true)
+        if body == "" then return nil end
         return { app = app, root = root, parent = parent, body = body }
     elseif kind == "V" then
         local target, vStr = string.match(bodyWire, "^([%w_%-]+)\t([%+%-]?%d)$")
         local val = tonumber(vStr)
-        if not target or #target > 24 or (val ~= -1 and val ~= 0 and val ~= 1) then return nil end
+        if not target or #target > MAX_ID_LEN or (val ~= -1 and val ~= 0 and val ~= 1) then return nil end
+        if val == 0 then val = 0 end
         return { target = target, val = val }
     elseif kind == "D" then
         local target = string.match(bodyWire, "^([%w_%-]+)$")
-        if not target or #target > 24 then return nil end
+        if not target or #target > MAX_ID_LEN then return nil end
         return { target = target }
     end
     return nil
 end
 
 function S.BuildBodyWire(kind, data)
+    if type(data) ~= "table" then return nil, "options table required" end
     if kind == "P" then
-        local app = A.SanitizeSlug(data.app or "scrolls", 16)
-        local board = A.SanitizeSlug(data.board or "tavern", 20)
+        local app, appErr = validateApp(data.app)
+        if not app then return nil, appErr end
+        local board = normalizeBoard(data.board)
         if board == "" then board = "tavern" end
-        local title = A.SanitizeText(data.title or "", 120, false)
-        local body = A.SanitizeText(data.body or "", 900, true)
+        local title = A.SanitizeText(data.title or "", MAX_TITLE_LEN, false)
+        local body = A.SanitizeText(data.body or "", MAX_POST_BODY_LEN, true)
+        if title == "" and body == "" then return nil, "content too long or empty" end
         local tags = {}
         if type(data.tags) == "table" then
-            for i = 1, min(5, #data.tags) do
-                local tg = A.SanitizeSlug(data.tags[i], 20)
+            for i = 1, min(MAX_TAGS, #data.tags) do
+                local tg = A.SanitizeSlug(data.tags[i], MAX_TAG_LEN)
                 if tg ~= "" then tags[#tags + 1] = tg end
             end
         end
         return concat({ app, board, A.PackText(title), A.PackText(body), concat(tags, ",") }, "\t")
     elseif kind == "R" then
-        local app = A.SanitizeSlug(data.app or "scrolls", 16)
-        local body = A.SanitizeText(data.body or "", 500, true)
-        return concat({ app, tostring(data.root or ""), tostring(data.parent or data.root or ""), A.PackText(body) }, "\t")
+        local app, appErr = validateApp(data.app)
+        if not app then return nil, appErr end
+        local root = data.root
+        if A.IsSecret(root) then return nil, "invalid root id" end
+        if type(root) ~= "string" or root == "" then return nil, "root id required" end
+        if not isValidId(root) then return nil, "invalid root id" end
+        local parent = data.parent
+        if parent == nil then
+            parent = root
+        elseif not isValidId(parent) then
+            return nil, "invalid parent id"
+        end
+        local body = A.SanitizeText(data.body or "", MAX_REPLY_BODY_LEN, true)
+        if body == "" then return nil, "content too long or empty" end
+        return concat({ app, root, parent, A.PackText(body) }, "\t")
     elseif kind == "V" then
-        local val = tonumber(data.val) or 0
-        if val > 0 then val = 1 elseif val < 0 then val = -1 else val = 0 end
-        return tostring(data.target) .. "\t" .. tostring(val)
+        local target = data.target
+        if A.IsSecret(target) then return nil, "invalid target id" end
+        if type(target) ~= "string" or target == "" then return nil, "target id required" end
+        if not isValidId(target) then return nil, "invalid target id" end
+        local val = data.val
+        if type(val) ~= "number" or A.IsSecret(val) or (val ~= -1 and val ~= 0 and val ~= 1) then
+            return nil, "invalid_vote"
+        end
+        if val == 0 then val = 0 end
+        return target .. "\t" .. tostring(val)
     elseif kind == "D" then
-        return tostring(data.target)
+        local target = data.target
+        if A.IsSecret(target) then return nil, "invalid target id" end
+        if type(target) ~= "string" or target == "" then return nil, "target id required" end
+        if not isValidId(target) then return nil, "invalid target id" end
+        return target
     end
-    return nil
+    return nil, "unknown kind"
 end
 
 -------------------------------------------------------------------------------
 --  In-Memory Indexing & Trust-Weighted Garbage Collection
 -------------------------------------------------------------------------------
+local function markVoteUnattached(vEnv)
+    if not vEnv or idx.unattachedSet[vEnv.id] then return end
+    local ak = vEnv.author .. ":" .. vEnv.kid
+    idx.unattachedSet[vEnv.id] = ak
+    idx.unattachedVoteCount[ak] = (idx.unattachedVoteCount[ak] or 0) + 1
+end
+
+local function markVoteAttached(vEnv)
+    if not vEnv then return end
+    local ak = idx.unattachedSet[vEnv.id]
+    if not ak then return end
+    idx.unattachedSet[vEnv.id] = nil
+    local c = (idx.unattachedVoteCount[ak] or 0) - 1
+    idx.unattachedVoteCount[ak] = c > 0 and c or nil
+end
+
 local function indexAdd(e)
     idx.byId[e.id] = e
     digestAdd(e)
     local ak = e.author .. ":" .. e.kid
-    if e.kind == "P" or e.kind == "R" then
-        idx.authorCount[ak] = (idx.authorCount[ak] or 0) + 1
-    end
     local d = e.data or parsePayload(e.kind, e.wire)
     e.data = d
+    if e.kind == "P" or e.kind == "R" then
+        idx.authorCount[ak] = (idx.authorCount[ak] or 0) + 1
+        if d and d.app then
+            local appMap = idx.authorAppCount[ak]
+            if not appMap then appMap = {}; idx.authorAppCount[ak] = appMap end
+            appMap[d.app] = (appMap[d.app] or 0) + 1
+        end
+        local vt = idx.votesByTarget[e.id]
+        if vt then
+            for _, vEnv in pairs(vt) do markVoteAttached(vEnv) end
+        end
+    elseif e.kind == "D" then
+        idx.deleteCount[ak] = (idx.deleteCount[ak] or 0) + 1
+    end
     if not d then return end
     if e.kind == "P" then
         local list = idx.postsByApp[d.app]
@@ -507,8 +633,17 @@ local function indexAdd(e)
         if not vt then vt = {}; idx.votesByTarget[d.target] = vt end
         local prev = vt[ak]
         if not prev or e.ts >= prev.ts then vt[ak] = e end
+        local tgt = idx.byId[d.target]
+        if not tgt or (tgt.kind ~= "P" and tgt.kind ~= "R") then
+            markVoteUnattached(e)
+        end
     elseif e.kind == "D" then
-        idx.tombstones[d.target] = e
+        local tsMap = idx.tombstones[d.target]
+        if not tsMap then tsMap = {}; idx.tombstones[d.target] = tsMap end
+        local prev = tsMap[ak]
+        if not prev or (e.ts or 0) >= (prev.ts or 0) then
+            tsMap[ak] = e
+        end
     end
 end
 
@@ -527,27 +662,48 @@ local function indexRemove(e)
     idx.byId[e.id] = nil
     digestRemove(e)
     local ak = e.author .. ":" .. e.kid
+    local d = e.data
     if e.kind == "P" or e.kind == "R" then
         local c = (idx.authorCount[ak] or 0) - 1
         idx.authorCount[ak] = c > 0 and c or nil
+        if d and d.app and idx.authorAppCount[ak] then
+            local ac = (idx.authorAppCount[ak][d.app] or 0) - 1
+            idx.authorAppCount[ak][d.app] = ac > 0 and ac or nil
+            if next(idx.authorAppCount[ak]) == nil then idx.authorAppCount[ak] = nil end
+        end
+        local vt = idx.votesByTarget[e.id]
+        if vt then
+            for _, vEnv in pairs(vt) do markVoteUnattached(vEnv) end
+        end
+    elseif e.kind == "D" then
+        local dc = (idx.deleteCount[ak] or 0) - 1
+        idx.deleteCount[ak] = dc > 0 and dc or nil
     end
-    local d = e.data
     if not d then return end
     if e.kind == "P" then
         removeFromList(idx.postsByApp[d.app], e.id)
     elseif e.kind == "R" then
         removeFromList(idx.repliesByRoot[d.root], e.id)
     elseif e.kind == "V" then
+        markVoteAttached(e)
         local vt = idx.votesByTarget[d.target]
-        if vt and vt[ak] == e then vt[ak] = nil end
+        if vt and vt[ak] == e then
+            vt[ak] = nil
+            if next(vt) == nil then idx.votesByTarget[d.target] = nil end
+        end
     elseif e.kind == "D" then
-        if idx.tombstones[d.target] == e then idx.tombstones[d.target] = nil end
+        local tsMap = idx.tombstones[d.target]
+        if tsMap and tsMap[ak] == e then
+            tsMap[ak] = nil
+            if next(tsMap) == nil then idx.tombstones[d.target] = nil end
+        end
     end
 end
 
 function S.RebuildIndex()
     idx.realm = A.ScopeTag()
-    idx.byId, idx.postsByApp, idx.repliesByRoot, idx.votesByTarget, idx.tombstones, idx.authorCount = {}, {}, {}, {}, {}, {}
+    idx.byId, idx.postsByApp, idx.repliesByRoot, idx.votesByTarget, idx.tombstones = {}, {}, {}, {}, {}
+    idx.authorCount, idx.authorAppCount, idx.deleteCount, idx.unattachedSet, idx.unattachedVoteCount = {}, {}, {}, {}, {}
     idx.hk, idx.dg, idx.envCount, idx.maxTs = {}, { 0, 0, 0, 0 }, 0, 0
     idx.bSum = { 0, 0, 0, 0, 0, 0, 0, 0 }
     idx.bCnt = { 0, 0, 0, 0, 0, 0, 0, 0 }
@@ -578,6 +734,9 @@ end
 --  CRDT Score Computation (Sybil-Capped + Mute-Aware)
 -------------------------------------------------------------------------------
 function S.GetScore(targetId)
+    if not isReady() or A.IsSecret(targetId) or type(targetId) ~= "string" or targetId == "" then
+        return { up = 0, down = 0, raw = 0, score = 0, myVote = 0 }
+    end
     ensureIndex()
     local vt = idx.votesByTarget[targetId]
     local me = S.EnsureIdentity()
@@ -610,43 +769,189 @@ function S.GetScore(targetId)
     }
 end
 
+local function envApp(e, rdb)
+    local d = e.data
+    if e.kind == "P" or e.kind == "R" then
+        return (d and d.app) or "__unscoped__"
+    end
+    local tgt = d and d.target and rdb.envs[d.target]
+    return (tgt and tgt.data and tgt.data.app) or "__unscoped__"
+end
+
 local function retentionPriority(e, now)
     if S.IsMuted(e.author, e.kid) then return -1e12 + (e.ts or 0) end
     local trust = max(0, S.AuthorTrust(e.author, e.kid))
     local sc = (e.kind == "P" or e.kind == "R") and S.GetScore(e.id).score or 0
     local kindBonus = (e.kind == "P" and 7200) or (e.kind == "R" and 3600) or (e.kind == "D" and 5400) or 0
-    return trust * 86400 * 4 + sc * 1800 + kindBonus + (e.ts or now)
+    return trust * 1e8 + sc * 1800 + kindBonus + (e.ts or now)
 end
 
 function S.GarbageCollect()
     ensureIndex()
     local rdb = A.RealmDB()
     local now = A.Now()
-    local list = {}
+    local live = {}
     for id, e in pairs(rdb.envs) do
         if now - (e.ts or 0) > S.TTL_SECONDS then
             rdb.envs[id] = nil
             S.stats.evicted = S.stats.evicted + 1
         else
-            list[#list + 1] = e
+            live[#live + 1] = e
         end
     end
-    if #list > S.MAX_ENVS then
-        sort(list, function(a, b) return retentionPriority(a, now) < retentionPriority(b, now) end)
-        local drop = #list - S.MAX_ENVS
-        for i = 1, drop do
-            rdb.envs[list[i].id] = nil
-            S.stats.evicted = S.stats.evicted + 1
+    if #live > S.MAX_ENVS then
+        local needDrop = #live - S.MAX_ENVS
+        local prio = {}
+        local appOf = {}
+        local muted, unverified, direct = {}, {}, {}
+        for i = 1, #live do
+            local e = live[i]
+            prio[e] = retentionPriority(e, now)
+            appOf[e] = envApp(e, rdb)
+            if S.IsMuted(e.author, e.kid) then
+                muted[#muted + 1] = e
+            elseif max(0, S.AuthorTrust(e.author, e.kid)) < S.TRUST_DIRECT then
+                unverified[#unverified + 1] = e
+            else
+                direct[#direct + 1] = e
+            end
+        end
+        local function cmpPrioAsc(a, b)
+            local pa, pb = prio[a], prio[b]
+            if pa ~= pb then return pa < pb end
+            return (a.id or "") < (b.id or "")
+        end
+        if needDrop > 0 and #muted > 0 then
+            sort(muted, cmpPrioAsc)
+            local n = min(needDrop, #muted)
+            for i = 1, n do
+                rdb.envs[muted[i].id] = nil
+                S.stats.evicted = S.stats.evicted + 1
+            end
+            needDrop = needDrop - n
+        end
+        local function evictFairShare(pool, dropCount, baseByApp)
+            if dropCount <= 0 or #pool == 0 then return end
+            local groups, apps, base, keep = {}, {}, {}, {}
+            for i = 1, #pool do
+                local e = pool[i]
+                local app = appOf[e]
+                local g = groups[app]
+                if not g then
+                    g = {}
+                    groups[app] = g
+                    apps[#apps + 1] = app
+                    base[app] = (baseByApp and baseByApp[app]) or 0
+                end
+                g[#g + 1] = e
+            end
+            for i = 1, #apps do
+                local app = apps[i]
+                local g = groups[app]
+                sort(g, cmpPrioAsc)
+                keep[app] = #g
+            end
+            local dropLeft = dropCount
+            while dropLeft > 0 do
+                local maxTotal, secondMax = -1, 0
+                for i = 1, #apps do
+                    local app = apps[i]
+                    if keep[app] > 0 then
+                        local tot = base[app] + keep[app]
+                        if tot > maxTotal then maxTotal = tot end
+                    end
+                end
+                if maxTotal < 0 then break end
+                local topApps = {}
+                local minKeep = nil
+                for i = 1, #apps do
+                    local app = apps[i]
+                    local k = keep[app]
+                    if k > 0 then
+                        local tot = base[app] + k
+                        if tot == maxTotal then
+                            topApps[#topApps + 1] = app
+                            if not minKeep or k < minKeep then minKeep = k end
+                        elseif tot > secondMax then
+                            secondMax = tot
+                        end
+                    end
+                end
+                if #topApps == 0 then break end
+                local gap = maxTotal - secondMax
+                local step = min(gap > 0 and gap or minKeep, minKeep)
+                local needed = #topApps * step
+                if dropLeft >= needed then
+                    for i = 1, #topApps do
+                        local app = topApps[i]
+                        keep[app] = keep[app] - step
+                    end
+                    dropLeft = dropLeft - needed
+                else
+                    local q = floor(dropLeft / #topApps)
+                    local rem = dropLeft % #topApps
+                    if q > 0 then
+                        for i = 1, #topApps do
+                            local app = topApps[i]
+                            keep[app] = keep[app] - q
+                        end
+                    end
+                    if rem > 0 then
+                        sort(topApps, function(a, b)
+                            local ga, gb = groups[a], groups[b]
+                            local ea = ga[(#ga - keep[a]) + 1]
+                            local eb = gb[(#gb - keep[b]) + 1]
+                            return cmpPrioAsc(ea, eb)
+                        end)
+                        for i = 1, rem do
+                            local app = topApps[i]
+                            keep[app] = keep[app] - 1
+                        end
+                    end
+                    dropLeft = 0
+                end
+            end
+            for i = 1, #apps do
+                local app = apps[i]
+                local g = groups[app]
+                local toDrop = #g - keep[app]
+                for j = 1, toDrop do
+                    rdb.envs[g[j].id] = nil
+                    S.stats.evicted = S.stats.evicted + 1
+                end
+            end
+        end
+        if needDrop > 0 then
+            if #unverified <= needDrop then
+                for i = 1, #unverified do
+                    rdb.envs[unverified[i].id] = nil
+                    S.stats.evicted = S.stats.evicted + 1
+                end
+                needDrop = needDrop - #unverified
+                if needDrop > 0 then
+                    evictFairShare(direct, needDrop, nil)
+                end
+            else
+                local baseByApp = {}
+                for i = 1, #direct do
+                    local app = appOf[direct[i]]
+                    baseByApp[app] = (baseByApp[app] or 0) + 1
+                end
+                evictFairShare(unverified, needDrop, baseByApp)
+            end
         end
     end
     S.RebuildIndex()
 end
 
 -------------------------------------------------------------------------------
---  Envelope Verification & Ingestion
+--  Envelope Verification & Ingestion (Cheap-First 11-Step Pipeline)
 -------------------------------------------------------------------------------
+local decorateView
+
 function S.IngestEnvelope(env, directSender)
     ensureIndex()
+    -- 1) Envelope table, kind, and field bounds (#wire <= MAX_BODY_WIRE_INGEST)
     if type(env) ~= "table" then S.stats.rejectedSchema = S.stats.rejectedSchema + 1; return false, "bad env" end
     local kind = env.kind
     if kind ~= "P" and kind ~= "R" and kind ~= "V" and kind ~= "D" then
@@ -659,22 +964,26 @@ function S.IngestEnvelope(env, directSender)
     local pow = type(env.pow) == "string" and env.pow or "A"
     local sig = type(env.sig) == "string" and env.sig or nil
     local wire = type(env.wire) == "string" and env.wire or nil
-    if not (author and kid and ts and sig and wire) or #wire > 1400 then
+    if not (author and kid and ts and sig and wire) or #wire > MAX_BODY_WIRE_INGEST then
         S.stats.rejectedSchema = S.stats.rejectedSchema + 1
         return false, "invalid fields"
     end
 
+    -- 2) Deterministic ID match
     local expectedId = S.MakeEnvId(kind, author, kid, ts, wire)
     if env.id and env.id ~= expectedId then
         S.stats.rejectedSchema = S.stats.rejectedSchema + 1
         return false, "id mismatch"
     end
+
+    -- 3) Session negative cache
     local rejKey = itemKey(expectedId, ts)
     if rejectHas(rejKey) then
         S.stats.rejectedCached = S.stats.rejectedCached + 1
         return false, "rejected before"
     end
 
+    -- 4) Timestamp window
     local now = A.Now()
     if ts > now + S.MAX_SKEW or now - ts > S.TTL_SECONDS then
         S.stats.rejectedSkew = S.stats.rejectedSkew + 1
@@ -683,69 +992,38 @@ function S.IngestEnvelope(env, directSender)
         return false, "timestamp out of window"
     end
 
-    local ak = author .. ":" .. kid
-    local cert = S.GetCert(author, kid)
-    local pub = type(env.pub) == "string" and env.pub or nil
-    local verified = false
-    if cert and pub and cert.pub ~= pub then
-        S.stats.rejectedSig = S.stats.rejectedSig + 1
-        return false, "key mismatch"
-    end
-    if not cert then
-        if cacheHas(idx.rejKeys, "rejKeyCount", ak) then
-            -- signed by a key we refused (shadowed by a pinned / direct key)
-            S.stats.rejectedCached = S.stats.rejectedCached + 1
-            rejectRemember(rejKey)
-            return false, "rejected key"
-        end
-        -- Self-certifying envelope: it carries its public key, kid = KeyId(pub), and its signature covers author and
-        -- kid - so a valid one proves what a self-signed cert proved: the key holder claims this author. Verify it
-        -- first, then admit the key under the same rules a cert met (pins, direct sender, shadowing).
-        if not pub or Crypto.KeyId(pub) ~= kid or not Crypto.ValidatePubKey(pub) then
-            S.stats.rejectedSig = S.stats.rejectedSig + 1
-            return false, "missing key"
-        end
-        if not Crypto.Verify(pub, S.EnvSignString(kind, author, kid, ts, pow, wire), sig) then
-            S.stats.rejectedSig = S.stats.rejectedSig + 1
-            return false, "invalid signature"
-        end
-        verified = true
-        local _, why = S.AdmitKey(author, kid, pub, ts, nil, directSender)
-        cert = S.GetCert(author, kid)
-        if not cert then
-            rejectRemember(rejKey)
-            return false, why or "key refused"
-        end
-    end
-    if directSender and A.NormalizeAuthor(directSender) == author and (cert.trust or 0) < S.TRUST_DIRECT then
-        cert.trust = S.TRUST_DIRECT
-    end
-
+    -- 5) Duplicate / LWW-V / out-of-order tombstone check
     local rdb = A.RealmDB()
+    local ak = author .. ":" .. kid
     local existing = rdb.envs[expectedId]
     if existing then
-        -- For V (LWW vote), newer timestamp from same voter replaces older vote
         if kind == "V" and ts > existing.ts then
             -- Fall through to full verification before replacing
         else
             S.stats.duplicate = S.stats.duplicate + 1
-            -- an older version of a vote we hold: the peer's summary key (id:ts) differs from ours, so it
-            -- would offer it again every round
             if kind == "V" and ts < existing.ts then rejectRemember(rejKey) end
             return false, "duplicate"
         end
-    end
-
-    -- Per-author storage quota (prevents Sybil storage exhaustion). It limits posts and replies, and only those
-    -- are counted: a vote is one bounded slot per (voter, target) and must not use up the author's allowance.
-    local quota = (cert.trust or 0) >= S.TRUST_WITNESSED and S.QUOTA_VERIFIED or S.QUOTA_UNVERIFIED
-    if not existing and (kind == "P" or kind == "R") and (idx.authorCount[ak] or 0) >= quota then
-        S.stats.rejectedQuota = S.stats.rejectedQuota + 1
+    elseif (kind == "P" or kind == "R") and idx.tombstones[expectedId] and idx.tombstones[expectedId][ak] then
+        S.stats.duplicate = S.stats.duplicate + 1
         rejectRemember(rejKey)
-        return false, "author quota exceeded"
+        return false, "duplicate"
     end
 
-    -- Proof-of-Work check on posts & replies
+    -- 6) Cheap O(1) cert lookup, cert.pub mismatch, and refused-key check
+    local cert = S.GetCert(author, kid)
+    local pub = type(env.pub) == "string" and env.pub or nil
+    if cert and pub and cert.pub ~= pub then
+        S.stats.rejectedSig = S.stats.rejectedSig + 1
+        return false, "key mismatch"
+    end
+    if not cert and cacheHas(idx.rejKeys, "rejKeyCount", ak) then
+        S.stats.rejectedCached = S.stats.rejectedCached + 1
+        rejectRemember(rejKey)
+        return false, "rejected key"
+    end
+
+    -- 7) Proof-of-Work check on posts & replies
     local needBits = (kind == "P" or kind == "R") and S.POW_POST_BITS or 0
     if needBits > 0 then
         local stem = S.EnvStem(kind, author, kid, ts, wire)
@@ -755,7 +1033,7 @@ function S.IngestEnvelope(env, directSender)
         end
     end
 
-    -- Parse & sanitize payload before expensive public-key verify
+    -- 8) Parse & sanitize payload (including R.root/R.parent & explicit app) before expensive public-key verify
     local parsed = parsePayload(kind, wire)
     if not parsed then
         S.stats.rejectedSchema = S.stats.rejectedSchema + 1
@@ -764,7 +1042,7 @@ function S.IngestEnvelope(env, directSender)
         return false, "malformed payload"
     end
 
-    -- Delete tombstone authorization: ONLY the original author+kid may delete their own envelope!
+    -- 9) Delete tombstone authorization: ONLY the original author+kid may delete their own stored envelope
     if kind == "D" then
         local targetEnv = rdb.envs[parsed.target]
         if targetEnv and (targetEnv.author ~= author or targetEnv.kid ~= kid) then
@@ -774,11 +1052,76 @@ function S.IngestEnvelope(env, directSender)
         end
     end
 
-    -- Schnorr signature verification
+    -- 10) Per-app + global P+R, D, and unattached-V quotas (skipped on LWW-V replacement)
+    local normDirect = directSender and A.NormalizeAuthor(directSender) or nil
+    if not existing then
+        local effTrust = cert and (cert.trust or S.TRUST_GOSSIP) or S.TRUST_GOSSIP
+        if effTrust < S.TRUST_DIRECT then
+            local pin = rdb.pins[author]
+            local effPub = pub or (cert and cert.pub)
+            if (normDirect and normDirect == author)
+                or (pin and effPub and pin.pub == effPub and (not cert or cert.pub == effPub)) then
+                effTrust = S.TRUST_DIRECT
+            end
+        end
+        local isVerified = effTrust >= S.TRUST_WITNESSED
+        if kind == "P" or kind == "R" then
+            local appQuota = isVerified and S.QUOTA_VERIFIED_PER_APP or S.QUOTA_UNVERIFIED_PER_APP
+            local globalQuota = isVerified and S.QUOTA_VERIFIED_GLOBAL or S.QUOTA_UNVERIFIED_GLOBAL
+            local appMap = idx.authorAppCount[ak]
+            local appCnt = (appMap and appMap[parsed.app]) or 0
+            local globalCnt = idx.authorCount[ak] or 0
+            if appCnt >= appQuota or globalCnt >= globalQuota then
+                S.stats.rejectedQuota = S.stats.rejectedQuota + 1
+                rejectRemember(rejKey)
+                return false, "author quota exceeded"
+            end
+        elseif kind == "D" then
+            local dQuota = isVerified and S.QUOTA_DELETE_VERIFIED or S.QUOTA_DELETE_UNVERIFIED
+            if (idx.deleteCount[ak] or 0) >= dQuota then
+                S.stats.rejectedQuota = S.stats.rejectedQuota + 1
+                rejectRemember(rejKey)
+                return false, "author quota exceeded"
+            end
+        elseif kind == "V" then
+            local tgt = idx.byId[parsed.target]
+            if not tgt or (tgt.kind ~= "P" and tgt.kind ~= "R") then
+                local vQuota = isVerified and S.QUOTA_UNATTACHED_VOTE_VERIFIED or S.QUOTA_UNATTACHED_VOTE_UNVERIFIED
+                if (idx.unattachedVoteCount[ak] or 0) >= vQuota then
+                    S.stats.rejectedQuota = S.stats.rejectedQuota + 1
+                    rejectRemember(rejKey)
+                    return false, "author quota exceeded"
+                end
+            end
+        end
+    end
+
+    -- 11) KeyId, ValidatePubKey, Crypto.Verify, AdmitKey, and post-verify TRUST_DIRECT promotion
     local signMsg = S.EnvSignString(kind, author, kid, ts, pow, wire)
-    if not verified and not Crypto.Verify(cert.pub, signMsg, sig) then
-        S.stats.rejectedSig = S.stats.rejectedSig + 1
-        return false, "invalid signature"
+    if not cert then
+        if not pub or Crypto.KeyId(pub) ~= kid or not Crypto.ValidatePubKey(pub) then
+            S.stats.rejectedSig = S.stats.rejectedSig + 1
+            return false, "missing key"
+        end
+        if not Crypto.Verify(pub, signMsg, sig) then
+            S.stats.rejectedSig = S.stats.rejectedSig + 1
+            return false, "invalid signature"
+        end
+        local _, why = S.AdmitKey(author, kid, pub, ts, nil, directSender)
+        cert = S.GetCert(author, kid)
+        if not cert then
+            rejectRemember(rejKey)
+            return false, why or "key refused"
+        end
+    else
+        if not Crypto.Verify(cert.pub, signMsg, sig) then
+            S.stats.rejectedSig = S.stats.rejectedSig + 1
+            return false, "invalid signature"
+        end
+        if normDirect and normDirect == author and (cert.trust or 0) < S.TRUST_DIRECT then
+            cert.trust = S.TRUST_DIRECT
+            A.Emit("cert", certSnapshot(cert))
+        end
     end
 
     local stored = {
@@ -798,18 +1141,60 @@ function S.IngestEnvelope(env, directSender)
     indexAdd(stored)
     S.stats.accepted = S.stats.accepted + 1
 
+    local victimSnap = nil
     if kind == "D" then
         -- Remove body of deleted target if present, preserving tombstone
         local victim = rdb.envs[parsed.target]
         if victim and victim.author == author and victim.kid == kid then
+            local vd = victim.data
+            victimSnap = {
+                id = victim.id,
+                kind = victim.kind,
+                ts = victim.ts,
+                author = victim.author,
+                shortAuthor = A.ShortName(victim.author),
+                kid = victim.kid,
+                app = vd and vd.app or nil,
+                board = vd and vd.board or nil,
+                title = vd and vd.title or nil,
+                root = vd and vd.root or nil,
+                parent = vd and vd.parent or nil,
+            }
             rdb.envs[parsed.target] = nil
             indexRemove(victim)
         end
     end
     if idx.envCount > S.MAX_ENVS then S.GarbageCollect() end
 
-    local evName = (kind == "P" and "post") or (kind == "R" and "reply") or (kind == "V" and "vote") or "delete"
-    A.Emit(evName, stored)
+    if kind == "P" then
+        A.Emit("post", decorateView(stored))
+    elseif kind == "R" then
+        A.Emit("reply", decorateView(stored))
+    elseif kind == "V" then
+        local tgt = rdb.envs[parsed.target]
+        A.Emit("vote", {
+            id = stored.id,
+            kind = "V",
+            ts = stored.ts,
+            author = stored.author,
+            shortAuthor = A.ShortName(stored.author),
+            kid = stored.kid,
+            target = parsed.target,
+            val = parsed.val,
+            app = (tgt and tgt.data and tgt.data.app) or nil,
+        })
+    elseif kind == "D" then
+        A.Emit("delete", {
+            id = stored.id,
+            kind = "D",
+            ts = stored.ts,
+            author = stored.author,
+            shortAuthor = A.ShortName(stored.author),
+            kid = stored.kid,
+            target = parsed.target,
+            app = (victimSnap and victimSnap.app) or nil,
+        }, victimSnap)
+    end
     return true, stored
 end
 
@@ -818,9 +1203,10 @@ end
 -------------------------------------------------------------------------------
 function S.CreateSigned(kind, data)
     ensureIndex()
+    local wire, wireErr = S.BuildBodyWire(kind, data)
+    if not wire then return nil, wireErr or "content too long or empty" end
+    if #wire > MAX_BODY_WIRE_AUTHOR then return nil, "content too long or empty" end
     local id = S.EnsureIdentity()
-    local wire = S.BuildBodyWire(kind, data)
-    if not wire or #wire > 1350 then return nil, "content too long or empty" end
     -- Ensure monotonic timestamps for LWW votes even if clicked twice in the same second
     local ts = A.Now()
     if kind == "V" then
@@ -847,25 +1233,49 @@ end
 --  or relayed (all peers must agree on those), only the retention priority.
 -------------------------------------------------------------------------------
 function S.Mute(authorOrKey, on)
-    if type(authorOrKey) ~= "string" or authorOrKey == "" then return end
+    if not isReady() then return nil, "not_ready" end
+    if A.IsSecret(authorOrKey) or type(authorOrKey) ~= "string" or authorOrKey == "" then
+        return nil, "invalid mute key"
+    end
+    local colon = find(authorOrKey, ":", 1, true)
+    local normKey
+    if colon then
+        local rawAuthor = sub(authorOrKey, 1, colon - 1)
+        local rawKid = sub(authorOrKey, colon + 1)
+        local normAuthor = A.NormalizeAuthor(rawAuthor)
+        if not normAuthor or not isValidKid(rawKid) then
+            return nil, "invalid mute key"
+        end
+        normKey = normAuthor .. ":" .. rawKid
+    else
+        local normAuthor = A.NormalizeAuthor(authorOrKey)
+        if not normAuthor then
+            return nil, "invalid mute key"
+        end
+        normKey = normAuthor
+    end
     local rdb = A.RealmDB()
-    local norm = find(authorOrKey, ":", 1, true) and authorOrKey or A.NormalizeAuthor(authorOrKey) or authorOrKey
-    rdb.mutes[norm] = (on ~= false) and A.Now() or nil
-    A.Emit("mute", norm, on ~= false)
+    rdb.mutes[normKey] = (on ~= false) and A.Now() or nil
+    A.Emit("mute", normKey, on ~= false)
+    return true
 end
 
 function S.IsMuted(author, kid)
+    if not isReady() then return false end
+    local normAuthor = A.NormalizeAuthor(author)
+    if not normAuthor then return false end
     local mutes = A.RealmDB().mutes
-    if author and mutes[author] then return true end
-    if author and kid and mutes[author .. ":" .. kid] then return true end
-    if author and C_FriendList and type(C_FriendList.IsIgnored) == "function" then
-        local ok, ig = A.Quiet("IsIgnored", C_FriendList.IsIgnored, A.ShortName(author))
+    if mutes[normAuthor] then return true end
+    if isValidKid(kid) and mutes[normAuthor .. ":" .. kid] then return true end
+    if C_FriendList and type(C_FriendList.IsIgnored) == "function" then
+        local ok, ig = A.Quiet("IsIgnored", C_FriendList.IsIgnored, A.ShortName(normAuthor))
         if ok and ig == true then return true end
     end
     return false
 end
 
 function S.MutedList()
+    if not isReady() then return {} end
     local out = {}
     for k, at in pairs(A.RealmDB().mutes) do out[#out + 1] = { key = k, at = at } end
     sort(out, function(a, b) return a.key < b.key end)
@@ -873,33 +1283,63 @@ function S.MutedList()
 end
 
 function S.Follow(author, on)
+    if not isReady() then return nil, "not_ready" end
     local norm = A.NormalizeAuthor(author)
-    if not norm then return end
+    if not norm then return nil, "invalid author" end
     A.RealmDB().follows[norm] = (on ~= false) and A.Now() or nil
     A.Emit("follow", norm, on ~= false)
+    return true
 end
 
 function S.IsFollowing(author)
+    if not isReady() then return false end
     local norm = A.NormalizeAuthor(author)
     return norm ~= nil and A.RealmDB().follows[norm] ~= nil
 end
 
 function S.IsDeleted(id)
+    if A.IsSecret(id) or type(id) ~= "string" or id == "" then return false end
     ensureIndex()
-    return idx.tombstones[id] ~= nil
+    local env = idx.byId[id]
+    if not env then return false end
+    local tsMap = idx.tombstones[id]
+    if not tsMap then return false end
+    return tsMap[env.author .. ":" .. env.kid] ~= nil
 end
 
-local function decorateView(e)
+decorateView = function(e)
     local sc = S.GetScore(e.id)
-    local trust = S.AuthorTrust(e.author, e.kid)
-    local replyIds = idx.repliesByRoot[e.id]
+    local trust = max(0, S.AuthorTrust(e.author, e.kid))
     local replyCount = 0
-    if replyIds then
-        for i = 1, #replyIds do
-            local r = idx.byId[replyIds[i]]
-            if r and not S.IsDeleted(r.id) and not S.IsMuted(r.author, r.kid) then
-                replyCount = replyCount + 1
+    local app = e.data and e.data.app
+    if e.kind == "P" then
+        local replyIds = idx.repliesByRoot[e.id]
+        if replyIds then
+            for i = 1, #replyIds do
+                local r = idx.byId[replyIds[i]]
+                if r and r.data and r.data.app == app and not S.IsDeleted(r.id) and not S.IsMuted(r.author, r.kid) then
+                    replyCount = replyCount + 1
+                end
             end
+        end
+    elseif e.kind == "R" then
+        local replyIds = e.data and e.data.root and idx.repliesByRoot[e.data.root]
+        if replyIds then
+            for i = 1, #replyIds do
+                local r = idx.byId[replyIds[i]]
+                if r and r.data and r.data.parent == e.id and r.data.app == app
+                    and not S.IsDeleted(r.id) and not S.IsMuted(r.author, r.kid) then
+                    replyCount = replyCount + 1
+                end
+            end
+        end
+    end
+    local tagsCopy = nil
+    if e.kind == "P" then
+        tagsCopy = {}
+        local srcTags = e.data and e.data.tags
+        if type(srcTags) == "table" then
+            for i = 1, #srcTags do tagsCopy[i] = srcTags[i] end
         end
     end
     return {
@@ -911,11 +1351,11 @@ local function decorateView(e)
         ts = e.ts,
         trust = trust,
         verified = trust >= S.TRUST_WITNESSED,
-        app = e.data.app,
+        app = app,
         board = e.data.board,
         title = e.data.title,
         body = e.data.body,
-        tags = e.data.tags,
+        tags = tagsCopy,
         root = e.data.root,
         parent = e.data.parent,
         up = sc.up,
@@ -938,30 +1378,139 @@ local function hotRank(view, now)
 end
 
 function S.GetPost(id)
+    if not isReady() or A.IsSecret(id) or type(id) ~= "string" or id == "" then return nil end
     ensureIndex()
     local e = idx.byId[id]
     if not e or e.kind ~= "P" or S.IsDeleted(id) then return nil end
     return decorateView(e)
 end
 
-function S.QueryPosts(opts)
+function S.GetReply(id)
+    if not isReady() or A.IsSecret(id) or type(id) ~= "string" or id == "" then return nil end
     ensureIndex()
-    opts = opts or {}
-    local app = opts.app or "scrolls"
-    local board = opts.board and opts.board ~= "" and opts.board ~= "all" and A.SanitizeSlug(opts.board, 20) or nil
-    local sortMode = opts.sort or "hot"
-    local limit = opts.limit or 100
+    local e = idx.byId[id]
+    if not e or e.kind ~= "R" or S.IsDeleted(id) then return nil end
+    return decorateView(e)
+end
+
+function S.GetItem(id)
+    if not isReady() or A.IsSecret(id) or type(id) ~= "string" or id == "" then return nil end
+    ensureIndex()
+    local e = idx.byId[id]
+    if not e or (e.kind ~= "P" and e.kind ~= "R") or S.IsDeleted(id) then return nil end
+    return decorateView(e)
+end
+
+function S.QueryPosts(opts)
+    if A.IsSecret(opts) or type(opts) ~= "table" then return nil, "options table required" end
+    local app, appErr = validateApp(opts.app)
+    if not app then return nil, appErr end
+    if not isReady() then return {} end
+    ensureIndex()
+
+    local board = nil
+    if opts.board ~= nil then
+        if A.IsSecret(opts.board) or type(opts.board) ~= "string" then return {} end
+        if opts.board ~= "" and opts.board ~= "all" then
+            board = normalizeBoard(opts.board)
+            if board == "" then return {} end
+        end
+    end
+
+    local authorFilter = nil
+    if opts.author ~= nil then
+        if A.IsSecret(opts.author) or type(opts.author) ~= "string" then return {} end
+        if opts.author ~= "" then
+            authorFilter = A.NormalizeAuthor(opts.author)
+            if not authorFilter then return {} end
+        end
+    end
+
+    local reqTags = nil
+    if opts.tag ~= nil then
+        if A.IsSecret(opts.tag) or type(opts.tag) ~= "string" then return {} end
+        if opts.tag ~= "" then
+            local t = A.SanitizeSlug(opts.tag, MAX_TAG_LEN)
+            if t == "" then return {} end
+            reqTags = { t }
+        end
+    end
+    if opts.tags ~= nil then
+        if A.IsSecret(opts.tags) or type(opts.tags) ~= "table" then return {} end
+        if #opts.tags > 0 then
+            reqTags = reqTags or {}
+            local validCount = 0
+            for i = 1, #opts.tags do
+                local t = A.SanitizeSlug(opts.tags[i], MAX_TAG_LEN)
+                if t ~= "" then
+                    validCount = validCount + 1
+                    reqTags[#reqTags + 1] = t
+                end
+            end
+            if validCount == 0 then return {} end
+        end
+    end
+
+    local since = opts.since ~= nil and A.Num(opts.since) or nil
+    local untilTs = opts["until"] ~= nil and A.Num(opts["until"]) or nil
+    if (opts.since ~= nil and not since) or (opts["until"] ~= nil and not untilTs) then
+        return {}
+    end
+    if since and untilTs and since > untilTs then return {} end
+
+    local minTrust = opts.minTrust ~= nil and A.Num(opts.minTrust) or nil
+    if opts.minTrust ~= nil and not minTrust then return {} end
+    local followingOnly = (not A.IsSecret(opts.followingOnly) and opts.followingOnly == true)
+
+    local sortMode = (not A.IsSecret(opts.sort) and type(opts.sort) == "string") and opts.sort or "hot"
+    local limit = DEFAULT_QUERY_LIMIT
+    if opts.limit ~= nil then
+        local n = A.Num(opts.limit)
+        if n then limit = max(0, floor(n)) end
+    end
+    if limit == 0 then return {} end
+
+    local offset = 0
+    if opts.offset ~= nil then
+        local n = A.Num(opts.offset)
+        if n then offset = max(0, floor(n)) end
+    end
+    local hasCursor = false
+    if opts.cursor ~= nil then
+        if A.IsSecret(opts.cursor) or type(opts.cursor) ~= "string" then return {} end
+        hasCursor = (opts.cursor ~= "")
+    end
+
     local ids = idx.postsByApp[app] or {}
     local now = A.Now()
     local out = {}
+    local hotScores = {}
     for i = 1, #ids do
         local e = idx.byId[ids[i]]
         if e and not S.IsDeleted(e.id) and not S.IsMuted(e.author, e.kid) then
-            if (not board or e.data.board == board)
-                and (not opts.author or e.author == opts.author) then
+            local ok = (not board or e.data.board == board)
+                and (not authorFilter or e.author == authorFilter)
+                and (not since or (e.ts or 0) >= since)
+                and (not untilTs or (e.ts or 0) <= untilTs)
+                and (not followingOnly or S.IsFollowing(e.author))
+            if ok and reqTags then
+                local eTags = e.data.tags
+                local tagSet = {}
+                if type(eTags) == "table" then
+                    for ti = 1, #eTags do tagSet[eTags[ti]] = true end
+                end
+                for ri = 1, #reqTags do
+                    if not tagSet[reqTags[ri]] then ok = false; break end
+                end
+            end
+            if ok then
                 local v = decorateView(e)
-                v._hot = hotRank(v, now)
-                out[#out + 1] = v
+                if not minTrust or v.trust >= minTrust then
+                    if sortMode ~= "new" and sortMode ~= "top" then
+                        hotScores[v.id] = hotRank(v, now)
+                    end
+                    out[#out + 1] = v
+                end
             end
         end
     end
@@ -978,33 +1527,77 @@ function S.QueryPosts(opts)
         end)
     else
         sort(out, function(a, b)
-            if a._hot ~= b._hot then return a._hot > b._hot end
+            local ha, hb = hotScores[a.id], hotScores[b.id]
+            if ha ~= hb then return ha > hb end
             if a.ts ~= b.ts then return a.ts > b.ts end
             return a.id < b.id
         end)
     end
-    if #out > limit then
-        for i = limit + 1, #out do out[i] = nil end
+    local startIdx = 1
+    if hasCursor then
+        local foundIdx = nil
+        for i = 1, #out do
+            if out[i].id == opts.cursor then foundIdx = i; break end
+        end
+        if not foundIdx then return {} end
+        startIdx = foundIdx + 1
+    elseif offset > 0 then
+        startIdx = offset + 1
     end
-    return out
+    if startIdx > #out then return {} end
+    local endIdx = min(#out, startIdx + limit - 1)
+    if startIdx == 1 and endIdx == #out then return out end
+    local paged = {}
+    for i = startIdx, endIdx do
+        paged[#paged + 1] = out[i]
+    end
+    return paged
 end
 
 -- Returns { post = view, comments = flatListWithDepth }
 function S.GetThread(rootId)
+    if not isReady() or A.IsSecret(rootId) or type(rootId) ~= "string" or rootId == "" then
+        return { post = nil, comments = {} }
+    end
     ensureIndex()
     local post = S.GetPost(rootId)
+    if not post or S.IsMuted(post.author, post.kid) then
+        return { post = nil, comments = {} }
+    end
     local replyIds = idx.repliesByRoot[rootId] or {}
-    local byParent = {}
+    local visible = {}
+    local views = {}
     for i = 1, #replyIds do
         local e = idx.byId[replyIds[i]]
-        if e and not S.IsDeleted(e.id) and not S.IsMuted(e.author, e.kid) then
+        if e and e.kind == "R" and e.data and e.data.root == rootId and e.data.app == post.app
+            and not S.IsDeleted(e.id) and not S.IsMuted(e.author, e.kid) then
             local v = decorateView(e)
-            local p = v.parent or rootId
-            if p ~= rootId and not idx.byId[p] then p = rootId end
-            local list = byParent[p]
-            if not list then list = {}; byParent[p] = list end
-            list[#list + 1] = v
+            visible[e.id] = v
+            views[#views + 1] = v
         end
+    end
+    local byParent = {}
+    for i = 1, #views do
+        local v = views[i]
+        local p = v.parent or rootId
+        local seen = { [v.id] = true }
+        while p ~= rootId and not visible[p] do
+            if seen[p] then
+                p = rootId
+                break
+            end
+            seen[p] = true
+            local pe = idx.byId[p]
+            if pe and pe.kind == "R" and pe.data and pe.data.root == rootId and pe.data.parent then
+                p = pe.data.parent
+            else
+                p = rootId
+                break
+            end
+        end
+        local list = byParent[p]
+        if not list then list = {}; byParent[p] = list end
+        list[#list + 1] = v
     end
     for _, list in pairs(byParent) do
         sort(list, function(a, b)
@@ -1022,7 +1615,7 @@ function S.GetThread(rootId)
             local c = kids[i]
             if not visited[c.id] then
                 visited[c.id] = true
-                c.depth = min(depth, 4)
+                c.depth = min(depth, MAX_THREAD_DEPTH)
                 flat[#flat + 1] = c
                 walk(c.id, depth + 1)
             end
@@ -1033,13 +1626,18 @@ function S.GetThread(rootId)
 end
 
 function S.ListBoards(app, defaults)
+    local validApp, appErr = validateApp(app)
+    if not validApp then return nil, appErr end
+    if not isReady() then return {} end
     ensureIndex()
-    app = app or "scrolls"
     local counts = {}
-    if type(defaults) == "table" then
-        for i = 1, #defaults do counts[defaults[i]] = 0 end
+    if not A.IsSecret(defaults) and type(defaults) == "table" then
+        for i = 1, #defaults do
+            local b = normalizeBoard(defaults[i])
+            if b ~= "" then counts[b] = 0 end
+        end
     end
-    local ids = idx.postsByApp[app] or {}
+    local ids = idx.postsByApp[validApp] or {}
     for i = 1, #ids do
         local e = idx.byId[ids[i]]
         if e and not S.IsDeleted(e.id) and not S.IsMuted(e.author, e.kid) then
@@ -1085,7 +1683,7 @@ function S.MissingForBloom(bf, maxItems, shardIdx, shardBits)
     local mod = 2 ^ shardBits
     shardIdx = (floor(tonumber(shardIdx) or 0)) % mod
     local rdb = A.RealmDB()
-    local cands, pCands, rCands, vCands = {}, {}, {}, {}
+    local cands, pCands, dCands, rCands, vCands = {}, {}, {}, {}, {}
     local peerHasKey = {}     -- author:kid of every envelope the summary contains => the peer holds that cert
     for id, e in pairs(rdb.envs) do
         if mod == 1 or (envShardByte(id, e) % mod == shardIdx) then
@@ -1095,8 +1693,14 @@ function S.MissingForBloom(bf, maxItems, shardIdx, shardBits)
                 -- Muted authors are served too: a mute is a local display filter (queries, scores), while the
                 -- store, its digest and what is relayed must be the same on every peer.
                 cands[#cands + 1] = e
-                if e.kind == "P" or e.kind == "D" then
+                if e.kind == "P" then
                     pCands[#pCands + 1] = e
+                elseif e.kind == "D" then
+                    local d = e.data or parsePayload("D", e.wire)
+                    local targetEnv = d and d.target and rdb.envs[d.target]
+                    if not targetEnv or (targetEnv.author == e.author and targetEnv.kid == e.kid) then
+                        dCands[#dCands + 1] = e
+                    end
                 elseif e.kind == "R" then
                     rCands[#rCands + 1] = e
                 else
@@ -1111,24 +1715,29 @@ function S.MissingForBloom(bf, maxItems, shardIdx, shardBits)
         return a.id < b.id
     end
     if #pCands > 1 then sort(pCands, byNewest) end
+    if #dCands > 1 then sort(dCands, byNewest) end
     if #rCands > 1 then sort(rCands, byNewest) end
     if #vCands > 1 then sort(vCands, byNewest) end
+    local pdCands = {}
+    for i = 1, #pCands do pdCands[#pdCands + 1] = pCands[i] end
+    for i = 1, #dCands do pdCands[#pdCands + 1] = dCands[i] end
     local out = {}
-    if #cands <= maxItems then
-        for i = 1, #pCands do out[#out + 1] = pCands[i] end
+    local candTotal = #pdCands + #rCands + #vCands
+    if candTotal <= maxItems then
+        for i = 1, #pdCands do out[#out + 1] = pdCands[i] end
         for i = 1, #rCands do out[#out + 1] = rCands[i] end
         for i = 1, #vCands do out[#out + 1] = vCands[i] end
     else
         -- Stratified sync batch: keep root posts moving (40%), serve replies after roots (20%), and never starve votes
         -- (40%, an even count so contiguous votes pack 2-per-frame in Wire.Flush). Trust/score stay in GarbageCollect.
-        local qP = min(#pCands, max(1, floor(maxItems * 0.4 + 0.5)))
+        local qP = min(#pdCands, max(1, floor(maxItems * 0.4 + 0.5)))
         local qR = min(#rCands, max(1, floor(maxItems * 0.2 + 0.5)))
         local qV = min(#vCands, max(0, maxItems - qP - qR))
         local rem = maxItems - qP - qR - qV
-        if rem > 0 then local add = min(#pCands - qP, rem); qP = qP + add; rem = rem - add end
+        if rem > 0 then local add = min(#pdCands - qP, rem); qP = qP + add; rem = rem - add end
         if rem > 0 then local add = min(#rCands - qR, rem); qR = qR + add; rem = rem - add end
         if rem > 0 then local add = min(#vCands - qV, rem); qV = qV + add; rem = rem - add end
-        for i = 1, qP do out[#out + 1] = pCands[i] end
+        for i = 1, qP do out[#out + 1] = pdCands[i] end
         for i = 1, qR do out[#out + 1] = rCands[i] end
         for i = 1, qV do out[#out + 1] = vCands[i] end
     end
@@ -1386,8 +1995,8 @@ function S.ExactMissingForBuckets(peerB, peerDigest)
     local out = {}
     for i = 1, #picked do out[i] = picked[i].e end
     sort(out, function(a, b)
-        local ka = (a.kind == "P" or a.kind == "D") and 3 or (a.kind == "R" and 2 or 1)
-        local kb = (b.kind == "P" or b.kind == "D") and 3 or (b.kind == "R" and 2 or 1)
+        local ka = (a.kind == "P" and 4) or (a.kind == "D" and 3) or (a.kind == "R" and 2) or 1
+        local kb = (b.kind == "P" and 4) or (b.kind == "D" and 3) or (b.kind == "R" and 2) or 1
         if ka ~= kb then return ka > kb end
         local ta, tb = a.ts or 0, b.ts or 0
         if ta ~= tb then return ta > tb end

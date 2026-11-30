@@ -1,4 +1,4 @@
-## Interface: 16001, 120100, 120105, 11509
+## Interface: 16001
 ## Title: AzNet
 ## Notes: Decentralized peer-to-peer mesh transport, Schnorr digital signatures, and CRDT storage for Azeroth social apps. /aznet
 ## Author: Topping
@@ -6,7 +6,6 @@
 ## Category-enUS: Chat & Communication
 ## X-Category: Chat & Communication
 ## X-Website: https://github.com/Topping/AzNet
-## OptionalDeps: iZeroth
 ## SavedVariables: AzNetDB
 
 Base.lua

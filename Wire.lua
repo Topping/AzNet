@@ -26,10 +26,10 @@ local sub, find, format, gsub, byte, char = string.sub, string.find, string.form
 local floor, min, max = math.floor, math.min, math.max
 local concat, remove = table.concat, table.remove
 
-W.MAX_FRAME = 250            -- strict margin below WoW's 255-byte ceiling
-W.MAX_BNET_FRAME = 250       -- Battle.net frames obey the same byte budget, so they are framed like chat
-W.CHUNK_SLICE = 215          -- slice payload per C-frame
-W.MAX_CHUNKS = 8             -- max ~1,720 bytes reassembled
+W.MAX_FRAME = (A.LIMITS and A.LIMITS.MAX_FRAME) or 250            -- strict margin below WoW's 255-byte ceiling
+W.MAX_BNET_FRAME = (A.LIMITS and A.LIMITS.MAX_FRAME) or 250       -- Battle.net frames obey the same byte budget, so they are framed like chat
+W.CHUNK_SLICE = (A.LIMITS and A.LIMITS.CHUNK_SLICE) or 215        -- slice payload per C-frame
+W.MAX_CHUNKS = (A.LIMITS and A.LIMITS.MAX_CHUNKS) or 8            -- max ~1,720 bytes reassembled
 W.RATE_BYTES_PER_SEC = 140   -- sustained budget, incl. MSG_OVERHEAD per frame (keeps the mean client under R4)
 W.BURST_BYTES = 600          -- burst + 1 s of refill stays below ChatThrottleLib's 800 B/s
 W.MSG_OVERHEAD = 40          -- ChatThrottleLib's per-message overhead, charged to the byte bucket
@@ -166,13 +166,14 @@ function W.DecodeCert(line)
     return { author = author, kid = kid, ts = ts, pub = pub, sig = sig }
 end
 
+local KID_CACHE_MAX = (A.LIMITS and A.LIMITS.KID_CACHE_MAX) or 2000
 local kidOfPub, kidOfPubN = {}, 0
 
 local function keyIdOf(pub)
     local kid = kidOfPub[pub]
     if kid then return kid end
     kid = A.Crypto.KeyId(pub)
-    if kidOfPubN >= 2000 then kidOfPub, kidOfPubN = {}, 0 end
+    if kidOfPubN >= KID_CACHE_MAX then kidOfPub, kidOfPubN = {}, 0 end
     kidOfPub[pub], kidOfPubN = kid, kidOfPubN + 1
     return kid
 end
@@ -234,7 +235,7 @@ end
 
 -- serve: the entry answers a peer's summary or request (an item or cert batch); see W.DropServeTo.
 function W.Enqueue(payload, chatType, target, priority, dedupKey, serve)
-    if not A.DB().cfg.enabled then return false, "disabled" end
+    if (A.IsEnabled and not A.IsEnabled()) or (not A.IsEnabled and not A.DB().cfg.enabled) then return false, "disabled" end
     if type(payload) ~= "string" or payload == "" then return false, "empty" end
     priority = priority or W.PRI_NORMAL
     local key = dedupKey and (chatType .. ":" .. tostring(target or "") .. ":" .. dedupKey) or nil
@@ -403,12 +404,12 @@ local function rawSend(frameText, chatType, target)
 end
 
 function W.Flush(now)
-    if not A.DB().cfg.enabled then return end
+    if (A.IsEnabled and not A.IsEnabled()) or (not A.IsEnabled and not A.DB().cfg.enabled) then return end
     W.DrainDeferred()
     now = now or A.MonoTime()
     refillBucket(now)
     expireLow(now)
-    -- Nothing at all goes out in lockdown (12.0 refuses addon comms during an encounter, result 11): our own
+    -- Nothing at all goes out in lockdown (InCombatLockdown / IsEncounterInProgress): our own
     -- posts wait in the HIGH queue too and leave first once it ends.
     if A.InLockdown() then return end
     local maxPrio = W.PRI_LOW
@@ -528,7 +529,12 @@ function W.SetHandler(fn) onPayloadFn = fn end
 
 local deferredIn = {}
 local frameBudget = { monoAt = -1, spentMs = 0 }
-local MAX_VERIFY_MS_PER_FRAME = 2.0
+local DEFERRED_IN_MAX = (A.LIMITS and A.LIMITS.DEFERRED_IN_MAX) or 64
+local MAX_VERIFY_MS_PER_FRAME = (A.LIMITS and A.LIMITS.MAX_VERIFY_MS_PER_FRAME) or 2.0
+
+function W.DeferredCount()
+    return #deferredIn
+end
 
 local function profMs()
     if type(debugprofilestop) == "function" then
@@ -545,8 +551,12 @@ local function deliverBounded(payload, chan, fullSender)
         frameBudget.monoAt = mNow
         frameBudget.spentMs = 0
     end
-    if frameBudget.spentMs >= MAX_VERIFY_MS_PER_FRAME and #deferredIn < 64 then
-        deferredIn[#deferredIn + 1] = { payload = payload, chan = chan, sender = fullSender }
+    if A.InLockdown() or frameBudget.spentMs >= MAX_VERIFY_MS_PER_FRAME then
+        if #deferredIn < DEFERRED_IN_MAX then
+            deferredIn[#deferredIn + 1] = { payload = payload, chan = chan, sender = fullSender, at = mNow }
+        else
+            W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
+        end
         return
     end
     local t0 = profMs()
@@ -555,13 +565,17 @@ local function deliverBounded(payload, chan, fullSender)
 end
 
 function W.DrainDeferred()
-    if #deferredIn == 0 or not onPayloadFn or A.InLockdown() then return end
+    if A.InLockdown() then return end
+    if type(A.DrainEvents) == "function" then A.DrainEvents() end
+    if #deferredIn == 0 or not onPayloadFn then return end
     local startMs = profMs()
     while #deferredIn > 0 do
+        if A.InLockdown() then break end
         local item = remove(deferredIn, 1)
-        onPayloadFn(item.payload, item.chan, item.sender)
+        onPayloadFn(item.payload, item.chan, item.sender, item.at)
         if profMs() - startMs >= MAX_VERIFY_MS_PER_FRAME then break end
     end
+    if not A.InLockdown() and type(A.DrainEvents) == "function" then A.DrainEvents() end
 end
 
 function W.PruneReassembly(now)
@@ -577,7 +591,7 @@ function W.ReceiveFrame(prefix, text, chan, sender)
         return
     end
     if prefix ~= A.PREFIX or type(text) ~= "string" or type(sender) ~= "string" then return end
-    if not A.DB().cfg.enabled then return end
+    if (A.IsEnabled and not A.IsEnabled()) or (not A.IsEnabled and not A.DB().cfg.enabled) then return end
     local maxAllowed = (chan == "BNET") and 4096 or 260
     if #text == 0 or #text > maxAllowed then return end
 
@@ -635,12 +649,15 @@ function W.ReceiveFrame(prefix, text, chan, sender)
         -- Packed frame: deliver every <len>:<payload> part on its own; stop at the first malformed part.
         local pos, n = 2, #text
         while pos <= n do
-            if sub(text, pos, pos) ~= "\t" then return end
+            if sub(text, pos, pos) ~= "\t" then break end
             local colon = find(text, ":", pos + 1, true)
-            local len = colon and tonumber(sub(text, pos + 1, colon - 1))
-            if not len or len < 1 then return end
+            if not colon then break end
+            local lenStr = sub(text, pos + 1, colon - 1)
+            if not find(lenStr, "^%d+$") then break end
+            local len = tonumber(lenStr)
+            if not len or len < 1 or len > 260 or colon + len > n then break end
             local part = sub(text, colon + 1, colon + len)
-            if #part ~= len then return end
+            if #part ~= len then break end
             deliverBounded(part, chan, fullSender)
             pos = colon + len + 1
         end

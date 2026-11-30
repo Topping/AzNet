@@ -4,7 +4,7 @@
   "version": "0.0.0",
   "description": "Dev-only tooling for the AzNet WoW addon (tests + load simulator). Not part of the packaged addon.",
   "scripts": {
-    "test": "node --test test/aznet.test.js test/aznet-bridges.test.js",
+    "test": "node --test test/aznet-sdk.test.js test/aznet.test.js test/aznet-bridges.test.js",
     "sim": "node test/load-sim.js",
     "gate": "node test/gate.js",
     "gate:quick": "node test/gate.js --quick"

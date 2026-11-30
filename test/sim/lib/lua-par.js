@@ -339,6 +339,7 @@ class PartLuaEngine extends LuaEngine {
         this._register(r.c);
         item = r.item; kline = r.k; eline = r.e;
       }
+      if (publishes && item < 0) throw new Error(`lua-par: preseed failed for ${it.kind} by P${author}`);
       if (item < 0) continue;
       it.item = item;
       this._rememberLine(item, eline);
@@ -599,8 +600,10 @@ async function runSimParallel(sc, opts = {}) {
       for (const it of list) {
         let author = it.author;
         if (world.cold[author]) author = targets[0];
+        const publishes = it.kind === 'P' || it.seedPost.item >= 0;
         const r = replayAct();
         if (!r) throw new Error('lua-par: preseed outcome missing');
+        if (publishes && r.item < 0) throw new Error(`lua-par: preseed failed for ${it.kind} by P${author}`);
         if (r.item < 0) continue;
         it.item = r.item;
         for (const p of targets) if (p !== author) replayAct();

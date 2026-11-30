@@ -32,7 +32,7 @@ function parseArgs(argv) {
 
 function steps(out, quick) {
   const o = (name) => path.join(out, name);
-  const unit = { name: 'unit tests', id: 'unit', args: ['--test', 'test/aznet.test.js', 'test/aznet-bridges.test.js'], kind: 'test' };
+  const unit = { name: 'unit tests', id: 'unit', args: ['--test', 'test/aznet-sdk.test.js', 'test/aznet.test.js', 'test/aznet-bridges.test.js'], kind: 'test' };
   const simTests = { name: 'sim tests', id: 'sim-tests', args: ['--test', 'test/sim/sim.test.js'], kind: 'test' };
   if (quick) {
     return [unit, simTests,

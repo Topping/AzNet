@@ -46,8 +46,11 @@ Y.SYNC_PEER_FOLLOWUP_SEC = 3.0
 Y.SYNC_PEER_COOLDOWN = 90
 Y.SYNC_STALE_COOLDOWN = 300
 Y.PEER_ONLINE_TTL = 1800
-Y.MAX_PEERS = 120
+Y.MAX_PEERS = (A.LIMITS and A.LIMITS.MAX_PEERS) or 120
 Y.GUILD_RELAY_MAX_AGE = 480    -- off-guild unicast items relayed onto GUILD up to 8 min so multi-hop bridges propagate
+
+local ready = false
+local readyQueue = {}
 
 local state = {
     nextGuildBeacon = nil,
@@ -168,7 +171,7 @@ local function pruneServingPeers(mNow, myDigest)
     local activeN = 0
     for name, rec in pairs(state.servingPeers) do
         local p = rdb.peers[name]
-        local lastIn = state.peerLastInboundAt[name] or rec.startedAt or -999
+        local lastIn = max(state.peerLastInboundAt[name] or -1e9, rec.startedAt or -1e9, rec.lastHandledAt or -1e9)
         if p and p.digest and p.digest == myDigest then
             clearCatchUp()
             return 0, 0
@@ -225,6 +228,16 @@ local function certChanKey(chan, target, kid)
     return chan .. ":" .. tostring(target or "") .. ":" .. tostring(kid or "")
 end
 
+local function noteInboundAt(sender, at, handledAt)
+    if at > (state.peerLastInboundAt[sender] or -1e9) then
+        state.peerLastInboundAt[sender] = at
+    end
+    local rec = state.servingPeers[sender]
+    if rec and handledAt and handledAt > (rec.lastHandledAt or -1e9) then
+        rec.lastHandledAt = handledAt
+    end
+end
+
 -- Certs a peer demonstrably holds: it announced the key itself, sent us the cert or an envelope signed by it,
 -- its Bloom summary contains an envelope signed by it, or we already sent it the cert. Bounded per peer.
 local PEER_CERT_CAP = 256
@@ -278,8 +291,12 @@ end
 Y.IsForeign = isForeign
 
 local function inspectGameAccount(ga, out)
-    if type(ga) ~= "table" or A.IsSecret(ga.gameAccountID) or A.IsSecret(ga.characterName) then return end
-    local wowProg = (type(BNET_CLIENT_WOW) == "string" and BNET_CLIENT_WOW) or "WoW"
+    if A.IsSecret(ga) or type(ga) ~= "table" then return end
+    if A.IsSecret(ga.gameAccountID) or A.IsSecret(ga.characterName)
+        or A.IsSecret(ga.isOnline) or A.IsSecret(ga.clientProgram) then
+        return
+    end
+    local wowProg = (not A.IsSecret(BNET_CLIENT_WOW) and type(BNET_CLIENT_WOW) == "string" and BNET_CLIENT_WOW) or "WoW"
     if ga.isOnline == false then return end
     if ga.clientProgram and ga.clientProgram ~= wowProg then return end
     local gId = A.Num(ga.gameAccountID)
@@ -343,7 +360,9 @@ function Y.ScanCharFriends()
     total = (okN and A.Num(total)) or 0
     for i = 1, min(100, total) do
         local okF, info = A.Quiet("GetFriendInfoByIndex", C_FriendList.GetFriendInfoByIndex, i)
-        if okF and type(info) == "table" and info.connected == true and not info.mobile and type(info.name) == "string" then
+        if okF and type(info) == "table"
+            and not A.IsSecret(info.connected) and not A.IsSecret(info.mobile) and not A.IsSecret(info.name)
+            and info.connected == true and not info.mobile and type(info.name) == "string" then
             local full = A.NormalizeAuthor(info.name)
             if full and full ~= A.PlayerFullName() then
                 out[#out + 1] = full
@@ -373,7 +392,7 @@ local function refreshGuildOnline(mNow)
         total = (okN and A.Num(total)) or 0
         for i = 1, min(500, total) do
             local okM, name, _, _, _, _, _, _, _, online = pcall(GetGuildRosterInfo, i)
-            if okM and online and type(name) == "string" and not A.IsSecret(name) then
+            if okM and not A.IsSecret(online) and online and not A.IsSecret(name) and type(name) == "string" then
                 local full = A.NormalizeAuthor(name)
                 if full then
                     g[full] = true
@@ -397,7 +416,11 @@ local function whisperReachable(target)
         checked = true
         local ok, info = A.Quiet("GetFriendInfo", C_FriendList.GetFriendInfo, short)
         if not (ok and type(info) == "table") then ok, info = A.Quiet("GetFriendInfo", C_FriendList.GetFriendInfo, target) end
-        if ok and type(info) == "table" and info.connected == true then return true end
+        if ok and type(info) == "table"
+            and not A.IsSecret(info.connected) and not A.IsSecret(info.mobile) and not A.IsSecret(info.name)
+            and info.connected == true and not info.mobile then
+            return true
+        end
     end
     if type(UnitIsConnected) == "function" and (type(UnitInParty) == "function" or type(UnitInRaid) == "function") then
         checked = true
@@ -435,7 +458,7 @@ end
 
 local notFoundPattern
 local function initWhisperFilter()
-    if type(ERR_CHAT_PLAYER_NOT_FOUND_S) == "string" then
+    if not A.IsSecret(ERR_CHAT_PLAYER_NOT_FOUND_S) and type(ERR_CHAT_PLAYER_NOT_FOUND_S) == "string" then
         local pat = string.gsub(ERR_CHAT_PLAYER_NOT_FOUND_S, "([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
         notFoundPattern = "^" .. string.gsub(pat, "%%%%s", "(.+)") .. "$"
     else
@@ -461,6 +484,24 @@ end
 -------------------------------------------------------------------------------
 --  Peer Routing Table
 -------------------------------------------------------------------------------
+local function peerSnapshot(p, now, myDigest)
+    local online = (not p.offlineUntil or p.offlineUntil <= now) and (now - (p.lastSeen or 0) <= Y.PEER_ONLINE_TTL)
+    local rawTrust = p.kid and Store.AuthorTrust(p.name, p.kid) or -1
+    local trust = max(0, rawTrust)
+    return {
+        name = p.name,
+        shortName = A.ShortName(p.name),
+        kid = p.kid,
+        chan = p.chan or "?",
+        lastSeen = p.lastSeen or 0,
+        online = online,
+        trust = trust,
+        verified = trust >= Store.TRUST_WITNESSED,
+        envCount = p.envCount or 0,
+        inSync = (p.digest ~= nil and p.digest == myDigest),
+    }
+end
+
 function Y.TouchPeer(fullAuthor, kid, chan, digest, count)
     local rdb = A.RealmDB()
     local p = rdb.peers[fullAuthor]
@@ -484,16 +525,7 @@ function Y.TouchPeer(fullAuthor, kid, chan, digest, count)
     p.offlineUntil = nil
     state.peerSeenMono[fullAuthor] = A.MonoTime()
     if isNew then
-        A.Emit("peer", p)
-        if type(iZeroth) == "table" and type(iZeroth.SetIsland) == "function" then
-            pcall(iZeroth.SetIsland, "aznet", {
-                app = "scrolls",
-                payload = { mode = "mesh" },
-                icon = "layers",
-                text = "Mesh · " .. A.ShortName(fullAuthor),
-                duration = 3.0,
-            })
-        end
+        A.Emit("peer", peerSnapshot(p, now, Store.Digest()))
     end
     return p
 end
@@ -514,25 +546,13 @@ function Y.MarkPeerOffline(who)
 end
 
 function Y.Peers()
+    if not ready then return {} end
     local rdb = A.RealmDB()
     local now = A.Now()
     local myDigest = Store.Digest()
     local out = {}
     for _, p in pairs(rdb.peers) do
-        local online = (not p.offlineUntil or p.offlineUntil <= now) and (now - (p.lastSeen or 0) <= Y.PEER_ONLINE_TTL)
-        local trust = p.kid and Store.AuthorTrust(p.name, p.kid) or 0
-        out[#out + 1] = {
-            name = p.name,
-            shortName = A.ShortName(p.name),
-            kid = p.kid,
-            chan = p.chan or "?",
-            lastSeen = p.lastSeen or 0,
-            online = online,
-            trust = max(0, trust),
-            verified = trust >= Store.TRUST_WITNESSED,
-            envCount = p.envCount or 0,
-            inSync = (p.digest ~= nil and p.digest == myDigest),
-        }
+        out[#out + 1] = peerSnapshot(p, now, myDigest)
     end
     sort(out, function(a, b)
         if a.online ~= b.online then return a.online end
@@ -613,7 +633,7 @@ local function inInstance()
     return ok and inst and true or false
 end
 
--- Selects up to `kActive` (1 in guilds >= 25 adopters, 2 in guilds >= 8, 3 in smaller guilds / unguilded) deterministic
+-- Selects up to `kActive` (0..1 in guilds >= 15 adopters, 1 in guilds >= 10, 2 in guilds >= 5, 3 in smaller guilds / unguilded) deterministic
 -- confirmed online non-guild AzNet bridges (guaranteeing both BNET and WHISPER representation outside instances, and
 -- preferring throttle-exempt BNET inside instances), plus unprobed online friends for fast initial discovery.
 local function selectBridges(mNow)
@@ -758,10 +778,11 @@ function Y.BroadcastEnvelope(env, cert, priority, prevDigest)
     end
 end
 
--- S \t Q|A \t digest \t shard \t salt:bloom [\t addressee]
+-- S \t Q|A \t digest \t shard \t salt:bloom \t addressee \t shardVec
 --   Q = request ("send me what this summary lacks, then tell me what you lack"), A = the response to a Q.
 --   shard = "<index>.<bits>": which 1/2^bits slice of SHA-256(id:ts) byte 9 this 1024-bit Bloom covers ("0.0" = all).
---   addressee: on GUILD, the one guildmate asked to answer (on GUILD); absent on WHISPER / BNET.
+--   addressee: on GUILD, the one guildmate asked to answer (on GUILD); empty string "" on WHISPER / BNET.
+--   shardVec: 3-byte shard digest verification vector (Wire.Esc).
 function Y.MakeSummary(kind, shardIdx, shardBits, addressee)
     state.syncSaltSeq = (state.syncSaltSeq + 1) % 4096
     local salt = A.EncodeInt((A.Now() % 4096) * 64 + (state.syncSaltSeq % 64))
@@ -959,8 +980,8 @@ function Y.SendSyncSummary(targetPeer, peerDigestHint, opts)
     local qChan, qTarget
     if viaG then qChan, qTarget = "GUILD", nil else qChan, qTarget = Y.PeerChannel(targetPeer) end
     -- Compact B-pull: if the peer appears to hold a strict superset of 1..6 items (<=2 per bucket) and we have no
-    -- refused items to advertise, send our 80-byte beacon on the first attempt so the peer pushes the exact items
-    -- without spending 1..4 201-byte Bloom summaries.
+    -- refused items to advertise, send our ~80-byte beacon on the first attempt so the peer pushes the exact items
+    -- without spending 1..4 ~154-165 B Bloom summaries.
     if sKind == "Q" and canPull and not viaG and not force and not isFollowUp and curTries == 1 then
         state.peerFollowUp[targetPeer] = nil
         state.peerBeaconSentAt[targetPeer] = mNow
@@ -1167,21 +1188,27 @@ function Y.BeaconFriends(maxPerKind, confirmedOnly, excludePeer)
 end
 
 function Y.SyncNow()
+    if not ready then return nil, "not_ready" end
     local b = Y.MakeBeacon()
     if isInGuild() then Wire.Enqueue(b, "GUILD", nil, Wire.PRI_NORMAL, "BEACON") end
     local grp = activeGroupChannel()
     if grp then Wire.Enqueue(b, grp, nil, Wire.PRI_NORMAL, "BEACON") end
     Y.BeaconFriends(3)
+    local rdb = A.RealmDB()
     local peers = Y.Peers()
-    local myDigest = Store.Digest()
     local synced = 0
     for i = 1, #peers do
-        if peers[i].online and peers[i].digest ~= myDigest then
-            Y.SendSyncSummary(peers[i].name, peers[i].digest, { force = true })
-            synced = synced + 1
-            if synced >= 2 then break end
+        local pr = peers[i]
+        if pr.online and not pr.inSync then
+            local rawPeer = rdb.peers[pr.name]
+            if Y.SendSyncSummary(pr.name, rawPeer and rawPeer.digest or nil, { force = true }) then
+                synced = synced + 1
+                if synced >= 2 then break end
+            end
         end
     end
+    Wire.Flush()
+    return synced
 end
 
 -------------------------------------------------------------------------------
@@ -1273,7 +1300,7 @@ local function noteForeignBeacon(chan, sender, mNow)
     Wire.Enqueue(Y.MakeBeacon(), "BNET", gId, Wire.PRI_LOW, "BEACON_BN_" .. tostring(gId))
 end
 
-local function handlePayload(line, chan, sender)
+local function handlePayload(line, chan, sender, arrivedAt)
     local tag = sub(line, 1, 2)
     local mNow = A.MonoTime()
 
@@ -1348,7 +1375,7 @@ local function handlePayload(line, chan, sender)
                 local exact, peerHasExtra = Store.ExactMissingForBuckets(peerBuckets, digest)
                 if exact and #exact > 0 then
                     state.peerExactDigest[sender] = digest
-                    state.peerLastInboundAt[sender] = mNow
+                    noteInboundAt(sender, arrivedAt or mNow, mNow)
                     Wire.DropServeTo(chan, chan == "BNET" and stateBNet.byPeer[sender] or sender, "EXACT")
                     local sendBrep = peerHasExtra
                         and mNow - (state.peerBeaconReplyAt[sender] or -999) >= 8.0
@@ -1359,18 +1386,21 @@ local function handlePayload(line, chan, sender)
                         state.peerBeaconSentAt[sender] = mNow
                         Y.EnqueueToPeer(sender, Y.MakeBeacon(), Wire.PRI_LOW, "BREP_" .. sender)
                     end
-                    local used = 0
+                    local used, sentExact = 0, 0
                     for i = 1, #exact do
                         local fUsed, capped = sendEnvelopeTo(sender, exact[i], nil, i == 1, budget - used, false, "EXACT")
                         if capped then break end
                         used = used + fUsed
+                        sentExact = sentExact + 1
                     end
-                    A.Emit("sync", sender, #exact)
+                    if sentExact > 0 then
+                        A.Emit("sync", sender, sentExact)
+                    end
                     return
                 end
             end
             if senderIsNewcomer then
-                -- Do not push a 201-byte Bloom summary at a cold/backlog peer: reply with our compact beacon so the
+                -- Do not push a ~154-165 B Bloom summary at a cold/backlog peer: reply with our compact beacon so the
                 -- newcomer itself chooses at most MAX_SERVING_PEERS (2) servers to pull from.
                 if mNow - (state.peerBeaconReplyAt[sender] or -999) >= Y.SYNC_PEER_MIN_INTERVAL then
                     state.peerBeaconReplyAt[sender] = mNow
@@ -1431,7 +1461,7 @@ local function handlePayload(line, chan, sender)
         local sIdxS, sBitsS = string.match(shard, "^(%d+)%.(%d+)$")
         local sIdx, sBits = tonumber(sIdxS), tonumber(sBitsS)
         if not (sIdx and sBits and sBits >= 0 and sBits <= Store.BLOOM_MAX_BITS and sIdx < (2 ^ sBits)) then return end
-        state.peerLastInboundAt[sender] = mNow
+        noteInboundAt(sender, arrivedAt or mNow, mNow)
         Y.TouchPeer(sender, nil, chan, peerDigest, nil)
         state.slottedSync[sender] = nil
         local myDigest, myCount = Store.Digest()
@@ -1524,16 +1554,9 @@ local function handlePayload(line, chan, sender)
                 deferred = true,
             }
         end
-        if sentItems > 0 and type(iZeroth) == "table" and type(iZeroth.SetIsland) == "function" then
-            pcall(iZeroth.SetIsland, "aznet", {
-                app = "scrolls",
-                payload = { mode = "mesh" },
-                icon = "layers",
-                text = format("Syncing %d items → %s", sentItems, A.ShortName(sender)),
-                duration = 3.0,
-            })
+        if sentItems > 0 then
+            A.Emit("sync", sender, sentItems)
         end
-        A.Emit("sync", sender, sentItems)
         return
     end
 
@@ -1565,7 +1588,7 @@ local function handlePayload(line, chan, sender)
     if tag == "K\t" then
         local cert = Wire.DecodeCert(line)
         if not cert then return end
-        state.peerLastInboundAt[sender] = mNow
+        noteInboundAt(sender, arrivedAt or mNow, mNow)
         if chan == "WHISPER" or chan == "BNET" or (chan == "GUILD" and state.peerFollowUp[sender]) then
             state.peerRxFramesSinceSync[sender] = (state.peerRxFramesSinceSync[sender] or 0) + 1
         end
@@ -1590,7 +1613,7 @@ local function handlePayload(line, chan, sender)
     if tag == "E\t" then
         local env = Wire.DecodeEnvelope(line)
         if not env then return end
-        state.peerLastInboundAt[sender] = mNow
+        noteInboundAt(sender, arrivedAt or mNow, mNow)
         if chan == "WHISPER" or chan == "BNET" or (chan == "GUILD" and state.peerFollowUp[sender]) then
             state.peerRxSinceSync[sender] = (state.peerRxSinceSync[sender] or 0) + 1
             state.peerRxFramesSinceSync[sender] = (state.peerRxFramesSinceSync[sender] or 0) + Wire.FrameCount(line, chan)
@@ -1699,7 +1722,7 @@ end
 --  Periodic Heartbeat (Trickle Beacons, Slotted Sync Drain, Bootstrap Probes)
 -------------------------------------------------------------------------------
 function Y.Tick(mNow)
-    if not A.DB().cfg.enabled or A.InLockdown() then return end
+    if not ready or not A.DB().cfg.enabled or A.InLockdown() then return end
     mNow = mNow or A.MonoTime()
     Wire.PruneReassembly(mNow)
 
@@ -1902,14 +1925,204 @@ function Y.Tick(mNow)
 end
 
 -------------------------------------------------------------------------------
---  Public Top-Level SDK (`AzNet.*`)
+--  Public Top-Level SDK (`AzNet.*`) & Multi-App Registry
 -------------------------------------------------------------------------------
+function A.IsReady()
+    return ready
+end
+
+function A.OnReady(fn)
+    if type(fn) ~= "function" then return nil, "callback required" end
+    if ready then
+        local ok, err = pcall(fn)
+        if not ok then
+            A.failures["ready"] = A.failures["ready"] or tostring(err)
+        end
+        return function() end
+    end
+    local entry = { fn = fn, active = true }
+    readyQueue[#readyQueue + 1] = entry
+    return function()
+        entry.active = false
+    end
+end
+
+local registeredApps = {}
+
+local function validateApp(app)
+    if A.IsSecret(app) then return nil, "invalid_app" end
+    if type(app) ~= "string" or app == "" then return nil, "app_required" end
+    local maxLen = (A.LIMITS and A.LIMITS.MAX_APP_LEN) or 16
+    local clean = A.SanitizeSlug(app, maxLen)
+    if clean == "" or clean ~= app or #app > maxLen then
+        return nil, "invalid_app"
+    end
+    return app
+end
+
+local function normalizeBoard(board)
+    if type(board) ~= "string" or A.IsSecret(board) then return "" end
+    local b = string.lower(string.gsub(board, "^%s*(.-)%s*$", "%1"))
+    b = string.gsub(b, "^[sr]/", "")
+    local maxLen = (A.LIMITS and A.LIMITS.MAX_BOARD_LEN) or 20
+    return A.SanitizeSlug(b, maxLen)
+end
+
+local function cloneShallow(tbl)
+    local out = {}
+    for k, v in pairs(tbl) do
+        out[k] = v
+    end
+    return out
+end
+
+function A.RegisterApp(opts)
+    if not ready then return nil, "not_ready" end
+    if type(opts) ~= "table" then return nil, "options table required" end
+    local id, err = validateApp(opts.id)
+    if not id then return nil, err end
+    if registeredApps[id] then return nil, "app_exists" end
+
+    local defaultBoards = nil
+    if type(opts.boards) == "table" then
+        defaultBoards = {}
+        local seen = {}
+        for i = 1, #opts.boards do
+            local b = normalizeBoard(opts.boards[i])
+            if b ~= "" and not seen[b] then
+                seen[b] = true
+                defaultBoards[#defaultBoards + 1] = b
+            end
+        end
+    end
+
+    registeredApps[id] = {
+        id = id,
+        name = type(opts.name) == "string" and opts.name or nil,
+        version = (type(opts.version) == "string" or type(opts.version) == "number") and opts.version or nil,
+        boards = defaultBoards,
+    }
+
+    local handle = { id = id }
+
+    function handle.PublishPost(pOpts)
+        if not ready then return nil, "not_ready" end
+        if type(pOpts) ~= "table" then return nil, "options table required" end
+        if pOpts.app ~= nil and (A.IsSecret(pOpts.app) or pOpts.app ~= id) then
+            return nil, "invalid_app"
+        end
+        local clone = cloneShallow(pOpts)
+        clone.app = id
+        return A.PublishPost(clone)
+    end
+
+    function handle.PublishReply(rOpts)
+        if not ready then return nil, "not_ready" end
+        if type(rOpts) ~= "table" then return nil, "options table required" end
+        if rOpts.app ~= nil and (A.IsSecret(rOpts.app) or rOpts.app ~= id) then
+            return nil, "invalid_app"
+        end
+        local clone = cloneShallow(rOpts)
+        clone.app = id
+        return A.PublishReply(clone)
+    end
+
+    function handle.Vote(targetId, val)
+        return A.Vote(targetId, val)
+    end
+
+    function handle.Delete(targetId)
+        if not ready then return nil, "not_ready" end
+        if not A.IsSecret(targetId) and type(targetId) == "string" and targetId ~= "" then
+            local target = Store.RawEnvelope(targetId)
+            if target and target.data and target.data.app and target.data.app ~= id then
+                return nil, "invalid_app"
+            end
+        end
+        return A.Delete(targetId)
+    end
+
+    function handle.QueryPosts(qOpts)
+        if qOpts == nil then
+            return A.QueryPosts({ app = id })
+        end
+        if type(qOpts) ~= "table" then return nil, "options table required" end
+        if qOpts.app ~= nil and (A.IsSecret(qOpts.app) or qOpts.app ~= id) then
+            return nil, "invalid_app"
+        end
+        local clone = cloneShallow(qOpts)
+        clone.app = id
+        return A.QueryPosts(clone)
+    end
+
+    function handle.GetPost(postId)
+        local view = A.GetPost(postId)
+        if view and view.app == id then return view end
+        return nil
+    end
+
+    function handle.GetReply(replyId)
+        local view = A.GetReply(replyId)
+        if view and view.app == id then return view end
+        return nil
+    end
+
+    function handle.GetItem(itemId)
+        local view = A.GetItem(itemId)
+        if view and view.app == id then return view end
+        return nil
+    end
+
+    function handle.GetThread(rootId)
+        local th = A.GetThread(rootId)
+        if not th or not th.post or th.post.app ~= id then
+            return { post = nil, comments = {} }
+        end
+        return th
+    end
+
+    function handle.GetScore(targetId)
+        return A.GetScore(targetId)
+    end
+
+    function handle.ListBoards(defaults)
+        if defaults ~= nil then
+            return A.ListBoards(id, defaults)
+        end
+        return A.ListBoards(id, defaultBoards and cloneShallow(defaultBoards) or nil)
+    end
+
+    function handle.On(ev, fn, onOpts)
+        if onOpts ~= nil and type(onOpts) ~= "table" then
+            return nil, "options table required"
+        end
+        if onOpts and onOpts.app ~= nil and (A.IsSecret(onOpts.app) or onOpts.app ~= id) then
+            return nil, "invalid_app"
+        end
+        local clone = onOpts and cloneShallow(onOpts) or {}
+        clone.app = id
+        return A.On(ev, fn, clone)
+    end
+
+    function handle.Off(ev, fn)
+        return A.Off(ev, fn)
+    end
+
+    function handle.OnReady(fn)
+        return A.OnReady(fn)
+    end
+
+    return handle
+end
+
 function A.Identity()
+    if not ready then return nil, "not_ready" end
     local id = Store.EnsureIdentity()
     return { author = id.author, shortAuthor = A.ShortName(id.author), kid = id.kid, pub = id.pub }
 end
 
 function A.PublishPost(opts)
+    if not ready then return nil, "not_ready" end
     if type(opts) ~= "table" then return nil, "options table required" end
     local prevDigest = Store.Digest()
     local env, err = Store.CreateSigned("P", opts)
@@ -1920,34 +2133,49 @@ function A.PublishPost(opts)
 end
 
 function A.PublishReply(opts)
-    if type(opts) ~= "table" or not opts.root then return nil, "root id required" end
+    if not ready then return nil, "not_ready" end
+    if type(opts) ~= "table" then return nil, "options table required" end
     local prevDigest = Store.Digest()
     local env, err = Store.CreateSigned("R", opts)
     if not env then return nil, err end
     Y.BroadcastEnvelope(env, Store.MyCert(), Wire.PRI_HIGH, prevDigest)
     Wire.Flush()
-    return env
+    return Store.GetReply(env.id)
+end
+
+local function validateTargetId(targetId)
+    if A.IsSecret(targetId) then return nil, "invalid target id" end
+    if type(targetId) ~= "string" or targetId == "" then return nil, "target id required" end
+    local maxLen = (A.LIMITS and A.LIMITS.MAX_ID_LEN) or 24
+    if #targetId > maxLen or not find(targetId, "^[%w_%-]+$") then
+        return nil, "invalid target id"
+    end
+    return targetId
 end
 
 function A.Vote(targetId, val)
-    if type(targetId) ~= "string" or targetId == "" then return nil, "target id required" end
+    if not ready then return nil, "not_ready" end
+    local validTarget, targetErr = validateTargetId(targetId)
+    if not validTarget then return nil, targetErr end
     local prevDigest = Store.Digest()
-    local env, err = Store.CreateSigned("V", { target = targetId, val = val })
+    local env, err = Store.CreateSigned("V", { target = validTarget, val = val })
     if not env then return nil, err end
     Y.BroadcastEnvelope(env, Store.MyCert(), Wire.PRI_HIGH, prevDigest)
     Wire.Flush()
-    return Store.GetScore(targetId)
+    return Store.GetScore(validTarget)
 end
 
 function A.Delete(targetId)
-    if type(targetId) ~= "string" or targetId == "" then return nil, "target id required" end
-    local target = Store.RawEnvelope(targetId)
+    if not ready then return nil, "not_ready" end
+    local validTarget, targetErr = validateTargetId(targetId)
+    if not validTarget then return nil, targetErr end
+    local target = Store.RawEnvelope(validTarget)
     local id = Store.EnsureIdentity()
     if target and (target.author ~= id.author or target.kid ~= id.kid) then
         return nil, "only the author can delete this post"
     end
     local prevDigest = Store.Digest()
-    local env, err = Store.CreateSigned("D", { target = targetId })
+    local env, err = Store.CreateSigned("D", { target = validTarget })
     if not env then return nil, err end
     Y.BroadcastEnvelope(env, Store.MyCert(), Wire.PRI_HIGH, prevDigest)
     Wire.Flush()
@@ -1956,6 +2184,8 @@ end
 
 A.QueryPosts = Store.QueryPosts
 A.GetPost = Store.GetPost
+A.GetReply = Store.GetReply
+A.GetItem = Store.GetItem
 A.GetThread = Store.GetThread
 A.GetScore = Store.GetScore
 A.ListBoards = Store.ListBoards
@@ -1968,6 +2198,26 @@ A.Peers = Y.Peers
 A.SyncNow = Y.SyncNow
 
 function A.Stats()
+    if not ready then
+        return {
+            enabled = A.IsEnabled(),
+            author = nil,
+            kid = nil,
+            digest = "0000000000000000",
+            envelopes = 0,
+            certs = 0,
+            peersKnown = 0,
+            peersOnline = 0,
+            queueDepth = (Wire.QueueDepth and Wire.QueueDepth()) or 0,
+            framesSent = (Wire.stats and Wire.stats.framesSent) or 0,
+            bytesSent = (Wire.stats and Wire.stats.bytesSent) or 0,
+            framesRecv = (Wire.stats and Wire.stats.framesRecv) or 0,
+            bytesRecv = (Wire.stats and Wire.stats.bytesRecv) or 0,
+            rejectedSig = (Store.stats and Store.stats.rejectedSig) or 0,
+            rejectedPoW = (Store.stats and Store.stats.rejectedPoW) or 0,
+            suppressedEcho = (Wire.stats and Wire.stats.suppressedEcho) or 0,
+        }
+    end
     local digest, envCount = Store.Digest()
     local peers = Y.Peers()
     local online = 0
@@ -1976,7 +2226,7 @@ function A.Stats()
     for _ in pairs(A.RealmDB().certs) do certCount = certCount + 1 end
     local id = A.Identity()
     return {
-        enabled = A.DB().cfg.enabled,
+        enabled = A.IsEnabled(),
         author = id.author,
         kid = id.kid,
         digest = digest,
@@ -2002,9 +2252,12 @@ _G["SLASH_AZNET1"] = "/aznet"
 SlashCmdList = SlashCmdList or {}
 SlashCmdList.AZNET = function(msg)
     msg = string.lower(string.gsub(msg or "", "^%s*(.-)%s*$", "%1"))
+    if (msg == "sync" or msg == "gc" or msg == "off" or msg == "on") and not ready then
+        A.Print("AzNet is not ready yet (waiting for PLAYER_LOGIN).")
+        return
+    end
     if msg == "sync" then
         Y.SyncNow()
-        Wire.Flush()
         A.Print("mesh sync triggered.")
     elseif msg == "gc" then
         Store.GarbageCollect()
@@ -2017,12 +2270,12 @@ SlashCmdList.AZNET = function(msg)
             A.Print(format("%s [%s] %s · %s", p.name, p.kid or "?", p.online and "|cff5dcaa5online|r" or "offline", p.chan))
         end
     elseif msg == "off" or msg == "on" then
-        A.DB().cfg.enabled = (msg == "on")
-        A.Print("mesh networking " .. (A.DB().cfg.enabled and "enabled." or "paused."))
+        A.SetEnabled(msg == "on")
+        A.Print("mesh networking " .. (A.IsEnabled() and "enabled." or "paused."))
     else
         local s = A.Stats()
         A.Print(format("id %s@%s · %d items (%d certs) · %d/%d peers online · tx %dB rx %dB",
-            A.ShortName(s.author), s.kid, s.envelopes, s.certs, s.peersOnline, s.peersKnown, s.bytesSent, s.bytesRecv))
+            A.ShortName(s.author), s.kid or "?", s.envelopes, s.certs, s.peersOnline, s.peersKnown, s.bytesSent, s.bytesRecv))
     end
 end
 
@@ -2030,10 +2283,12 @@ local driver = CreateFrame and CreateFrame("Frame")
 if driver then
     local flushAcc, tickAcc = 0, 0
     driver:SetScript("OnUpdate", function(_, dt)
+        if not ready then return end
         dt = type(dt) == "number" and dt or 0
         flushAcc = flushAcc + dt
         if flushAcc >= 0.10 then
             flushAcc = 0
+            if not A.InLockdown() then A.DrainEvents() end
             Wire.Flush()
         end
         tickAcc = tickAcc + dt
@@ -2048,6 +2303,8 @@ if driver then
     pcall(driver.RegisterEvent, driver, "BN_FRIEND_ACCOUNT_ONLINE")
     pcall(driver.RegisterEvent, driver, "FRIENDLIST_UPDATE")
     pcall(driver.RegisterEvent, driver, "GROUP_ROSTER_UPDATE")
+    pcall(driver.RegisterEvent, driver, "PLAYER_REGEN_ENABLED")
+    pcall(driver.RegisterEvent, driver, "ENCOUNTER_END")
     driver:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
         if event == "PLAYER_LOGIN" then
             A.DB()
@@ -2096,10 +2353,27 @@ if driver then
             state.nextGuildBeacon = mNow + jitter(4.0, 16.0)
             state.nextFriendsBeacon = mNow + jitter(3.0, 10.0)
             state.nextGroupBeacon = nil
+
+            ready = true
+            local q = readyQueue
+            readyQueue = {}
+            for i = 1, #q do
+                local entry = q[i]
+                if entry.active then
+                    entry.active = false
+                    local ok, err = pcall(entry.fn)
+                    if not ok then
+                        A.failures["ready"] = A.failures["ready"] or tostring(err)
+                    end
+                end
+            end
+            A.Emit("ready")
+        elseif not ready then
+            return
         elseif event == "CHAT_MSG_ADDON" then
             Wire.ReceiveFrame(a1, a2, a3, a4)
         elseif event == "BN_CHAT_MSG_ADDON" then
-            if A.IsSecret(a1) or A.IsSecret(a4) then return end
+            if A.IsSecret(a1) or A.IsSecret(a2) or A.IsSecret(a3) or A.IsSecret(a4) then return end
             local fullSender = Y.ResolveBNetSender(a4)
             if fullSender then
                 Wire.ReceiveFrame(a1, a2, "BNET", fullSender)
@@ -2108,6 +2382,10 @@ if driver then
             state.nextFriendsBeacon = min(state.nextFriendsBeacon or 9e9, A.MonoTime() + jitter(2.0, 4.0))
         elseif event == "GROUP_ROSTER_UPDATE" then
             state.nextGroupBeacon = min(state.nextGroupBeacon or 9e9, A.MonoTime() + jitter(3.0, 6.0))
+        elseif event == "PLAYER_REGEN_ENABLED" or event == "ENCOUNTER_END" then
+            if not A.InLockdown() then
+                A.DrainEvents()
+            end
         end
     end)
 end
