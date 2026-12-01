@@ -1,0 +1,6 @@
+level 1 list sizes 16475,16175,16479,16608,16384,16361,16439,16503
+level 2 list sizes 4038,4105,4173,4289
+level 3 list sizes 256,250
+level 4 list sizes 1
+hashes 524288 ms 1166 solutions 1
+zero-sum set of 16 item keys found (--no-write; check=0,0,0,0)

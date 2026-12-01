@@ -1,0 +1,420 @@
+{
+ "domain": {
+  "forum": {
+   "AC-o0": {
+    "n": 5696,
+    "bytes": 1395823,
+    "pct": 59.3,
+    "withFallback": 59.3,
+    "pack": 93.3,
+    "worsePct": 0.2,
+    "worstRatio": 1.38
+   },
+   "AC-o1": {
+    "n": 5696,
+    "bytes": 1395823,
+    "pct": 46.7,
+    "withFallback": 46.7,
+    "pack": 93.3,
+    "worsePct": 0.1,
+    "worstRatio": 1.33
+   },
+   "PPM-o2M": {
+    "n": 5696,
+    "bytes": 1395823,
+    "pct": 39.2,
+    "withFallback": 39.2,
+    "pack": 93.3,
+    "worsePct": 0.1,
+    "worstRatio": 1.33
+   },
+   "PPM-o3M": {
+    "n": 5696,
+    "bytes": 1395823,
+    "pct": 36.3,
+    "withFallback": 36.3,
+    "pack": 93.3,
+    "worsePct": 0.2,
+    "worstRatio": 1.42
+   },
+   "PPM-o2M in-domain (test split)": {
+    "n": 1151,
+    "bytes": 270029,
+    "pct": 38.2,
+    "withFallback": 38.2,
+    "pack": 93.2,
+    "worsePct": 0.2,
+    "worstRatio": 1.42
+   }
+  },
+  "reddit": {
+   "AC-o0": {
+    "n": 7156,
+    "bytes": 1714951,
+    "pct": 59.3,
+    "withFallback": 59.3,
+    "pack": 92.9,
+    "worsePct": 1,
+    "worstRatio": 3
+   },
+   "AC-o1": {
+    "n": 7156,
+    "bytes": 1714951,
+    "pct": 47.9,
+    "withFallback": 47.9,
+    "pack": 92.9,
+    "worsePct": 0.7,
+    "worstRatio": 3
+   },
+   "PPM-o2M": {
+    "n": 7156,
+    "bytes": 1714951,
+    "pct": 40.5,
+    "withFallback": 40.5,
+    "pack": 92.9,
+    "worsePct": 0.7,
+    "worstRatio": 4
+   },
+   "PPM-o3M": {
+    "n": 7156,
+    "bytes": 1714951,
+    "pct": 37.7,
+    "withFallback": 37.7,
+    "pack": 92.9,
+    "worsePct": 0.9,
+    "worstRatio": 4
+   },
+   "PPM-o2M in-domain (test split)": {
+    "n": 1774,
+    "bytes": 403555,
+    "pct": 38.2,
+    "withFallback": 38.2,
+    "pack": 92.8,
+    "worsePct": 0.4,
+    "worstRatio": 3
+   }
+  },
+  "chat": {
+   "AC-o0": {
+    "n": 6323,
+    "bytes": 271265,
+    "pct": 73.8,
+    "withFallback": 72.7,
+    "pack": 95,
+    "worsePct": 14.9,
+    "worstRatio": 3
+   },
+   "AC-o1": {
+    "n": 6323,
+    "bytes": 271265,
+    "pct": 62.1,
+    "withFallback": 61.7,
+    "pack": 95,
+    "worsePct": 6.8,
+    "worstRatio": 3
+   },
+   "PPM-o2M": {
+    "n": 6323,
+    "bytes": 271265,
+    "pct": 61.4,
+    "withFallback": 60.8,
+    "pack": 95,
+    "worsePct": 9.6,
+    "worstRatio": 4
+   },
+   "PPM-o3M": {
+    "n": 6323,
+    "bytes": 271265,
+    "pct": 61.7,
+    "withFallback": 60.8,
+    "pack": 95,
+    "worsePct": 12,
+    "worstRatio": 5
+   },
+   "PPM-o2M in-domain (test split)": {
+    "n": 1788,
+    "bytes": 82346,
+    "pct": 52.5,
+    "withFallback": 52.3,
+    "pack": 94.9,
+    "worsePct": 3.6,
+    "worstRatio": 3
+   }
+  }
+ },
+ "locales": {
+  "de": {
+   "AC-o0 (en table)": {
+    "n": 548,
+    "bytes": 135751,
+    "pct": 62.7,
+    "withFallback": 62.7,
+    "pack": 100.9,
+    "worsePct": 0,
+    "worstRatio": 1.15
+   },
+   "PPM-o2M (en table)": {
+    "n": 548,
+    "bytes": 135751,
+    "pct": 60.5,
+    "withFallback": 60.5,
+    "pack": 100.9,
+    "worsePct": 0,
+    "worstRatio": 1
+   }
+  },
+  "fr": {
+   "AC-o0 (en table)": {
+    "n": 346,
+    "bytes": 117669,
+    "pct": 64.8,
+    "withFallback": 64.8,
+    "pack": 100.8,
+    "worsePct": 0,
+    "worstRatio": 0.92
+   },
+   "PPM-o2M (en table)": {
+    "n": 346,
+    "bytes": 117669,
+    "pct": 56.1,
+    "withFallback": 56.1,
+    "pack": 100.8,
+    "worsePct": 0.3,
+    "worstRatio": 1.13
+   }
+  },
+  "es": {
+   "AC-o0 (en table)": {
+    "n": 380,
+    "bytes": 117976,
+    "pct": 61,
+    "withFallback": 61,
+    "pack": 100.6,
+    "worsePct": 0.3,
+    "worstRatio": 1.04
+   },
+   "PPM-o2M (en table)": {
+    "n": 380,
+    "bytes": 117976,
+    "pct": 56.2,
+    "withFallback": 56.2,
+    "pack": 100.6,
+    "worsePct": 0,
+    "worstRatio": 0.81
+   }
+  },
+  "ru": {
+   "AC-o0 (en table)": {
+    "n": 492,
+    "bytes": 143186,
+    "pct": 177.7,
+    "withFallback": 100.2,
+    "pack": 100.4,
+    "worsePct": 98.4,
+    "worstRatio": 2
+   },
+   "PPM-o2M (en table)": {
+    "n": 492,
+    "bytes": 143186,
+    "pct": 180.8,
+    "withFallback": 100,
+    "pack": 100.4,
+    "worsePct": 98.4,
+    "worstRatio": 2.2
+   }
+  },
+  "zh": {
+   "AC-o0 (en table)": {
+    "n": 362,
+    "bytes": 18829,
+    "pct": 181.4,
+    "withFallback": 100.2,
+    "pack": 100.2,
+    "worsePct": 100,
+    "worstRatio": 2.33
+   },
+   "PPM-o2M (en table)": {
+    "n": 362,
+    "bytes": 18829,
+    "pct": 191,
+    "withFallback": 100.2,
+    "pack": 100.2,
+    "worsePct": 100,
+    "worstRatio": 3
+   }
+  }
+ },
+ "perLocale": {
+  "de": {
+   "trainBytes": 55848,
+   "table": 8906,
+   "own": {
+    "n": 339,
+    "bytes": 79903,
+    "pct": 43.1,
+    "withFallback": 43.1,
+    "pack": 100.8,
+    "worsePct": 0,
+    "worstRatio": 0.79
+   },
+   "enTable": {
+    "n": 339,
+    "bytes": 79903,
+    "pct": 60.2,
+    "withFallback": 60.2,
+    "pack": 100.8,
+    "worsePct": 0,
+    "worstRatio": 0.93
+   }
+  },
+  "fr": {
+   "trainBytes": 54195,
+   "table": 8265,
+   "own": {
+    "n": 193,
+    "bytes": 63474,
+    "pct": 39.8,
+    "withFallback": 39.8,
+    "pack": 100.7,
+    "worsePct": 0,
+    "worstRatio": 0.96
+   },
+   "enTable": {
+    "n": 193,
+    "bytes": 63474,
+    "pct": 56.2,
+    "withFallback": 56.2,
+    "pack": 100.7,
+    "worsePct": 0,
+    "worstRatio": 0.96
+   }
+  },
+  "es": {
+   "trainBytes": 66102,
+   "table": 9158,
+   "own": {
+    "n": 177,
+    "bytes": 51874,
+    "pct": 39.4,
+    "withFallback": 39.4,
+    "pack": 100.6,
+    "worsePct": 0,
+    "worstRatio": 0.96
+   },
+   "enTable": {
+    "n": 177,
+    "bytes": 51874,
+    "pct": 55.9,
+    "withFallback": 55.9,
+    "pack": 100.6,
+    "worsePct": 0,
+    "worstRatio": 0.75
+   }
+  },
+  "ru": {
+   "trainBytes": 75384,
+   "table": 5322,
+   "own": {
+    "n": 236,
+    "bytes": 67802,
+    "pct": 31,
+    "withFallback": 31,
+    "pack": 100.6,
+    "worsePct": 0.4,
+    "worstRatio": 1.09
+   },
+   "enTable": {
+    "n": 236,
+    "bytes": 67802,
+    "pct": 180.9,
+    "withFallback": 100.3,
+    "pack": 100.6,
+    "worsePct": 98.7,
+    "worstRatio": 2.2
+   }
+  }
+ },
+ "multi": {
+  "table": 44718,
+  "enTable": 39193,
+  "en": {
+   "multi": {
+    "n": 4713,
+    "bytes": 755930,
+    "pct": 39.8,
+    "withFallback": 39.8,
+    "pack": 93.2,
+    "worsePct": 1.4,
+    "worstRatio": 3
+   },
+   "enOnly": {
+    "n": 4713,
+    "bytes": 755930,
+    "pct": 39.8,
+    "withFallback": 39.7,
+    "pack": 93.2,
+    "worsePct": 1.5,
+    "worstRatio": 3
+   }
+  },
+  "de": {
+   "n": 339,
+   "bytes": 79903,
+   "pct": 52.3,
+   "withFallback": 52.3,
+   "pack": 100.8,
+   "worsePct": 0,
+   "worstRatio": 0.75
+  },
+  "fr": {
+   "n": 193,
+   "bytes": 63474,
+   "pct": 48.2,
+   "withFallback": 48.2,
+   "pack": 100.7,
+   "worsePct": 0,
+   "worstRatio": 0.93
+  },
+  "es": {
+   "n": 177,
+   "bytes": 51874,
+   "pct": 49.3,
+   "withFallback": 49.3,
+   "pack": 100.6,
+   "worsePct": 0,
+   "worstRatio": 0.74
+  },
+  "ru": {
+   "n": 236,
+   "bytes": 67802,
+   "pct": 33.9,
+   "withFallback": 33.9,
+   "pack": 100.6,
+   "worsePct": 0,
+   "worstRatio": 0.82
+  }
+ },
+ "adversarial": {
+  "random bytes 2..255 (500 B)": {
+   "in": 500,
+   "out": 977,
+   "ratio": 1.954
+  },
+  "rarest order-0 byte x 500": {
+   "in": 500,
+   "out": 1004,
+   "ratio": 2.008
+  },
+  "Cyrillic UTF-8 sentence (en table)": {
+   "in": 119,
+   "out": 219,
+   "ratio": 1.84
+  },
+  "repeated \"aaaa\" x 500": {
+   "in": 500,
+   "out": 653,
+   "ratio": 1.306
+  },
+  "boundBitsPerByte": 39
+ }
+}

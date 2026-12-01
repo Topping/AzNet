@@ -1,0 +1,118 @@
+{
+ "originalsVerify": "128/128",
+ "signMsPerItem": 2.91598,
+ "fuzz": {
+  "maxMs": 1.3814,
+  "escapes": 0,
+  "meanMs": 0.0456918,
+  "v1": 7087,
+  "overBudget": 0,
+  "maxOut": 2079,
+  "byCat": {
+   "unknownNested": {
+    "maxMs": 1.0367,
+    "maxOut": 305,
+    "esc": 0,
+    "n": 15000,
+    "items": 5025
+   },
+   "allHigh": {
+    "maxMs": 0.8463,
+    "maxOut": 379,
+    "esc": 0,
+    "n": 15000,
+    "items": 892
+   },
+   "extend": {
+    "maxMs": 1.3814,
+    "maxOut": 1309,
+    "esc": 0,
+    "n": 15000,
+    "items": 24885
+   },
+   "textBomb": {
+    "maxMs": 1.2429,
+    "maxOut": 315,
+    "esc": 0,
+    "n": 15000,
+    "items": 5433
+   },
+   "bitflip": {
+    "maxMs": 1.1883,
+    "maxOut": 940,
+    "esc": 0,
+    "n": 15000,
+    "items": 18822
+   },
+   "maxStrings": {
+    "maxMs": 1.2398,
+    "maxOut": 2079,
+    "esc": 0,
+    "n": 15000,
+    "items": 2098
+   },
+   "random": {
+    "maxMs": 0.9463,
+    "maxOut": 238,
+    "esc": 0,
+    "n": 15000,
+    "items": 196
+   },
+   "lengthLie": {
+    "maxMs": 0.7643,
+    "maxOut": 287,
+    "esc": 0,
+    "n": 15000,
+    "items": 2039
+   },
+   "truncate": {
+    "maxMs": 1.2604,
+    "maxOut": 243,
+    "esc": 0,
+    "n": 15000,
+    "items": 5433
+   },
+   "randomMasked": {
+    "maxMs": 0.9144,
+    "maxOut": 243,
+    "esc": 0,
+    "n": 15000,
+    "items": 416
+   },
+   "frameflip": {
+    "maxMs": 1.1636,
+    "maxOut": 1369,
+    "esc": 0,
+    "n": 15000,
+    "items": 22105
+   }
+  },
+  "total": 165000,
+  "maxOutCat": "maxStrings",
+  "maxMsCat": "extend",
+  "sumMs": 7539.15,
+  "wholes": 2348,
+  "items": 87344,
+  "rejected": 438,
+  "entries": 0
+ },
+ "textWorst": {
+  "maxMs": 1.7165,
+  "maxMsFieldCapsOnly240B": 0.4794,
+  "maxOut": 680,
+  "rejectedByCap": 1112
+ },
+ "baseFrames": 92,
+ "baseDecodeVerify": "150/150",
+ "sig": {
+  "verifyMsMean": 4.12032,
+  "mutatedRejected": 6298,
+  "checked": 6298,
+  "verifyMs": 25949.8,
+  "unchanged": 11131,
+  "mutatedAccepted": 0
+ },
+ "wallS": 39.169,
+ "n": 165000,
+ "seed": 11
+}

@@ -1,0 +1,478 @@
+{
+ "real": {
+  "PackText (today)": {
+   "P": {
+    "items": 823,
+    "msgsPerItem": 2.542,
+    "chunkedPct": 68.8,
+    "wireB": 483.1,
+    "chargedB": 584.8,
+    "dCharged": 0,
+    "dMsgs": 0,
+    "itemsChangingMsgCount": 0,
+    "textB": 355.8
+   },
+   "R": {
+    "items": 2102,
+    "msgsPerItem": 1.605,
+    "chunkedPct": 43,
+    "wireB": 290.9,
+    "chargedB": 355.1,
+    "dCharged": 0,
+    "dMsgs": 0,
+    "itemsChangingMsgCount": 0,
+    "textB": 158.6
+   }
+  },
+  "Huffman o0": {
+   "P": {
+    "items": 823,
+    "msgsPerItem": 1.982,
+    "chunkedPct": 57.1,
+    "wireB": 353,
+    "chargedB": 432.3,
+    "dCharged": -26.1,
+    "dMsgs": -22,
+    "itemsChangingMsgCount": 52.1,
+    "textB": 232.5
+   },
+   "R": {
+    "items": 2102,
+    "msgsPerItem": 1.311,
+    "chunkedPct": 29.4,
+    "wireB": 230.9,
+    "chargedB": 283.3,
+    "dCharged": -20.2,
+    "dMsgs": -18.3,
+    "itemsChangingMsgCount": 29.4,
+    "textB": 102.9
+   }
+  },
+  "AC o1 (11 KB)": {
+   "P": {
+    "items": 823,
+    "msgsPerItem": 1.694,
+    "chunkedPct": 48.7,
+    "wireB": 298.4,
+    "chargedB": 366.2,
+    "dCharged": -37.4,
+    "dMsgs": -33.4,
+    "itemsChangingMsgCount": 62.7,
+    "textB": 181.6
+   },
+   "R": {
+    "items": 2102,
+    "msgsPerItem": 1.222,
+    "chunkedPct": 22.2,
+    "wireB": 206.2,
+    "chargedB": 255.1,
+    "dCharged": -28.2,
+    "dMsgs": -23.8,
+    "itemsChangingMsgCount": 38.2,
+    "textB": 79.8
+   }
+  },
+  "PPM o2 S (24 KB)": {
+   "P": {
+    "items": 823,
+    "msgsPerItem": 1.554,
+    "chunkedPct": 40,
+    "wireB": 268.3,
+    "chargedB": 330.4,
+    "dCharged": -43.5,
+    "dMsgs": -38.9,
+    "itemsChangingMsgCount": 68.2,
+    "textB": 153.7
+   },
+   "R": {
+    "items": 2102,
+    "msgsPerItem": 1.175,
+    "chunkedPct": 17.5,
+    "wireB": 192.3,
+    "chargedB": 239.2,
+    "dCharged": -32.6,
+    "dMsgs": -26.8,
+    "itemsChangingMsgCount": 42.3,
+    "textB": 66.8
+   }
+  },
+  "PPM o2 M (39 KB)": {
+   "P": {
+    "items": 823,
+    "msgsPerItem": 1.542,
+    "chunkedPct": 39.1,
+    "wireB": 263.9,
+    "chargedB": 325.6,
+    "dCharged": -44.3,
+    "dMsgs": -39.3,
+    "itemsChangingMsgCount": 68.3,
+    "textB": 149.6
+   },
+   "R": {
+    "items": 2102,
+    "msgsPerItem": 1.167,
+    "chunkedPct": 16.7,
+    "wireB": 190.6,
+    "chargedB": 237.3,
+    "dCharged": -33.2,
+    "dMsgs": -27.3,
+    "itemsChangingMsgCount": 42.7,
+    "textB": 65.3
+   }
+  },
+  "PPM o3 M (88 KB)": {
+   "P": {
+    "items": 823,
+    "msgsPerItem": 1.43,
+    "chunkedPct": 35.8,
+    "wireB": 246.2,
+    "chargedB": 303.4,
+    "dCharged": -48.1,
+    "dMsgs": -43.7,
+    "itemsChangingMsgCount": 68.4,
+    "textB": 133.3
+   },
+   "R": {
+    "items": 2102,
+    "msgsPerItem": 1.137,
+    "chunkedPct": 13.7,
+    "wireB": 182.4,
+    "chargedB": 227.8,
+    "dCharged": -35.8,
+    "dMsgs": -29.1,
+    "itemsChangingMsgCount": 42.9,
+    "textB": 57.6
+   }
+  }
+ },
+ "realChat": {
+  "PackText (today)": {
+   "P": {
+    "items": 1788,
+    "msgsPerItem": 1.079,
+    "chunkedPct": 7.9,
+    "wireB": 150.3,
+    "chargedB": 193.5,
+    "dCharged": 0,
+    "dMsgs": 0,
+    "itemsChangingMsgCount": 0,
+    "textB": 43.7
+   },
+   "R": {
+    "items": 2102,
+    "msgsPerItem": 1.605,
+    "chunkedPct": 43,
+    "wireB": 290.9,
+    "chargedB": 355.1,
+    "dCharged": 0,
+    "dMsgs": 0,
+    "itemsChangingMsgCount": 0,
+    "textB": 158.6
+   }
+  },
+  "Huffman o0": {
+   "P": {
+    "items": 1788,
+    "msgsPerItem": 1.06,
+    "chunkedPct": 6,
+    "wireB": 141.2,
+    "chargedB": 183.5,
+    "dCharged": -5.1,
+    "dMsgs": -1.8,
+    "itemsChangingMsgCount": 2,
+    "textB": 35
+   },
+   "R": {
+    "items": 2102,
+    "msgsPerItem": 1.311,
+    "chunkedPct": 29.4,
+    "wireB": 230.9,
+    "chargedB": 283.3,
+    "dCharged": -20.2,
+    "dMsgs": -18.3,
+    "itemsChangingMsgCount": 29.4,
+    "textB": 102.9
+   }
+  },
+  "AC o1 (11 KB)": {
+   "P": {
+    "items": 1788,
+    "msgsPerItem": 1.031,
+    "chunkedPct": 3.1,
+    "wireB": 133.6,
+    "chargedB": 174.8,
+    "dCharged": -9.7,
+    "dMsgs": -4.5,
+    "itemsChangingMsgCount": 4.9,
+    "textB": 27.9
+   },
+   "R": {
+    "items": 2102,
+    "msgsPerItem": 1.222,
+    "chunkedPct": 22.2,
+    "wireB": 206.2,
+    "chargedB": 255.1,
+    "dCharged": -28.2,
+    "dMsgs": -23.8,
+    "itemsChangingMsgCount": 38.2,
+    "textB": 79.8
+   }
+  },
+  "PPM o2 S (24 KB)": {
+   "P": {
+    "items": 1788,
+    "msgsPerItem": 1.03,
+    "chunkedPct": 3,
+    "wireB": 132.3,
+    "chargedB": 173.5,
+    "dCharged": -10.3,
+    "dMsgs": -4.6,
+    "itemsChangingMsgCount": 4.9,
+    "textB": 26.7
+   },
+   "R": {
+    "items": 2102,
+    "msgsPerItem": 1.175,
+    "chunkedPct": 17.5,
+    "wireB": 192.3,
+    "chargedB": 239.2,
+    "dCharged": -32.6,
+    "dMsgs": -26.8,
+    "itemsChangingMsgCount": 42.3,
+    "textB": 66.8
+   }
+  },
+  "PPM o2 M (39 KB)": {
+   "P": {
+    "items": 1788,
+    "msgsPerItem": 1.017,
+    "chunkedPct": 1.7,
+    "wireB": 130.6,
+    "chargedB": 171.3,
+    "dCharged": -11.4,
+    "dMsgs": -5.8,
+    "itemsChangingMsgCount": 6.2,
+    "textB": 25.3
+   },
+   "R": {
+    "items": 2102,
+    "msgsPerItem": 1.167,
+    "chunkedPct": 16.7,
+    "wireB": 190.6,
+    "chargedB": 237.3,
+    "dCharged": -33.2,
+    "dMsgs": -27.3,
+    "itemsChangingMsgCount": 42.7,
+    "textB": 65.3
+   }
+  },
+  "PPM o3 M (88 KB)": {
+   "P": {
+    "items": 1788,
+    "msgsPerItem": 1.012,
+    "chunkedPct": 1.2,
+    "wireB": 129.3,
+    "chargedB": 169.8,
+    "dCharged": -12.2,
+    "dMsgs": -6.3,
+    "itemsChangingMsgCount": 6.8,
+    "textB": 24.1
+   },
+   "R": {
+    "items": 2102,
+    "msgsPerItem": 1.137,
+    "chunkedPct": 13.7,
+    "wireB": 182.4,
+    "chargedB": 227.8,
+    "dCharged": -35.8,
+    "dMsgs": -29.1,
+    "itemsChangingMsgCount": 42.9,
+    "textB": 57.6
+   }
+  }
+ },
+ "sim": {
+  "PackText (today)": {
+   "P": {
+    "items": 6000,
+    "msgsPerItem": 1.569,
+    "chunkedPct": 43.1,
+    "wireB": 286.7,
+    "chargedB": 349.4,
+    "dCharged": 0,
+    "dMsgs": 0,
+    "itemsChangingMsgCount": 0,
+    "textB": 171.7
+   },
+   "R": {
+    "items": 6000,
+    "msgsPerItem": 1.083,
+    "chunkedPct": 7.7,
+    "wireB": 180.9,
+    "chargedB": 224.2,
+    "dCharged": 0,
+    "dMsgs": 0,
+    "itemsChangingMsgCount": 0,
+    "textB": 57.3
+   }
+  },
+  "Huffman o0": {
+   "P": {
+    "items": 6000,
+    "msgsPerItem": 1.254,
+    "chunkedPct": 22.1,
+    "wireB": 223.6,
+    "chargedB": 273.7,
+    "dCharged": -21.7,
+    "dMsgs": -20,
+    "itemsChangingMsgCount": 30.8,
+    "textB": 113.8
+   },
+   "R": {
+    "items": 6000,
+    "msgsPerItem": 1.024,
+    "chunkedPct": 2.4,
+    "wireB": 160.7,
+    "chargedB": 201.7,
+    "dCharged": -10.1,
+    "dMsgs": -5.4,
+    "itemsChangingMsgCount": 5.9,
+    "textB": 38.2
+   }
+  },
+  "AC o1 (11 KB)": {
+   "P": {
+    "items": 6000,
+    "msgsPerItem": 1.154,
+    "chunkedPct": 13.9,
+    "wireB": 197.6,
+    "chargedB": 243.8,
+    "dCharged": -30.2,
+    "dMsgs": -26.4,
+    "itemsChangingMsgCount": 39.2,
+    "textB": 89.7
+   },
+   "R": {
+    "items": 6000,
+    "msgsPerItem": 1.014,
+    "chunkedPct": 1.4,
+    "wireB": 152.8,
+    "chargedB": 193.3,
+    "dCharged": -13.8,
+    "dMsgs": -6.4,
+    "itemsChangingMsgCount": 6.9,
+    "textB": 30.5
+   }
+  },
+  "PPM o2 S (24 KB)": {
+   "P": {
+    "items": 6000,
+    "msgsPerItem": 1.103,
+    "chunkedPct": 9.3,
+    "wireB": 184.3,
+    "chargedB": 228.4,
+    "dCharged": -34.6,
+    "dMsgs": -29.7,
+    "itemsChangingMsgCount": 42.5,
+    "textB": 77.4
+   },
+   "R": {
+    "items": 6000,
+    "msgsPerItem": 1.006,
+    "chunkedPct": 0.6,
+    "wireB": 148.3,
+    "chargedB": 188.5,
+    "dCharged": -15.9,
+    "dMsgs": -7.1,
+    "itemsChangingMsgCount": 7.6,
+    "textB": 26.2
+   }
+  },
+  "PPM o2 M (39 KB)": {
+   "P": {
+    "items": 6000,
+    "msgsPerItem": 1.095,
+    "chunkedPct": 8.6,
+    "wireB": 181.8,
+    "chargedB": 225.6,
+    "dCharged": -35.5,
+    "dMsgs": -30.2,
+    "itemsChangingMsgCount": 42.6,
+    "textB": 75
+   },
+   "R": {
+    "items": 6000,
+    "msgsPerItem": 1.006,
+    "chunkedPct": 0.6,
+    "wireB": 147.6,
+    "chargedB": 187.8,
+    "dCharged": -16.2,
+    "dMsgs": -7.2,
+    "itemsChangingMsgCount": 7.6,
+    "textB": 25.5
+   }
+  },
+  "PPM o3 M (88 KB)": {
+   "P": {
+    "items": 6000,
+    "msgsPerItem": 1.066,
+    "chunkedPct": 6.4,
+    "wireB": 174.5,
+    "chargedB": 217.2,
+    "dCharged": -37.9,
+    "dMsgs": -32,
+    "itemsChangingMsgCount": 42.8,
+    "textB": 68.2
+   },
+   "R": {
+    "items": 6000,
+    "msgsPerItem": 1.003,
+    "chunkedPct": 0.3,
+    "wireB": 145.4,
+    "chargedB": 185.5,
+    "dCharged": -17.3,
+    "dMsgs": -7.4,
+    "itemsChangingMsgCount": 7.6,
+    "textB": 23.3
+   }
+  }
+ },
+ "perClient": {
+  "PackText (today)": {
+   "P_Bps": 9.59,
+   "R_Bps": 6.22,
+   "P_msgps": 0.0443,
+   "R_msgps": 0.0257
+  },
+  "Huffman o0": {
+   "P_Bps": 7.51,
+   "R_Bps": 5.59,
+   "P_msgps": 0.0354,
+   "R_msgps": 0.0243
+  },
+  "AC o1 (11 KB)": {
+   "P_Bps": 6.69,
+   "R_Bps": 5.36,
+   "P_msgps": 0.0326,
+   "R_msgps": 0.0241
+  },
+  "PPM o2 S (24 KB)": {
+   "P_Bps": 6.27,
+   "R_Bps": 5.23,
+   "P_msgps": 0.0311,
+   "R_msgps": 0.0239
+  },
+  "PPM o2 M (39 KB)": {
+   "P_Bps": 6.19,
+   "R_Bps": 5.21,
+   "P_msgps": 0.0309,
+   "R_msgps": 0.0238
+  },
+  "PPM o3 M (88 KB)": {
+   "P_Bps": 5.96,
+   "R_Bps": 5.14,
+   "P_msgps": 0.0301,
+   "R_msgps": 0.0238
+  }
+ }
+}

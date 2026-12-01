@@ -1,0 +1,9 @@
+P=5 (1/M=0.0312): n=1 fp=0.0311 n=2 fp=0.0304 n=5 fp=0.0312 n=20 fp=0.0299 n=85 fp=0.0307 n=180 fp=0.0306 n=255 fp=0.0300 n=500 fp=0.0339 n=1000 fp=0.0310 n=1500 fp=0.0296
+P=6 (1/M=0.0156): n=1 fp=0.0158 n=2 fp=0.0154 n=5 fp=0.0156 n=20 fp=0.0156 n=85 fp=0.0147 n=180 fp=0.0155 n=255 fp=0.0146 n=500 fp=0.0164 n=1000 fp=0.0163 n=1500 fp=0.0161
+P=7 (1/M=0.0078): n=1 fp=0.0076 n=2 fp=0.0080 n=5 fp=0.0078 n=20 fp=0.0079 n=85 fp=0.0078 n=180 fp=0.0072 n=255 fp=0.0081 n=500 fp=0.0065 n=1000 fp=0.0074 n=1500 fp=0.0080
+n=0: body=0 set=true F=0 has=false
+n=1: body=1 has=true
+255 identical keys: body=226 decodeOk=true has=true
+n=255 claimed over a 1-key body: nil
+all-0xFF body: ok=true set=nil
+max product x*F at P=13,n=1500: 5.28e+16 (2^53=9.01e+15)

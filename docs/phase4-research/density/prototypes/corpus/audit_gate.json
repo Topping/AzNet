@@ -1,0 +1,767 @@
+{
+ "runs": {
+  "gate": {
+   "frames": 244391,
+   "bytes": 38604993,
+   "byTag": {
+    "B": [
+     44878,
+     3622872
+    ],
+    "C": [
+     20526,
+     3256346
+    ],
+    "S": [
+     37807,
+     6029950
+    ],
+    "EV": [
+     21470,
+     2110221
+    ],
+    "M": [
+     70068,
+     14850344
+    ],
+    "EP": [
+     22499,
+     4216243
+    ],
+    "ER": [
+     26839,
+     4511231
+    ],
+    "W": [
+     304,
+     7786
+    ]
+   },
+   "byChan": {
+    "BNET": [
+     146634,
+     23557817
+    ],
+    "WHISPER": [
+     76963,
+     12518135
+    ],
+    "bcast": [
+     20794,
+     2529041
+    ]
+   },
+   "uniDup": 0.229,
+   "payloads": 303718,
+   "openReassemblies": 77
+  }
+ },
+ "frames": 244391,
+ "bytes": 38604993,
+ "ptype": {
+  "B": 51872,
+  "EP": 33958,
+  "S": 38469,
+  "EV": 141121,
+  "ER": 37973,
+  "W": 325
+ },
+ "ptypeH": 2.0658535753842373,
+ "ftypeH": 2.6694504568784962,
+ "samples": {
+  "B": {
+   "n": 51872,
+   "bytes": 4197728,
+   "via": {
+    "single": 44878,
+    "M": 6994
+   }
+  },
+  "EP": {
+   "n": 33958,
+   "bytes": 7486770,
+   "via": {
+    "C": 9782,
+    "single": 22499,
+    "M": 1677
+   }
+  },
+  "S": {
+   "n": 38469,
+   "bytes": 6133364,
+   "via": {
+    "single": 37807,
+    "M": 662
+   }
+  },
+  "EV": {
+   "n": 141121,
+   "bytes": 13868889,
+   "via": {
+    "single": 21470,
+    "M": 119651
+   }
+  },
+  "ER": {
+   "n": 37973,
+   "bytes": 6029188,
+   "via": {
+    "single": 26839,
+    "M": 11134
+   }
+  },
+  "W": {
+   "n": 325,
+   "bytes": 8255,
+   "via": {
+    "single": 304,
+    "M": 21
+   }
+  }
+ },
+ "kinds": {
+  "EP": {
+   "n": 33958,
+   "fields": {
+    "tag+kind": {
+     "bytes": 4,
+     "esc": 0,
+     "bitsStd": 3.16,
+     "bitsState": 3.16,
+     "note": "payload-type code; merge with frame tag"
+    },
+    "author": {
+     "bytes": 12.48,
+     "esc": 0,
+     "bitsStd": 4.12,
+     "bitsState": 4.12,
+     "note": "flag author=channel sender (P=0.004) + H(author|not sender) (23 distinct)"
+    },
+    "pub": {
+     "bytes": 25.17,
+     "esc": 0.167,
+     "bitsStd": 127.14,
+     "bitsState": 62.54,
+     "note": "H(pub|author)=0 measured; std = log2 q; state: receiver already saw this pub P=0.516 strict / 0.723 incl. guild broadcasts"
+    },
+    "ts": {
+     "bytes": 7,
+     "esc": 0,
+     "bitsStd": 8.62,
+     "bitsState": 8.62,
+     "note": "H(now - ts) per class (first hop / relay+serve); 900 s run"
+    },
+    "pow": {
+     "bytes": 2.42,
+     "esc": 0,
+     "bitsStd": 0,
+     "bitsState": 0,
+     "note": "derivable: mint is deterministic first hit from n=0 (≈64 SHA-256 at the verifier); if sent: geometric(1/64) entropy 7.43 bits, plug-in over transmissions 4.97"
+    },
+    "sig": {
+     "bytes": 33.32,
+     "esc": 0.317,
+     "bitsStd": 254.28,
+     "bitsState": 254.28,
+     "note": "(e, s) mod q; incompressible"
+    },
+    "app": {
+     "bytes": 8,
+     "esc": 0,
+     "bitsStd": 0,
+     "bitsState": 0,
+     "note": "one app in the sim"
+    },
+    "board": {
+     "bytes": 7,
+     "esc": 0,
+     "bitsStd": 0,
+     "bitsState": 0,
+     "note": "one board in the sim"
+    },
+    "title": {
+     "bytes": 38.13,
+     "esc": 0,
+     "bitsStd": 61.78,
+     "bitsState": 61.78,
+     "realistic": 207.7,
+     "note": "raw 47.2, packed 37.1"
+    },
+    "body": {
+     "bytes": 82.96,
+     "esc": 0,
+     "bitsStd": 129.03,
+     "bitsState": 129.03,
+     "realistic": 465.7,
+     "note": "raw 105.8, packed 82.0"
+    },
+    "tags": {
+     "bytes": 0,
+     "esc": 0,
+     "bitsStd": 0,
+     "bitsState": 0,
+     "note": "always empty in the sim"
+    }
+   },
+   "totalBytes": 220.47,
+   "totalBitsStd": 588.1,
+   "totalBitsState": 523.5,
+   "totalBitsRealText": 1070.7,
+   "tabs": 11
+  },
+  "ER": {
+   "n": 37973,
+   "fields": {
+    "tag+kind": {
+     "bytes": 4,
+     "esc": 0,
+     "bitsStd": 3,
+     "bitsState": 3,
+     "note": "payload-type code; merge with frame tag"
+    },
+    "author": {
+     "bytes": 12.44,
+     "esc": 0,
+     "bitsStd": 5.73,
+     "bitsState": 5.73,
+     "note": "flag author=channel sender (P=0.005) + H(author|not sender) (56 distinct)"
+    },
+    "pub": {
+     "bytes": 25.33,
+     "esc": 0.33,
+     "bitsStd": 127.14,
+     "bitsState": 86.93,
+     "note": "H(pub|author)=0 measured; std = log2 q; state: receiver already saw this pub P=0.323 strict / 0.577 incl. guild broadcasts"
+    },
+    "ts": {
+     "bytes": 7,
+     "esc": 0,
+     "bitsStd": 8.22,
+     "bitsState": 8.22,
+     "note": "H(now - ts) per class (first hop / relay+serve); 900 s run"
+    },
+    "pow": {
+     "bytes": 2.4,
+     "esc": 0,
+     "bitsStd": 0,
+     "bitsState": 0,
+     "note": "derivable: mint is deterministic first hit from n=0 (≈64 SHA-256 at the verifier); if sent: geometric(1/64) entropy 7.43 bits, plug-in over transmissions 5.43"
+    },
+    "sig": {
+     "bytes": 33.32,
+     "esc": 0.323,
+     "bitsStd": 254.28,
+     "bitsState": 254.28,
+     "note": "(e, s) mod q; incompressible"
+    },
+    "app": {
+     "bytes": 8,
+     "esc": 0,
+     "bitsStd": 0,
+     "bitsState": 0,
+     "note": "one app in the sim"
+    },
+    "root": {
+     "bytes": 13,
+     "esc": 0,
+     "bitsStd": 72,
+     "bitsState": 4.33,
+     "note": "state = H(root) over corpus (25 distinct)"
+    },
+    "parent": {
+     "bytes": 13,
+     "esc": 0,
+     "bitsStd": 0,
+     "bitsState": 0,
+     "note": "P(parent=root)=1.000"
+    },
+    "body": {
+     "bytes": 40.28,
+     "esc": 0,
+     "bitsStd": 69.6,
+     "bitsState": 69.6,
+     "realistic": 233.5,
+     "note": "synthetic: words*log2(60) + H(len); raw 53.1 chars, packed 40.3"
+    }
+   },
+   "totalBytes": 158.78,
+   "totalBitsStd": 540,
+   "totalBitsState": 432.1,
+   "totalBitsRealText": 703.8,
+   "tabs": 10
+  },
+  "EV": {
+   "n": 141121,
+   "fields": {
+    "tag+kind": {
+     "bytes": 4,
+     "esc": 0,
+     "bitsStd": 1.11,
+     "bitsState": 1.11,
+     "note": "payload-type code; merge with frame tag"
+    },
+    "author": {
+     "bytes": 12.49,
+     "esc": 0,
+     "bitsStd": 7.46,
+     "bitsState": 7.46,
+     "note": "flag author=channel sender (P=0.005) + H(author|not sender) (187 distinct)"
+    },
+    "pub": {
+     "bytes": 25.32,
+     "esc": 0.315,
+     "bitsStd": 127.14,
+     "bitsState": 85.19,
+     "note": "H(pub|author)=0 measured; std = log2 q; state: receiver already saw this pub P=0.337 strict / 0.591 incl. guild broadcasts"
+    },
+    "ts": {
+     "bytes": 7,
+     "esc": 0,
+     "bitsStd": 8.39,
+     "bitsState": 8.39,
+     "note": "H(now - ts) per class (first hop / relay+serve); 900 s run"
+    },
+    "pow": {
+     "bytes": 2,
+     "esc": 0,
+     "bitsStd": 0,
+     "bitsState": 0,
+     "note": "constant \"A\""
+    },
+    "sig": {
+     "bytes": 33.37,
+     "esc": 0.372,
+     "bitsStd": 254.28,
+     "bitsState": 254.28,
+     "note": "(e, s) mod q; incompressible"
+    },
+    "target": {
+     "bytes": 13,
+     "esc": 0,
+     "bitsStd": 72,
+     "bitsState": 4.71,
+     "note": "std = 72-bit id; state = H(target) over corpus votes (34 distinct)"
+    },
+    "val": {
+     "bytes": 1.1,
+     "esc": 0,
+     "bitsStd": 0.48,
+     "bitsState": 0.48,
+     "note": "P(+1)=0.897"
+    }
+   },
+   "totalBytes": 98.28,
+   "totalBitsStd": 470.9,
+   "totalBitsState": 361.6,
+   "totalBitsRealText": 470.9,
+   "tabs": 8
+  },
+  "B": {
+   "n": 51872,
+   "fields": {
+    "tag+ver+scope": {
+     "bytes": 6,
+     "esc": 0,
+     "bitsStd": 2.55,
+     "bitsState": 2.55,
+     "note": "scope/ver constant per realm (distinct values 1)"
+    },
+    "kid": {
+     "bytes": 7.08,
+     "esc": 0.078,
+     "bitsStd": 0,
+     "bitsState": 0,
+     "note": "KeyId(pub) in 100.0% of beacons"
+    },
+    "digest": {
+     "bytes": 9.07,
+     "esc": 0.066,
+     "bitsStd": 64,
+     "bitsState": 62.67,
+     "note": "unchanged since the previous B on the same link P=0.032 (prev exists 0.730); = receiver own last advertised digest (unicast) P=0.158"
+    },
+    "count": {
+     "bytes": 3.19,
+     "esc": 0,
+     "bitsStd": 0,
+     "bitsState": 0,
+     "note": "count = sum(bucket cnt8) in 100.0%"
+    },
+    "maxTs": {
+     "bytes": 6.22,
+     "esc": 0,
+     "bitsStd": 5.97,
+     "bitsState": 5.78,
+     "note": "H(now - maxTs); unchanged P=0.143"
+    },
+    "pub": {
+     "bytes": 25.3,
+     "esc": 0.301,
+     "bitsStd": 127.14,
+     "bitsState": 34.79,
+     "note": "receiver already holds this sender pub P=0.733 strict / 0.741 loose"
+    },
+    "buckets": {
+     "bytes": 24.07,
+     "esc": 0.073,
+     "bitsStd": 176,
+     "bitsState": 141.55,
+     "note": "one bucket sum derivable from digest; state: delta vs previous B on the link"
+    }
+   },
+   "totalBytes": 80.92,
+   "totalBitsStd": 375.7,
+   "totalBitsState": 247.3,
+   "totalBitsRealText": 375.7,
+   "tabs": 7
+  },
+  "S": {
+   "n": 38469,
+   "fields": {
+    "tag+Q/A": {
+     "bytes": 4,
+     "esc": 0,
+     "bitsStd": 3.87,
+     "bitsState": 3.87,
+     "note": ""
+    },
+    "digest": {
+     "bytes": 9.09,
+     "esc": 0.089,
+     "bitsStd": 64,
+     "bitsState": 49.73,
+     "note": "equals the sender's previous advertised digest P=0.235 (same link B: 0.097); = receiver own digest P=0.007"
+    },
+    "idx.bits": {
+     "bytes": 4,
+     "esc": 0,
+     "bitsStd": 1.58,
+     "bitsState": 1.58,
+     "note": ""
+    },
+    "salt": {
+     "bytes": 4,
+     "esc": 0,
+     "bitsStd": 5.62,
+     "bitsState": 5.62,
+     "note": "time part = now%4096 in 44.6%: derivable; seq part H"
+    },
+    "bloom": {
+     "bytes": 134.28,
+     "esc": 5.281,
+     "bitsStd": 521.21,
+     "bitsState": 521.21,
+     "note": "ones 234/1024, n^=92, fp=0.0198; array entropy log2 C(1024,X)=728 bits; GCS ~660"
+    },
+    "addressee": {
+     "bytes": 1.02,
+     "esc": 0,
+     "bitsStd": 0.01,
+     "bitsState": 0.01,
+     "note": "log2(online guild adopters) on GUILD; empty on unicast"
+    },
+    "shardDig": {
+     "bytes": 3.04,
+     "esc": 0.043,
+     "bitsStd": 18.48,
+     "bitsState": 0,
+     "note": "bits=0 in 34.5%: sum derivable from digest, cnt from beacon count"
+    }
+   },
+   "totalBytes": 159.44,
+   "totalBitsStd": 614.8,
+   "totalBitsState": 582,
+   "totalBitsRealText": 614.8,
+   "tabs": 6
+  },
+  "W": {
+   "n": 325,
+   "fields": {
+    "tag": {
+     "bytes": 2,
+     "esc": 0,
+     "bitsStd": 9.87,
+     "bitsState": 9.87
+    },
+    "ids": {
+     "bytes": 12.91,
+     "esc": 0,
+     "bitsStd": 72,
+     "bitsState": 72,
+     "note": "mean 1.00 ids"
+    },
+    "addressee": {
+     "bytes": 10.49,
+     "esc": 0,
+     "bitsStd": 4.46,
+     "bitsState": 4.46
+    }
+   },
+   "totalBytes": 25.4,
+   "totalBitsStd": 86.3,
+   "totalBitsState": 86.3,
+   "totalBitsRealText": 86.3
+  },
+  "C": {
+   "n": 20526,
+   "fields": {
+    "header": {
+     "bytes": 9.99,
+     "esc": 0,
+     "bitsStd": 6.85,
+     "bitsState": 6.57,
+     "note": "tag + msgId (≤3 open per sender: 2 bits) + i (~1 bit) + tot once per item"
+    }
+   },
+   "totalBytes": 9.99,
+   "totalBitsStd": 6.9,
+   "totalBitsState": 6.6,
+   "totalBitsRealText": 6.9
+  },
+  "M": {
+   "n": 70068,
+   "fields": {
+    "tag": {
+     "bytes": 1,
+     "esc": 0,
+     "bitsStd": 1.8,
+     "bitsState": 1.8
+    },
+    "partHdr": {
+     "bytes": 8.39,
+     "esc": 0,
+     "bitsStd": 5.9,
+     "bitsState": 5.9,
+     "note": "H(part len) per part, x parts per M"
+    }
+   },
+   "totalBytes": 9.39,
+   "totalBitsStd": 7.7,
+   "totalBitsState": 7.7,
+   "totalBitsRealText": 7.7
+  }
+ },
+ "extra": {
+  "authorSameByChan": {
+   "BNET": 0.003,
+   "WHISPER": 0.003,
+   "GUILD": 0.018,
+   "RAID": 1,
+   "PARTY": 1
+  },
+  "pubsPerAuthorMax": 1,
+  "uniDup": {
+   "EP": [
+    0.252,
+    0.568,
+    0.252,
+    7067024
+   ],
+   "ER": [
+    0.225,
+    0.527,
+    0.226,
+    5590003
+   ],
+   "EV": [
+    0.225,
+    0.53,
+    0.225,
+    12835507
+   ]
+  },
+  "mFreeHist": {
+   "0": 8302,
+   "10": 4795,
+   "20": 315,
+   "30": 1235,
+   "40": 51579,
+   "50": 823,
+   "60": 2709,
+   "70": 284,
+   "80": 15,
+   "90": 1,
+   "110": 3,
+   "130": 1,
+   "140": 2,
+   "150": 1,
+   "180": 3
+  },
+  "full225": 0.11318747417048909,
+  "bDigEqRecv": 0.15842335505758415,
+  "sDigEqRecv": 0.007293376051678779,
+  "dtsMean": {
+   "first": 1.8853868194842407,
+   "other": 141.47007355641995
+  },
+  "dtsH": {
+   "first": 1.9211614247836202,
+   "other": 8.399604395537665
+  },
+  "bucketsChanged": {
+   "0": 1199,
+   "1": 3054,
+   "2": 3147,
+   "3": 4033,
+   "4": 4514,
+   "5": 3646,
+   "6": 3343,
+   "7": 3822,
+   "8": 11106
+  },
+  "bEmpty": 0.1564042257865515,
+  "sBits": {
+   "0": 13282,
+   "1": 25187
+  },
+  "sKind": {
+   "Q": 26769,
+   "A": 11700
+  },
+  "sAddrByChan": {
+   "BNET": 0,
+   "WHISPER": 0,
+   "GUILD": 1
+  },
+  "sNhatHist": {
+   "0": 1579,
+   "10": 1472,
+   "20": 1762,
+   "30": 1703,
+   "40": 1802,
+   "50": 1831,
+   "60": 1693,
+   "70": 1742,
+   "80": 1733,
+   "90": 2117,
+   "100": 3130,
+   "110": 3384,
+   "120": 3208,
+   "130": 2806,
+   "140": 3122,
+   "150": 2254,
+   "160": 1737,
+   "170": 1052,
+   "180": 327,
+   "190": 15
+  },
+  "mRepeatPub": 0.00007549334903594993,
+  "mRepeatAuthor": 0.00007549334903594993,
+  "mAuthorEqSender": 0.0018420377164771783,
+  "mCombos": {
+   "EV+EV": 52753,
+   "ER+EV": 8991,
+   "B+EV": 1816,
+   "EV+B": 1716,
+   "EP+EV": 1358,
+   "B+ER": 1011,
+   "ER+B": 904,
+   "S+B": 489,
+   "B+B": 298,
+   "EV+ER": 227,
+   "B+EP": 187,
+   "B+S": 172
+  },
+  "cTot": {
+   "2": 17873,
+   "3": 2653
+  },
+  "powNH": {
+   "EP": 4.9658038781338165,
+   "ER": 5.43495033490109
+  }
+ },
+ "fill": {
+  "lenHist": {
+   "0": 23,
+   "25": 3067,
+   "50": 2532,
+   "75": 64862,
+   "100": 5032,
+   "125": 5643,
+   "150": 58303,
+   "175": 17817,
+   "200": 59450,
+   "225": 26851,
+   "250": 811
+  },
+  "tagMeanLen": {
+   "B": 80.7,
+   "C": 158.6,
+   "S": 159.5,
+   "EV": 98.3,
+   "M": 211.9,
+   "EP": 187.4,
+   "ER": 168.1,
+   "W": 25.6
+  },
+  "mParts": {
+   "2": 70065,
+   "3": 3
+  },
+  "mFreeMean": 38.05811497402523,
+  "cTailMean": 75.78767123287672,
+  "cTailN": 9782,
+  "cTailHist": {
+   "25": 2786,
+   "50": 3434,
+   "75": 723,
+   "100": 1914,
+   "150": 925
+  },
+  "cFullFrames": 10624,
+  "cFrames": 20526,
+  "chanFill": {
+   "BNET": {
+    "n": 146634,
+    "meanLen": 160.7,
+    "fill250": 0.643,
+    "fillCharged": 0.692
+   },
+   "WHISPER": {
+    "n": 76963,
+    "meanLen": 162.7,
+    "fill250": 0.651,
+    "fillCharged": 0.699
+   },
+   "bcast": {
+    "n": 20794,
+    "meanLen": 121.6,
+    "fill250": 0.486,
+    "fillCharged": 0.557
+   }
+  },
+  "look": {
+   "single": {
+    "n": 153797,
+    "freeMean": 116.7,
+    "packableWithin": {
+     "2": 0.047,
+     "5": 0.09,
+     "15": 0.219,
+     "0.5": 0.018
+    }
+   },
+   "M": {
+    "n": 70068,
+    "freeMean": 38.1,
+    "packableWithin": {
+     "2": 0,
+     "5": 0,
+     "15": 0,
+     "0.5": 0
+    }
+   },
+   "Ctail": {
+    "n": 9782,
+    "freeMean": 164.2,
+    "packableWithin": {
+     "2": 0.145,
+     "5": 0.249,
+     "15": 0.513,
+     "0.5": 0.035
+    }
+   }
+  }
+ }
+}

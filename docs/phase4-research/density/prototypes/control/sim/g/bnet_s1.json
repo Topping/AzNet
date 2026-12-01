@@ -1,0 +1,2251 @@
+{
+ "variants": [
+  "all-v2",
+  "bnet560"
+ ],
+ "over": {
+  "seed": 1,
+  "adoption.rate": 1,
+  "engine": "abstract"
+ },
+ "V2": {
+  "slice": 246,
+  "chdr": 4,
+  "mpart": 1,
+  "mhdr": 1,
+  "tailM": true,
+  "sortPack": false,
+  "bnetMax": 560,
+  "bnetSlice": 550
+ },
+ "perClient": {
+  "n": 12390,
+  "wallSec": 63.782,
+  "payloadBps": 33.10544422613528,
+  "chargedBps": 40.6397323186982,
+  "payloadP99": 86.31368277101662,
+  "msgPerSec": 0.1883572023140739,
+  "msgs": {
+   "bc": 0.01978448417639451,
+   "wh": 0.07450840941444174,
+   "bn": 0.09406430872323762
+  },
+  "msgsP99": {
+   "bc": 0.0960721215709362,
+   "wh": 0.1746770978857144,
+   "bn": 0.2625122681679583
+  },
+  "controlBps": 6.760166304367183,
+  "controlMsgPerSec": 0.08660471672996768,
+  "byKindBps": {
+   "B": 2.3338713611729496,
+   "S": 4.387974805442983,
+   "W": 0.03832013775126399,
+   "P": 8.474826099646075,
+   "R": 5.771514098874615,
+   "V": 12.937376883944905,
+   "D": 0,
+   "K": 0,
+   "C": 0
+  }
+ },
+ "sizeStats": {
+  "B": {
+   "full": 134128,
+   "short": 272,
+   "nopub": 333077
+  },
+  "S": {
+   "nHist": {
+    "0": 19804,
+    "10": 17045,
+    "20": 15237,
+    "30": 15511,
+    "40": 14204,
+    "50": 14125,
+    "60": 15842,
+    "70": 15725,
+    "80": 17840,
+    "90": 22524,
+    "100": 26366,
+    "110": 24326,
+    "120": 23438,
+    "130": 23566,
+    "140": 25845,
+    "150": 25296,
+    "160": 29237,
+    "170": 17884,
+    "180": 521
+   },
+   "bytes": 39768815,
+   "cnt": 364336
+  }
+ },
+ "ST": {
+  "beacon": {
+   "frames": 455593,
+   "byCh": {
+    "0": 19229,
+    "1": 39859,
+    "2": 5011,
+    "4": 136450,
+    "5": 255044
+   },
+   "deliveries": 1133151,
+   "pubNew": 406612,
+   "sameDigestAsLastHeard": 22448,
+   "inSyncWithListener": 277178,
+   "senderKnowsInSync": 37309,
+   "framesAllInSync": 79027,
+   "framesAnyPubNew": 117753,
+   "bucketsChangedHist": {
+    "0": 22448,
+    "1": 38165,
+    "2": 47546,
+    "3": 58956,
+    "4": 74444,
+    "5": 69640,
+    "6": 61707,
+    "7": 66981,
+    "8": 286680,
+    "first": 406584
+   },
+   "cntHist": {
+    "0": 247028,
+    "100": 86830,
+    "200": 63802,
+    "300": 57933
+   },
+   "dtHist": {
+    "<60": 454998,
+    "<300": 220693,
+    "<1200": 50876
+   },
+   "uni": {
+    "frames": 391494,
+    "pubNew": 98781,
+    "inSync": 77119,
+    "senderKnowsInSync": 31576,
+    "sameAsLast": 9083
+   },
+   "bc": {
+    "frames": 64099,
+    "anyPubNew": 18972,
+    "allInSync": 1908,
+    "listeners": 741657
+   }
+  },
+  "summary": {
+   "built": 372037,
+   "nHist": {
+    "0": 19814,
+    "10": 17072,
+    "20": 15300,
+    "30": 15558,
+    "40": 14257,
+    "50": 14186,
+    "60": 15926,
+    "70": 15883,
+    "80": 18211,
+    "90": 23073,
+    "100": 27004,
+    "110": 24897,
+    "120": 24047,
+    "130": 24203,
+    "140": 26656,
+    "150": 26163,
+    "160": 30465,
+    "170": 18777,
+    "180": 545
+   },
+   "bitsHist": {
+    "0": 141624,
+    "1": 230413
+   },
+   "byKindCh": {}
+  },
+  "missing": {
+   "answers": 338184,
+   "dA": {
+    "0": 38654,
+    "1": 46134,
+    "2": 33095,
+    "3": 24120,
+    "4": 18035,
+    "5": 14422,
+    "6": 11490,
+    "7": 9750,
+    "8": 8571,
+    "9": 7424,
+    "10": 6622,
+    "11": 5880,
+    "12": 5238,
+    "13": 4679,
+    "14": 4380,
+    "15": 4010,
+    "16": 3675,
+    "17": 3433,
+    "18": 3308,
+    "19": 3006,
+    "20": 2705,
+    "21": 2489,
+    "22": 2448,
+    "23": 2246,
+    "24": 2127,
+    "25": 2028,
+    "26": 1948,
+    "27": 1752,
+    "28": 1743,
+    "29": 1679,
+    "30": 1518,
+    "31": 1507,
+    "32": 1402,
+    "33": 1337,
+    "34": 1309,
+    "35": 1362,
+    "36": 1306,
+    "37": 1168,
+    "38": 1150,
+    "39": 1106,
+    "40": 1062,
+    "41": 1039,
+    "42": 1006,
+    "43": 1006,
+    "44": 973,
+    "45": 907,
+    "46": 828,
+    "47": 847,
+    "48": 835,
+    "49": 822,
+    "50": 822,
+    "51": 771,
+    "52": 843,
+    "53": 793,
+    "54": 706,
+    "55": 728,
+    "56": 720,
+    "57": 661,
+    "58": 629,
+    "59": 595,
+    "60": 612,
+    "61": 593,
+    "62": 551,
+    "63": 577,
+    "64": 565,
+    "65": 558,
+    "66": 489,
+    "67": 530,
+    "68": 512,
+    "69": 474,
+    "70": 493,
+    "71": 517,
+    "72": 435,
+    "73": 459,
+    "74": 447,
+    "75": 473,
+    "76": 412,
+    "77": 413,
+    "78": 442,
+    "79": 390,
+    "80": 405,
+    "81": 417,
+    "82": 367,
+    "83": 386,
+    "84": 394,
+    "85": 394,
+    "86": 323,
+    "87": 356,
+    "88": 367,
+    "89": 382,
+    "90": 394,
+    "91": 326,
+    "92": 320,
+    "93": 326,
+    "94": 330,
+    "95": 321,
+    "96": 285,
+    "97": 372,
+    "98": 321,
+    "99": 304,
+    "100": 264,
+    "101": 298,
+    "102": 329,
+    "103": 331,
+    "104": 292,
+    "105": 280,
+    "106": 300,
+    "107": 313,
+    "108": 262,
+    "109": 273,
+    "110": 297,
+    "111": 266,
+    "112": 282,
+    "113": 247,
+    "114": 264,
+    "115": 215,
+    "116": 237,
+    "117": 233,
+    "118": 215,
+    "119": 246,
+    "120": 227,
+    "121": 236,
+    "122": 211,
+    "123": 215,
+    "124": 199,
+    "125": 203,
+    "126": 200,
+    "127": 179,
+    "128": 239,
+    "129": 183,
+    "130": 210,
+    "131": 219,
+    "132": 196,
+    "133": 196,
+    "134": 218,
+    "135": 214,
+    "136": 170,
+    "137": 200,
+    "138": 193,
+    "139": 200,
+    "140": 233,
+    "141": 190,
+    "142": 183,
+    "143": 185,
+    "144": 140,
+    "145": 181,
+    "146": 159,
+    "147": 149,
+    "148": 170,
+    "149": 178,
+    "150": 179,
+    "151": 179,
+    "152": 165,
+    "153": 142,
+    "154": 127,
+    "155": 123,
+    "156": 132,
+    "157": 121,
+    "158": 121,
+    "159": 139,
+    "160": 177,
+    "161": 174,
+    "162": 131,
+    "163": 104,
+    "164": 102,
+    "165": 105,
+    "166": 100,
+    "167": 98,
+    "168": 104,
+    "169": 89,
+    "170": 163,
+    "171": 87,
+    "172": 52,
+    "173": 49,
+    "174": 10,
+    "175": 1,
+    "181": 1,
+    "182": 2,
+    "187": 1,
+    "192": 1,
+    "200": 4
+   },
+   "dB": {
+    "0": 207007,
+    "1": 39140,
+    "2": 20922,
+    "3": 12361,
+    "4": 7908,
+    "5": 5471,
+    "6": 4027,
+    "7": 3114,
+    "8": 2574,
+    "9": 2255,
+    "10": 1884,
+    "11": 1528,
+    "12": 1353,
+    "13": 1259,
+    "14": 1119,
+    "15": 1002,
+    "16": 941,
+    "17": 812,
+    "18": 747,
+    "19": 684,
+    "20": 547,
+    "21": 507,
+    "22": 533,
+    "23": 463,
+    "24": 459,
+    "25": 468,
+    "26": 442,
+    "27": 413,
+    "28": 412,
+    "29": 409,
+    "30": 330,
+    "31": 390,
+    "32": 424,
+    "33": 417,
+    "34": 338,
+    "35": 373,
+    "36": 320,
+    "37": 337,
+    "38": 314,
+    "39": 289,
+    "40": 288,
+    "41": 279,
+    "42": 284,
+    "43": 282,
+    "44": 301,
+    "45": 309,
+    "46": 266,
+    "47": 255,
+    "48": 251,
+    "49": 227,
+    "50": 266,
+    "51": 266,
+    "52": 246,
+    "53": 231,
+    "54": 221,
+    "55": 225,
+    "56": 243,
+    "57": 200,
+    "58": 207,
+    "59": 199,
+    "60": 200,
+    "61": 177,
+    "62": 213,
+    "63": 173,
+    "64": 186,
+    "65": 179,
+    "66": 181,
+    "67": 171,
+    "68": 176,
+    "69": 179,
+    "70": 168,
+    "71": 163,
+    "72": 156,
+    "73": 165,
+    "74": 167,
+    "75": 166,
+    "76": 137,
+    "77": 132,
+    "78": 158,
+    "79": 154,
+    "80": 150,
+    "81": 139,
+    "82": 132,
+    "83": 134,
+    "84": 142,
+    "85": 128,
+    "86": 104,
+    "87": 130,
+    "88": 116,
+    "89": 115,
+    "90": 111,
+    "91": 118,
+    "92": 122,
+    "93": 119,
+    "94": 102,
+    "95": 95,
+    "96": 107,
+    "97": 121,
+    "98": 90,
+    "99": 106,
+    "100": 100,
+    "101": 103,
+    "102": 99,
+    "103": 85,
+    "104": 92,
+    "105": 72,
+    "106": 86,
+    "107": 94,
+    "108": 73,
+    "109": 83,
+    "110": 83,
+    "111": 61,
+    "112": 55,
+    "113": 73,
+    "114": 71,
+    "115": 81,
+    "116": 64,
+    "117": 63,
+    "118": 65,
+    "119": 64,
+    "120": 61,
+    "121": 64,
+    "122": 67,
+    "123": 58,
+    "124": 67,
+    "125": 68,
+    "126": 49,
+    "127": 48,
+    "128": 52,
+    "129": 53,
+    "130": 48,
+    "131": 50,
+    "132": 43,
+    "133": 40,
+    "134": 30,
+    "135": 34,
+    "136": 43,
+    "137": 30,
+    "138": 45,
+    "139": 31,
+    "140": 35,
+    "141": 35,
+    "142": 29,
+    "143": 35,
+    "144": 26,
+    "145": 25,
+    "146": 26,
+    "147": 26,
+    "148": 27,
+    "149": 17,
+    "150": 36,
+    "151": 23,
+    "152": 26,
+    "153": 15,
+    "154": 15,
+    "155": 13,
+    "156": 15,
+    "157": 14,
+    "158": 9,
+    "159": 13,
+    "160": 11,
+    "161": 9,
+    "162": 10,
+    "163": 4,
+    "164": 6,
+    "165": 7,
+    "166": 2,
+    "167": 3,
+    "168": 1,
+    "169": 1,
+    "171": 1
+   },
+   "dTot": {
+    "0": 5383,
+    "1": 31212,
+    "2": 29264,
+    "3": 26528,
+    "4": 22470,
+    "5": 18357,
+    "6": 14903,
+    "7": 12504,
+    "8": 10751,
+    "9": 9300,
+    "10": 8198,
+    "11": 7099,
+    "12": 6443,
+    "13": 5595,
+    "14": 5256,
+    "15": 4705,
+    "16": 4316,
+    "17": 4069,
+    "18": 3833,
+    "19": 3456,
+    "20": 3144,
+    "21": 2862,
+    "22": 2834,
+    "23": 2605,
+    "24": 2466,
+    "25": 2311,
+    "26": 2242,
+    "27": 2056,
+    "28": 2065,
+    "29": 1962,
+    "30": 1882,
+    "31": 1738,
+    "32": 1675,
+    "33": 1631,
+    "34": 1624,
+    "35": 1662,
+    "36": 1631,
+    "37": 1446,
+    "38": 1405,
+    "39": 1369,
+    "40": 1401,
+    "41": 1282,
+    "42": 1220,
+    "43": 1306,
+    "44": 1237,
+    "45": 1170,
+    "46": 1089,
+    "47": 1063,
+    "48": 1066,
+    "49": 1098,
+    "50": 1064,
+    "51": 1004,
+    "52": 1056,
+    "53": 1013,
+    "54": 938,
+    "55": 907,
+    "56": 968,
+    "57": 895,
+    "58": 853,
+    "59": 811,
+    "60": 836,
+    "61": 790,
+    "62": 729,
+    "63": 730,
+    "64": 793,
+    "65": 729,
+    "66": 722,
+    "67": 683,
+    "68": 696,
+    "69": 683,
+    "70": 652,
+    "71": 696,
+    "72": 597,
+    "73": 663,
+    "74": 633,
+    "75": 641,
+    "76": 617,
+    "77": 561,
+    "78": 612,
+    "79": 550,
+    "80": 576,
+    "81": 546,
+    "82": 548,
+    "83": 569,
+    "84": 542,
+    "85": 536,
+    "86": 479,
+    "87": 515,
+    "88": 498,
+    "89": 497,
+    "90": 525,
+    "91": 469,
+    "92": 441,
+    "93": 507,
+    "94": 469,
+    "95": 489,
+    "96": 433,
+    "97": 486,
+    "98": 460,
+    "99": 426,
+    "100": 411,
+    "101": 400,
+    "102": 442,
+    "103": 452,
+    "104": 418,
+    "105": 381,
+    "106": 420,
+    "107": 420,
+    "108": 395,
+    "109": 386,
+    "110": 401,
+    "111": 345,
+    "112": 376,
+    "113": 383,
+    "114": 342,
+    "115": 326,
+    "116": 312,
+    "117": 346,
+    "118": 299,
+    "119": 322,
+    "120": 300,
+    "121": 331,
+    "122": 292,
+    "123": 295,
+    "124": 289,
+    "125": 288,
+    "126": 265,
+    "127": 256,
+    "128": 317,
+    "129": 266,
+    "130": 294,
+    "131": 278,
+    "132": 256,
+    "133": 267,
+    "134": 255,
+    "135": 257,
+    "136": 226,
+    "137": 263,
+    "138": 273,
+    "139": 240,
+    "140": 283,
+    "141": 249,
+    "142": 232,
+    "143": 223,
+    "144": 193,
+    "145": 212,
+    "146": 207,
+    "147": 201,
+    "148": 203,
+    "149": 206,
+    "150": 201,
+    "151": 208,
+    "152": 207,
+    "153": 197,
+    "154": 174,
+    "155": 154,
+    "156": 158,
+    "157": 155,
+    "158": 153,
+    "159": 158,
+    "160": 172,
+    "161": 197,
+    "162": 159,
+    "163": 123,
+    "164": 127,
+    "165": 122,
+    "166": 115,
+    "167": 116,
+    "168": 113,
+    "169": 101,
+    "170": 175,
+    "171": 86,
+    "172": 64,
+    "173": 59,
+    "174": 17,
+    "175": 8,
+    "176": 3,
+    "177": 2,
+    "178": 2,
+    "180": 3,
+    "181": 4,
+    "182": 2,
+    "183": 1,
+    "184": 5,
+    "185": 2,
+    "186": 2,
+    "187": 2,
+    "188": 2,
+    "189": 1,
+    "190": 1,
+    "191": 2,
+    "192": 3,
+    "194": 2,
+    "195": 2,
+    "197": 1,
+    "200": 12
+   },
+   "sumA": 6150201,
+   "sumB": 1717769,
+   "n": {
+    "0": 35356,
+    "20": 29198,
+    "40": 25964,
+    "60": 29898,
+    "80": 38207,
+    "100": 47708,
+    "120": 44305,
+    "140": 47383,
+    "160": 39684,
+    "180": 481
+   }
+  },
+  "framing": {
+   "msgs": 1607398,
+   "single": 988554,
+   "mFrames": 618844,
+   "mParts": 1712206,
+   "chunks": 109630,
+   "chunkTails": 14214,
+   "tailWithCompanion": 0,
+   "tailBytes": 2062695,
+   "payloadBytes": 299653731,
+   "frameBytes": 302437105,
+   "slackHist": {
+    "0": 108108,
+    "10": 42028,
+    "20": 33654,
+    "30": 21866,
+    "40": 177237,
+    "50": 22491,
+    "60": 14779,
+    "70": 25980,
+    "80": 14109,
+    "90": 67516,
+    "100": 33388,
+    "110": 52136,
+    "120": 34343,
+    "130": 31481,
+    "140": 28736,
+    "150": 141284,
+    "160": 13014,
+    "170": 13237,
+    "180": 12184,
+    "190": 141323,
+    "200": 9761,
+    "210": 258231,
+    "220": 7379,
+    "230": 10586,
+    "240": 264,
+    "-40": 2244,
+    "-110": 4070,
+    "-30": 2178,
+    "-220": 14365,
+    "-140": 1922,
+    "-210": 3767,
+    "-130": 2046,
+    "-310": 26416,
+    "-60": 14757,
+    "-240": 16327,
+    "-70": 2417,
+    "-250": 14614,
+    "-160": 11127,
+    "-80": 2755,
+    "-170": 1930,
+    "-90": 4133,
+    "-270": 15551,
+    "-230": 10652,
+    "-100": 3500,
+    "-50": 2551,
+    "-280": 11767,
+    "-260": 60407,
+    "-190": 3388,
+    "-180": 1931,
+    "-200": 3107,
+    "-300": 19098,
+    "-120": 2548,
+    "-10": 6767,
+    "-150": 1873,
+    "-290": 20824,
+    "-20": 3251
+   },
+   "leftSameDest": 562334,
+   "partsHist": {
+    "2": 364077,
+    "3": 110033,
+    "4": 74253,
+    "5": 65947,
+    "6": 4532,
+    "7": 2
+   }
+  }
+ },
+ "summaryKeys": [
+  "scenario",
+  "engine",
+  "seed",
+  "players",
+  "adopters",
+  "duration",
+  "wallSec",
+  "step",
+  "population",
+  "items",
+  "convergence",
+  "client",
+  "server",
+  "whispers",
+  "amplification",
+  "window60s",
+  "limits",
+  "clientLimits",
+  "reachability",
+  "coldJoin",
+  "rejoin",
+  "boundary",
+  "roles",
+  "world",
+  "engineStats",
+  "timing",
+  "shared",
+  "budgets"
+ ],
+ "budgets": [
+  {
+   "name": "H1 no AddonMessageThrottle results",
+   "metric": "clientLimits.throttleResults",
+   "value": 0,
+   "limit": "<= 0",
+   "hard": true,
+   "pass": true
+  },
+  {
+   "name": "H2 no whispers to offline targets",
+   "metric": "clientLimits.whispersToOffline",
+   "value": 0,
+   "limit": "<= 0",
+   "hard": true,
+   "pass": true
+  },
+  {
+   "name": "H3 no sends during lockdown",
+   "metric": "clientLimits.lockdownSends",
+   "value": 0,
+   "limit": "<= 0",
+   "hard": true,
+   "pass": true
+  },
+  {
+   "name": "H4 no frame over 255 bytes",
+   "metric": "clientLimits.framesOver255",
+   "value": 0,
+   "limit": "<= 0",
+   "hard": true,
+   "pass": true
+  },
+  {
+   "name": "H5 posts converged",
+   "metric": "convergence.postsPct",
+   "value": 100,
+   "limit": ">= 99",
+   "hard": true,
+   "pass": true
+  },
+  {
+   "name": "H5 replies converged",
+   "metric": "convergence.repliesPct",
+   "value": 99.96,
+   "limit": ">= 99",
+   "hard": true,
+   "pass": true
+  },
+  {
+   "name": "H5 votes converged",
+   "metric": "convergence.votesPct",
+   "value": 99.97,
+   "limit": ">= 99",
+   "hard": true,
+   "pass": true
+  },
+  {
+   "name": "H5 author certs converged",
+   "metric": "convergence.authorCertsPct",
+   "value": 99.97,
+   "limit": ">= 99",
+   "hard": true,
+   "pass": true
+  },
+  {
+   "name": "H6 one digest in steady state",
+   "metric": "convergence.digest.largestGroupPct",
+   "value": 100,
+   "limit": ">= 100",
+   "hard": true,
+   "pass": true
+  },
+  {
+   "name": "H7 no client above 800 B in any second (incl. 40 B/msg)",
+   "metric": "clientLimits.maxClient1sBytesInclOverhead",
+   "value": 706,
+   "limit": "<= 800",
+   "hard": true,
+   "pass": true
+  },
+  {
+   "name": "R1 non-whisper messages, 60 s window, p99 client",
+   "metric": "clientLimits.nonWhisperMsgsPerSecOver60s.p99",
+   "value": 0.2,
+   "limit": "<= 0.25",
+   "hard": false,
+   "pass": true
+  },
+  {
+   "name": "R2 non-whisper messages in any 10 s, p99 client",
+   "metric": "clientLimits.nonWhisperMsgsIn10s.p99",
+   "value": 4,
+   "limit": "<= 5",
+   "hard": false,
+   "pass": true
+  },
+  {
+   "name": "R3 bytes per client, p99 sustained",
+   "metric": "perClient.txBytesPerSec.avg.p99",
+   "value": 86.31,
+   "limit": "<= 200",
+   "hard": false,
+   "pass": true
+  },
+  {
+   "name": "R4 bytes per client, mean",
+   "metric": "avgClientTxBps",
+   "value": 33.11,
+   "limit": "<= 50",
+   "hard": false,
+   "pass": true
+  },
+  {
+   "name": "R5 whispers per client, 60 s window, p99 client",
+   "metric": "clientLimits.whisperMsgsPerSecOver60s.p99",
+   "value": 0.2333,
+   "limit": "<= 0.25",
+   "hard": false,
+   "pass": true
+  },
+  {
+   "name": "R6 distinct whisper targets per minute, p99 client",
+   "metric": "clientLimits.distinctWhisperTargetsPerMinute.p99",
+   "value": 5,
+   "limit": "<= 6",
+   "hard": false,
+   "pass": true
+  },
+  {
+   "name": "S2 post redundancy, mean",
+   "metric": "amplification.redundancy.posts.redundancyFactor.mean",
+   "value": 1.332,
+   "limit": "<= 2",
+   "hard": false,
+   "pass": true
+  },
+  {
+   "name": "S2 post redundancy, p95",
+   "metric": "amplification.redundancy.posts.redundancyFactor.p95",
+   "value": null,
+   "limit": "<= 4",
+   "hard": false,
+   "pass": null
+  },
+  {
+   "name": "S2 reply redundancy, mean",
+   "metric": "amplification.redundancy.replies.redundancyFactor.mean",
+   "value": 1.228,
+   "limit": "<= 2",
+   "hard": false,
+   "pass": true
+  },
+  {
+   "name": "S2 reply redundancy, p95",
+   "metric": "amplification.redundancy.replies.redundancyFactor.p95",
+   "value": null,
+   "limit": "<= 4",
+   "hard": false,
+   "pass": null
+  },
+  {
+   "name": "S2 vote redundancy, mean",
+   "metric": "amplification.redundancy.votes.redundancyFactor.mean",
+   "value": 1.228,
+   "limit": "<= 2",
+   "hard": false,
+   "pass": true
+  },
+  {
+   "name": "S2 vote redundancy, p95",
+   "metric": "amplification.redundancy.votes.redundancyFactor.p95",
+   "value": null,
+   "limit": "<= 4",
+   "hard": false,
+   "pass": null
+  },
+  {
+   "name": "S2 cert redundancy, mean",
+   "metric": "amplification.redundancy.certs.redundancyFactor.mean",
+   "value": null,
+   "limit": "<= 2",
+   "hard": false,
+   "pass": null
+  },
+  {
+   "name": "S2 cert redundancy, p95",
+   "metric": "amplification.redundancy.certs.redundancyFactor.p95",
+   "value": null,
+   "limit": "<= 4",
+   "hard": false,
+   "pass": null
+  },
+  {
+   "name": "S3 duplicate-receive ratio",
+   "metric": "amplification.duplicates.duplicateRatio",
+   "value": 0.194,
+   "limit": "<= 0.5",
+   "hard": false,
+   "pass": true
+  },
+  {
+   "name": "H7b no bridge client above 800 B in any second (incl. 40 B/msg)",
+   "metric": "roles.bridge.clientLimits.maxClient1sBytesInclOverhead",
+   "value": 706,
+   "limit": "<= 800",
+   "hard": true,
+   "pass": true
+  },
+  {
+   "name": "R1b bridge clients: non-whisper messages, 60 s window, p99",
+   "metric": "roles.bridge.clientLimits.nonWhisperMsgsPerSecOver60s.p99",
+   "value": 0.2167,
+   "limit": "<= 0.25",
+   "hard": false,
+   "pass": true
+  },
+  {
+   "name": "R5b bridge clients: whispers, 60 s window, p99",
+   "metric": "roles.bridge.clientLimits.whisperMsgsPerSecOver60s.p99",
+   "value": 0.2333,
+   "limit": "<= 0.25",
+   "hard": false,
+   "pass": true
+  },
+  {
+   "name": "R6b bridge clients: distinct whisper targets per minute, p99",
+   "metric": "roles.bridge.clientLimits.distinctWhisperTargetsPerMinute.p99",
+   "value": 5,
+   "limit": "<= 6",
+   "hard": false,
+   "pass": true
+  },
+  {
+   "name": "C1 cross-guild reach floor",
+   "metric": "boundary.guildReachedOfConnectedPct",
+   "value": 100,
+   "limit": ">= 90",
+   "hard": false,
+   "pass": true
+  }
+ ],
+ "shared": {
+  "avgClientTxBps": 33.11,
+  "perClient": {
+   "txBytesPerSec": {
+    "avg": {
+     "p50": 30.25,
+     "p95": 69.76,
+     "p99": 86.31,
+     "max": 114.35
+    }
+   }
+  },
+  "clientLimits": {
+   "profile": "forever",
+   "unverified": [
+    "validChatTypes",
+    "say",
+    "prefixThrottle.perSec",
+    "prefixThrottle.exemptionLiftedInInstances",
+    "offlineWhisper",
+    "lockdown",
+    "restrictedAccounts",
+    "maxFrameBytes",
+    "Battle.net game data exempt from the prefix throttle (simulator assumption)",
+    "lockdown = combat phase of an instanced group (simulator assumption)"
+   ],
+   "throttleResults": 0,
+   "whispersToOffline": 0,
+   "lockdownSends": 0,
+   "framesOver255": 0,
+   "maxClient1sBytesInclOverhead": 706,
+   "nonWhisperMsgsPerSecOver60s": {
+    "p50": 0.0167,
+    "p99": 0.2,
+    "max": 0.2333
+   },
+   "nonWhisperMsgsIn10s": {
+    "p50": 1,
+    "p99": 4,
+    "max": 4
+   },
+   "whisperMsgsPerSecOver60s": {
+    "p50": 0.1,
+    "p99": 0.2333,
+    "max": 0.2333
+   },
+   "distinctWhisperTargetsPerMinute": {
+    "p50": 3,
+    "p99": 5,
+    "max": 5
+   }
+  },
+  "convergence": {
+   "postsPct": 100,
+   "repliesPct": 99.96,
+   "votesPct": 99.97,
+   "authorCertsPct": 99.97,
+   "certsPct": 90.46,
+   "digest": {
+    "largestGroupPct": 100,
+    "distinct": 1
+   }
+  },
+  "amplification": {
+   "redundancy": {
+    "posts": {
+     "redundancyFactor": {
+      "mean": 1.332,
+      "p95": null
+     }
+    },
+    "replies": {
+     "redundancyFactor": {
+      "mean": 1.228,
+      "p95": null
+     }
+    },
+    "votes": {
+     "redundancyFactor": {
+      "mean": 1.228,
+      "p95": null
+     }
+    },
+    "certs": {
+     "redundancyFactor": {
+      "mean": null,
+      "p95": null
+     }
+    }
+   },
+   "duplicates": {
+    "duplicateRatio": 0.194,
+    "wastedBytes": 119512744
+   },
+   "overhead": {
+    "wireBytesPerContentByte": 26724.1
+   }
+  },
+  "boundary": {
+   "guildReachedPct": 100,
+   "guildReachedOfConnectedPct": 100,
+   "guildHopP50": 42.3
+  },
+  "roles": {
+   "all": {
+    "clients": 12390,
+    "perClient": {
+     "txBytesPerSec": {
+      "avg": {
+       "p50": 30.25,
+       "p95": 69.76,
+       "p99": 86.31,
+       "max": 114.35
+      }
+     },
+     "rxBytesPerSec": {
+      "avg": {
+       "p50": 73.32,
+       "p95": 163.36,
+       "p99": 205.14,
+       "max": 292.67
+      }
+     },
+     "txMsgsPerSec": {
+      "avg": {
+       "p50": 0.1843,
+       "p95": 0.3333,
+       "p99": 0.4089,
+       "max": 1.2887
+      }
+     }
+    },
+    "clientLimits": {
+     "maxClient1sBytesInclOverhead": 706,
+     "nonWhisperMsgsPerSecOver60s": {
+      "p50": 0.05,
+      "p95": 0.1833,
+      "p99": 0.2167,
+      "max": 0.2333
+     },
+     "whisperMsgsPerSecOver60s": {
+      "p50": 0.1833,
+      "p95": 0.2167,
+      "p99": 0.2333,
+      "max": 0.2333
+     },
+     "distinctWhisperTargetsPerMinute": {
+      "p50": 4,
+      "p95": 5,
+      "p99": 5,
+      "max": 5
+     }
+    }
+   },
+   "bridge": {
+    "clients": 12390,
+    "perClient": {
+     "txBytesPerSec": {
+      "avg": {
+       "p50": 30.25,
+       "p95": 69.76,
+       "p99": 86.31,
+       "max": 114.35
+      }
+     },
+     "rxBytesPerSec": {
+      "avg": {
+       "p50": 73.32,
+       "p95": 163.36,
+       "p99": 205.14,
+       "max": 292.67
+      }
+     },
+     "txMsgsPerSec": {
+      "avg": {
+       "p50": 0.1843,
+       "p95": 0.3333,
+       "p99": 0.4089,
+       "max": 1.2887
+      }
+     }
+    },
+    "clientLimits": {
+     "maxClient1sBytesInclOverhead": 706,
+     "nonWhisperMsgsPerSecOver60s": {
+      "p50": 0.05,
+      "p95": 0.1833,
+      "p99": 0.2167,
+      "max": 0.2333
+     },
+     "whisperMsgsPerSecOver60s": {
+      "p50": 0.1833,
+      "p95": 0.2167,
+      "p99": 0.2333,
+      "max": 0.2333
+     },
+     "distinctWhisperTargetsPerMinute": {
+      "p50": 4,
+      "p95": 5,
+      "p99": 5,
+      "max": 5
+     }
+    }
+   },
+   "span:2-3": {
+    "clients": 4,
+    "perClient": {
+     "txBytesPerSec": {
+      "avg": {
+       "p50": 13.96,
+       "p95": 37.45,
+       "p99": 37.45,
+       "max": 37.45
+      }
+     },
+     "rxBytesPerSec": {
+      "avg": {
+       "p50": 73.53,
+       "p95": 75.99,
+       "p99": 75.99,
+       "max": 75.99
+      }
+     },
+     "txMsgsPerSec": {
+      "avg": {
+       "p50": 0.0604,
+       "p95": 0.1875,
+       "p99": 0.1875,
+       "max": 0.1875
+      }
+     }
+    },
+    "clientLimits": {
+     "maxClient1sBytesInclOverhead": 705,
+     "nonWhisperMsgsPerSecOver60s": {
+      "p50": 0.0667,
+      "p95": 0.0667,
+      "p99": 0.0667,
+      "max": 0.0667
+     },
+     "whisperMsgsPerSecOver60s": {
+      "p50": 0.1167,
+      "p95": 0.1167,
+      "p99": 0.1167,
+      "max": 0.1167
+     },
+     "distinctWhisperTargetsPerMinute": {
+      "p50": 2,
+      "p95": 2,
+      "p99": 2,
+      "max": 2
+     }
+    }
+   },
+   "span:4-9": {
+    "clients": 591,
+    "perClient": {
+     "txBytesPerSec": {
+      "avg": {
+       "p50": 21.86,
+       "p95": 53.97,
+       "p99": 70.41,
+       "max": 97.99
+      }
+     },
+     "rxBytesPerSec": {
+      "avg": {
+       "p50": 69.19,
+       "p95": 141.96,
+       "p99": 196.08,
+       "max": 245.93
+      }
+     },
+     "txMsgsPerSec": {
+      "avg": {
+       "p50": 0.1444,
+       "p95": 0.2833,
+       "p99": 0.3389,
+       "max": 0.6966
+      }
+     }
+    },
+    "clientLimits": {
+     "maxClient1sBytesInclOverhead": 705,
+     "nonWhisperMsgsPerSecOver60s": {
+      "p50": 0.05,
+      "p95": 0.1833,
+      "p99": 0.2167,
+      "max": 0.2167
+     },
+     "whisperMsgsPerSecOver60s": {
+      "p50": 0.1667,
+      "p95": 0.2167,
+      "p99": 0.2333,
+      "max": 0.2333
+     },
+     "distinctWhisperTargetsPerMinute": {
+      "p50": 3,
+      "p95": 5,
+      "p99": 5,
+      "max": 5
+     }
+    }
+   },
+   "span:10+": {
+    "clients": 11795,
+    "perClient": {
+     "txBytesPerSec": {
+      "avg": {
+       "p50": 30.79,
+       "p95": 70.19,
+       "p99": 86.52,
+       "max": 114.35
+      }
+     },
+     "rxBytesPerSec": {
+      "avg": {
+       "p50": 73.53,
+       "p95": 164.46,
+       "p99": 205.33,
+       "max": 292.67
+      }
+     },
+     "txMsgsPerSec": {
+      "avg": {
+       "p50": 0.1856,
+       "p95": 0.3344,
+       "p99": 0.41,
+       "max": 1.2887
+      }
+     }
+    },
+    "clientLimits": {
+     "maxClient1sBytesInclOverhead": 706,
+     "nonWhisperMsgsPerSecOver60s": {
+      "p50": 0.05,
+      "p95": 0.1833,
+      "p99": 0.2167,
+      "max": 0.2333
+     },
+     "whisperMsgsPerSecOver60s": {
+      "p50": 0.1833,
+      "p95": 0.2167,
+      "p99": 0.2333,
+      "max": 0.2333
+     },
+     "distinctWhisperTargetsPerMinute": {
+      "p50": 4,
+      "p95": 5,
+      "p99": 5,
+      "max": 5
+     }
+    }
+   },
+   "degree:1-2": {
+    "clients": 20,
+    "perClient": {
+     "txBytesPerSec": {
+      "avg": {
+       "p50": 11.52,
+       "p95": 32.68,
+       "p99": 32.68,
+       "max": 32.68
+      }
+     },
+     "rxBytesPerSec": {
+      "avg": {
+       "p50": 54.61,
+       "p95": 91.84,
+       "p99": 91.84,
+       "max": 91.84
+      }
+     },
+     "txMsgsPerSec": {
+      "avg": {
+       "p50": 0.0989,
+       "p95": 0.1637,
+       "p99": 0.1637,
+       "max": 0.1637
+      }
+     }
+    },
+    "clientLimits": {
+     "maxClient1sBytesInclOverhead": 678,
+     "nonWhisperMsgsPerSecOver60s": {
+      "p50": 0.05,
+      "p95": 0.0667,
+      "p99": 0.0667,
+      "max": 0.0667
+     },
+     "whisperMsgsPerSecOver60s": {
+      "p50": 0.1333,
+      "p95": 0.2,
+      "p99": 0.2,
+      "max": 0.2
+     },
+     "distinctWhisperTargetsPerMinute": {
+      "p50": 2,
+      "p95": 3,
+      "p99": 3,
+      "max": 3
+     }
+    }
+   },
+   "degree:3-5": {
+    "clients": 399,
+    "perClient": {
+     "txBytesPerSec": {
+      "avg": {
+       "p50": 21.46,
+       "p95": 54.77,
+       "p99": 65.36,
+       "max": 71.2
+      }
+     },
+     "rxBytesPerSec": {
+      "avg": {
+       "p50": 67.23,
+       "p95": 134.19,
+       "p99": 197.65,
+       "max": 239.19
+      }
+     },
+     "txMsgsPerSec": {
+      "avg": {
+       "p50": 0.1535,
+       "p95": 0.2733,
+       "p99": 0.3225,
+       "max": 0.3489
+      }
+     }
+    },
+    "clientLimits": {
+     "maxClient1sBytesInclOverhead": 705,
+     "nonWhisperMsgsPerSecOver60s": {
+      "p50": 0.0333,
+      "p95": 0.1333,
+      "p99": 0.2,
+      "max": 0.2
+     },
+     "whisperMsgsPerSecOver60s": {
+      "p50": 0.1667,
+      "p95": 0.2167,
+      "p99": 0.2333,
+      "max": 0.2333
+     },
+     "distinctWhisperTargetsPerMinute": {
+      "p50": 3,
+      "p95": 5,
+      "p99": 5,
+      "max": 5
+     }
+    }
+   },
+   "degree:6-10": {
+    "clients": 3445,
+    "perClient": {
+     "txBytesPerSec": {
+      "avg": {
+       "p50": 25.54,
+       "p95": 59.94,
+       "p99": 77.53,
+       "max": 101.6
+      }
+     },
+     "rxBytesPerSec": {
+      "avg": {
+       "p50": 70.54,
+       "p95": 157.64,
+       "p99": 196.61,
+       "max": 278.9
+      }
+     },
+     "txMsgsPerSec": {
+      "avg": {
+       "p50": 0.1667,
+       "p95": 0.3111,
+       "p99": 0.3886,
+       "max": 0.8402
+      }
+     }
+    },
+    "clientLimits": {
+     "maxClient1sBytesInclOverhead": 706,
+     "nonWhisperMsgsPerSecOver60s": {
+      "p50": 0.0333,
+      "p95": 0.1833,
+      "p99": 0.2167,
+      "max": 0.2167
+     },
+     "whisperMsgsPerSecOver60s": {
+      "p50": 0.1833,
+      "p95": 0.2167,
+      "p99": 0.2333,
+      "max": 0.2333
+     },
+     "distinctWhisperTargetsPerMinute": {
+      "p50": 3,
+      "p95": 5,
+      "p99": 5,
+      "max": 5
+     }
+    }
+   },
+   "degree:11-20": {
+    "clients": 7158,
+    "perClient": {
+     "txBytesPerSec": {
+      "avg": {
+       "p50": 32.09,
+       "p95": 70.34,
+       "p99": 85.93,
+       "max": 110.6
+      }
+     },
+     "rxBytesPerSec": {
+      "avg": {
+       "p50": 74.03,
+       "p95": 165.11,
+       "p99": 206.57,
+       "max": 252.71
+      }
+     },
+     "txMsgsPerSec": {
+      "avg": {
+       "p50": 0.1889,
+       "p95": 0.3344,
+       "p99": 0.4078,
+       "max": 0.9971
+      }
+     }
+    },
+    "clientLimits": {
+     "maxClient1sBytesInclOverhead": 705,
+     "nonWhisperMsgsPerSecOver60s": {
+      "p50": 0.05,
+      "p95": 0.1833,
+      "p99": 0.2,
+      "max": 0.2333
+     },
+     "whisperMsgsPerSecOver60s": {
+      "p50": 0.1833,
+      "p95": 0.2167,
+      "p99": 0.2333,
+      "max": 0.2333
+     },
+     "distinctWhisperTargetsPerMinute": {
+      "p50": 4,
+      "p95": 5,
+      "p99": 5,
+      "max": 5
+     }
+    }
+   },
+   "degree:21+": {
+    "clients": 1368,
+    "perClient": {
+     "txBytesPerSec": {
+      "avg": {
+       "p50": 39.01,
+       "p95": 82.43,
+       "p99": 95.66,
+       "max": 114.35
+      }
+     },
+     "rxBytesPerSec": {
+      "avg": {
+       "p50": 78.97,
+       "p95": 175.3,
+       "p99": 209.2,
+       "max": 292.67
+      }
+     },
+     "txMsgsPerSec": {
+      "avg": {
+       "p50": 0.2111,
+       "p95": 0.3714,
+       "p99": 0.4433,
+       "max": 1.2887
+      }
+     }
+    },
+    "clientLimits": {
+     "maxClient1sBytesInclOverhead": 705,
+     "nonWhisperMsgsPerSecOver60s": {
+      "p50": 0.0667,
+      "p95": 0.1833,
+      "p99": 0.2167,
+      "max": 0.2167
+     },
+     "whisperMsgsPerSecOver60s": {
+      "p50": 0.1833,
+      "p95": 0.2167,
+      "p99": 0.2333,
+      "max": 0.2333
+     },
+     "distinctWhisperTargetsPerMinute": {
+      "p50": 4,
+      "p95": 5,
+      "p99": 5,
+      "max": 5
+     }
+    }
+   },
+   "channels:0": {
+    "clients": 4,
+    "perClient": {
+     "txBytesPerSec": {
+      "avg": {
+       "p50": 0,
+       "p95": 0,
+       "p99": 0,
+       "max": 0
+      }
+     },
+     "rxBytesPerSec": {
+      "avg": {
+       "p50": 0,
+       "p95": 0,
+       "p99": 0,
+       "max": 0
+      }
+     },
+     "txMsgsPerSec": {
+      "avg": {
+       "p50": 0,
+       "p95": 0,
+       "p99": 0,
+       "max": 0
+      }
+     }
+    },
+    "clientLimits": {
+     "maxClient1sBytesInclOverhead": 0,
+     "nonWhisperMsgsPerSecOver60s": null,
+     "whisperMsgsPerSecOver60s": null,
+     "distinctWhisperTargetsPerMinute": null
+    }
+   },
+   "channels:1": {
+    "clients": 46,
+    "perClient": {
+     "txBytesPerSec": {
+      "avg": {
+       "p50": 7.68,
+       "p95": 58.92,
+       "p99": 78.99,
+       "max": 78.99
+      }
+     },
+     "rxBytesPerSec": {
+      "avg": {
+       "p50": 46.26,
+       "p95": 86.13,
+       "p99": 134.19,
+       "max": 134.19
+      }
+     },
+     "txMsgsPerSec": {
+      "avg": {
+       "p50": 0.1067,
+       "p95": 0.2889,
+       "p99": 0.3334,
+       "max": 0.3334
+      }
+     }
+    },
+    "clientLimits": {
+     "maxClient1sBytesInclOverhead": 682,
+     "nonWhisperMsgsPerSecOver60s": {
+      "p50": 0,
+      "p95": 0,
+      "p99": 0,
+      "max": 0
+     },
+     "whisperMsgsPerSecOver60s": {
+      "p50": 0,
+      "p95": 0.2,
+      "p99": 0.2,
+      "max": 0.2
+     },
+     "distinctWhisperTargetsPerMinute": {
+      "p50": 0,
+      "p95": 5,
+      "p99": 5,
+      "max": 5
+     }
+    }
+   },
+   "channels:2": {
+    "clients": 1034,
+    "perClient": {
+     "txBytesPerSec": {
+      "avg": {
+       "p50": 25.49,
+       "p95": 63.08,
+       "p99": 77.71,
+       "max": 95.66
+      }
+     },
+     "rxBytesPerSec": {
+      "avg": {
+       "p50": 70.84,
+       "p95": 156.41,
+       "p99": 200.96,
+       "max": 250.03
+      }
+     },
+     "txMsgsPerSec": {
+      "avg": {
+       "p50": 0.2103,
+       "p95": 0.3433,
+       "p99": 0.4156,
+       "max": 0.9971
+      }
+     }
+    },
+    "clientLimits": {
+     "maxClient1sBytesInclOverhead": 705,
+     "nonWhisperMsgsPerSecOver60s": {
+      "p50": 0,
+      "p95": 0.0167,
+      "p99": 0.05,
+      "max": 0.0833
+     },
+     "whisperMsgsPerSecOver60s": {
+      "p50": 0.1833,
+      "p95": 0.2333,
+      "p99": 0.2333,
+      "max": 0.2333
+     },
+     "distinctWhisperTargetsPerMinute": {
+      "p50": 3,
+      "p95": 5,
+      "p99": 5,
+      "max": 5
+     }
+    }
+   },
+   "channels:3": {
+    "clients": 5360,
+    "perClient": {
+     "txBytesPerSec": {
+      "avg": {
+       "p50": 29.82,
+       "p95": 73.22,
+       "p99": 90.28,
+       "max": 114.35
+      }
+     },
+     "rxBytesPerSec": {
+      "avg": {
+       "p50": 71.12,
+       "p95": 182.82,
+       "p99": 218.99,
+       "max": 292.67
+      }
+     },
+     "txMsgsPerSec": {
+      "avg": {
+       "p50": 0.1924,
+       "p95": 0.3489,
+       "p99": 0.4707,
+       "max": 1.2887
+      }
+     }
+    },
+    "clientLimits": {
+     "maxClient1sBytesInclOverhead": 705,
+     "nonWhisperMsgsPerSecOver60s": {
+      "p50": 0.0333,
+      "p95": 0.1833,
+      "p99": 0.2,
+      "max": 0.2333
+     },
+     "whisperMsgsPerSecOver60s": {
+      "p50": 0.1667,
+      "p95": 0.2167,
+      "p99": 0.2333,
+      "max": 0.2333
+     },
+     "distinctWhisperTargetsPerMinute": {
+      "p50": 3,
+      "p95": 5,
+      "p99": 5,
+      "max": 5
+     }
+    }
+   },
+   "channels:4": {
+    "clients": 5845,
+    "perClient": {
+     "txBytesPerSec": {
+      "avg": {
+       "p50": 31.59,
+       "p95": 67.81,
+       "p99": 82.79,
+       "max": 104.8
+      }
+     },
+     "rxBytesPerSec": {
+      "avg": {
+       "p50": 75.13,
+       "p95": 140.6,
+       "p99": 177,
+       "max": 248.72
+      }
+     },
+     "txMsgsPerSec": {
+      "avg": {
+       "p50": 0.1733,
+       "p95": 0.316,
+       "p99": 0.3724,
+       "max": 0.4757
+      }
+     }
+    },
+    "clientLimits": {
+     "maxClient1sBytesInclOverhead": 706,
+     "nonWhisperMsgsPerSecOver60s": {
+      "p50": 0.0833,
+      "p95": 0.1833,
+      "p99": 0.2167,
+      "max": 0.2167
+     },
+     "whisperMsgsPerSecOver60s": {
+      "p50": 0.1833,
+      "p95": 0.2167,
+      "p99": 0.2333,
+      "max": 0.2333
+     },
+     "distinctWhisperTargetsPerMinute": {
+      "p50": 4,
+      "p95": 5,
+      "p99": 5,
+      "max": 5
+     }
+    }
+   },
+   "channels:5": {
+    "clients": 101,
+    "perClient": {
+     "txBytesPerSec": {
+      "avg": {
+       "p50": 30.91,
+       "p95": 63.75,
+       "p99": 75.81,
+       "max": 76.87
+      }
+     },
+     "rxBytesPerSec": {
+      "avg": {
+       "p50": 74.47,
+       "p95": 100.37,
+       "p99": 156.11,
+       "max": 204.3
+      }
+     },
+     "txMsgsPerSec": {
+      "avg": {
+       "p50": 0.1811,
+       "p95": 0.2933,
+       "p99": 0.3156,
+       "max": 0.3289
+      }
+     }
+    },
+    "clientLimits": {
+     "maxClient1sBytesInclOverhead": 699,
+     "nonWhisperMsgsPerSecOver60s": {
+      "p50": 0.0667,
+      "p95": 0.1667,
+      "p99": 0.2,
+      "max": 0.2
+     },
+     "whisperMsgsPerSecOver60s": {
+      "p50": 0.2,
+      "p95": 0.2167,
+      "p99": 0.2333,
+      "max": 0.2333
+     },
+     "distinctWhisperTargetsPerMinute": {
+      "p50": 4,
+      "p95": 5,
+      "p99": 5,
+      "max": 5
+     }
+    }
+   }
+  }
+ },
+ "engineStats": {
+  "framesSent": 1607398,
+  "suppressedEcho": 82321,
+  "accepted": 3606070,
+  "duplicate": 867937,
+  "rejectedCached": 0,
+  "pendingCert": 0,
+  "sSent": 240870,
+  "sSkippedCooldown": 61742,
+  "sSkippedStale": 1,
+  "sFollowUpTried": 202867,
+  "sFollowUpSent": 150520,
+  "sDeferredTried": 134258,
+  "sDeferredSent": 15815,
+  "sShardWalkTried": 18308,
+  "sShardWalkSent": 15758,
+  "sServingRefused": 201475,
+  "catchUps": 21657,
+  "servingChosen": 56480,
+  "beaconReplies": 121210,
+  "guildRelayed": 160195,
+  "guildRelayCancelled": 110126,
+  "bloomFalsePositives": 51507,
+  "dropped": 3405,
+  "throttled": 0,
+  "unreachableDropped": 11482,
+  "expired": 95560,
+  "superseded": 171101,
+  "packed": 1093362,
+  "sBeaconTried": 160891,
+  "sBeaconSent": 76460,
+  "sSlotTried": 48137,
+  "sSlotSent": 33688,
+  "sResponseSent": 131167,
+  "sQueuedQG": 564,
+  "sQueuedQU": 239422,
+  "sQueuedAG": 69,
+  "sQueuedAU": 124281,
+  "sAnswered": 338184,
+  "sAnswerEnvs": 2107317,
+  "sAnswerCerts": 0,
+  "rejectedQuota": 0,
+  "queueDepthAtEnd": 51210
+ },
+ "delivery": {
+  "items": {
+   "posts": 40,
+   "replies": 68,
+   "votes": 244,
+   "trackedCerts": 256
+  },
+  "convergence": {
+   "final": {
+    "P": 0.961,
+    "R": 0.8953,
+    "V": 0.8926,
+    "K": 0.9046
+   },
+   "settled": {
+    "P": 0.961,
+    "R": 0.9192,
+    "V": 0.9034,
+    "K": 0.9046
+   },
+   "steady": {
+    "P": 1,
+    "R": 0.9996,
+    "V": 0.9997,
+    "K": 0.9997
+   },
+   "allAdoptersInclOffline": {
+    "P": 0.5533,
+    "R": 0.5011,
+    "V": 0.5087,
+    "K": 0.5229
+   },
+   "digestAgreement": 0.1982,
+   "distinctDigests": 2633,
+   "steadyDigestAgreement": 1,
+   "steadyDistinctDigests": 1,
+   "timeToConvergeAfterLastPublish": null,
+   "spread": {
+    "P": {
+     "items": 40,
+     "to50pct": {
+      "reached": 1,
+      "p50": 53.8,
+      "p95": 114.5,
+      "max": 121.2
+     },
+     "to90pct": {
+      "reached": 1,
+      "p50": 74.3,
+      "p95": 160,
+      "max": 184.2
+     },
+     "to99pct": {
+      "reached": 0.075,
+      "p50": 288.2,
+      "p95": 305.6,
+      "max": 305.6
+     }
+    },
+    "R": {
+     "items": 68,
+     "to50pct": {
+      "reached": 0.971,
+      "p50": 49.9,
+      "p95": 86.5,
+      "max": 102.9
+     },
+     "to90pct": {
+      "reached": 0.912,
+      "p50": 99.5,
+      "p95": 180.9,
+      "max": 225.5
+     },
+     "to99pct": {
+      "reached": 0,
+      "p50": 0,
+      "p95": 0,
+      "max": 0
+     }
+    },
+    "V": {
+     "items": 244,
+     "to50pct": {
+      "reached": 0.988,
+      "p50": 46,
+      "p95": 83,
+      "max": 119.1
+     },
+     "to90pct": {
+      "reached": 0.844,
+      "p50": 81.3,
+      "p95": 181.6,
+      "max": 463.5
+     },
+     "to99pct": {
+      "reached": 0,
+      "p50": 0,
+      "p95": 0,
+      "max": 0
+     }
+    },
+    "K": {
+     "items": 256,
+     "to50pct": {
+      "reached": 1,
+      "p50": 43,
+      "p95": 77,
+      "max": 121.2
+     },
+     "to90pct": {
+      "reached": 0.875,
+      "p50": 65.6,
+      "p95": 180.8,
+      "max": 463.5
+     },
+     "to99pct": {
+      "reached": 0.016,
+      "p50": 278.2,
+      "p95": 291.8,
+      "max": 291.8
+     }
+    }
+   }
+  },
+  "coldJoin": {
+   "joins": 800,
+   "converged": 392,
+   "p50": 128.2,
+   "p95": 421.9,
+   "max": 614
+  },
+  "rejoin": {
+   "joins": 2376,
+   "converged": 1110,
+   "p50": 108.2,
+   "p95": 411.8,
+   "max": 673.3
+  },
+  "amplification": {
+   "byKind": {
+    "P": {
+     "neededDeliveries": 442588,
+     "duplicateDeliveries": 147016,
+     "rejectedOrParked": 0,
+     "framesSent": 278256,
+     "deliveriesPerNeeded": 1.332,
+     "framesPerNeeded": 0.629,
+     "duplicateRatio": 0.2493,
+     "wastedBytes": 38210225
+    },
+    "R": {
+     "neededDeliveries": 681360,
+     "duplicateDeliveries": 155576,
+     "rejectedOrParked": 0,
+     "framesSent": 332179,
+     "deliveriesPerNeeded": 1.228,
+     "framesPerNeeded": 0.488,
+     "duplicateRatio": 0.1859,
+     "wastedBytes": 24958353
+    },
+    "V": {
+     "neededDeliveries": 2482122,
+     "duplicateDeliveries": 565345,
+     "rejectedOrParked": 0,
+     "framesSent": 1226500,
+     "deliveriesPerNeeded": 1.228,
+     "framesPerNeeded": 0.494,
+     "duplicateRatio": 0.1855,
+     "wastedBytes": 56344166
+    },
+    "K": {
+     "neededDeliveries": 0,
+     "duplicateDeliveries": 0,
+     "rejectedOrParked": 0,
+     "framesSent": 0,
+     "deliveriesPerNeeded": null,
+     "framesPerNeeded": null,
+     "duplicateRatio": null,
+     "wastedBytes": 0
+    }
+   },
+   "deliveriesPerNeeded": 1.241,
+   "duplicateRatio": 0.194,
+   "wastedBytes": 119512744,
+   "wastedShareOfDeliveredBytes": 0.1698,
+   "wastedByChannel": {
+    "GUILD": 34717954,
+    "PARTY": 5863,
+    "RAID": 5244,
+    "WHISPER": 49849500,
+    "BNET": 34934183
+   },
+   "controlFramesShare": 0.3912,
+   "userContentBytes": 11317,
+   "protocolBytesPerContentByte": 26724.1,
+   "deliveredBytesPerContentByte": 62202.2
+  },
+  "window60s": {
+   "sampledClients": 4000,
+   "samples": 28600,
+   "msgsPerSec": {
+    "n": 28600,
+    "avg": 0.18,
+    "p50": 0.1667,
+    "p95": 0.4167,
+    "p99": 0.5167,
+    "max": 0.7
+   },
+   "bytesPerSec": {
+    "n": 28600,
+    "avg": 34.1,
+    "p50": 25.6,
+    "p95": 109.5,
+    "p99": 125.6,
+    "max": 135.1
+   },
+   "whisperTargetsPerMin": {
+    "n": 28600,
+    "avg": 1.4,
+    "p50": 1,
+    "p95": 4,
+    "p99": 5,
+    "max": 5
+   }
+  }
+ }
+}

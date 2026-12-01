@@ -1,0 +1,8 @@
+mask adversarial: raw=249 frame=251 first=2 k=127 nul=false roundtrip=true
+random 249B: max distinct high values in 20000 trials = 97
+xor-nul cases with b~=k: 0
+recover==pub: true
+related-key variant valid: true differentKid: true
+related-key variant passes e-form under Y': true
+random (R=g^r,s) recovers valid key: true
+canon(nonce=7)==canon(ext='N'..u32(7)): true
