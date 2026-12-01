@@ -13,3 +13,5 @@ ignore:
   - WHITEPAPER.md
   - docs
   - .claude
+  - .agents
+  - AGENTS.md
