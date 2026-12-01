@@ -265,7 +265,7 @@ test('multi-threaded Lua engine: 4 workers give the same summary as the in-proce
 
 test('steady-state scoping respects realm isolation and post-percolation scaling plateau', () => {
   const gate = require('./lib/gate');
-  const s = runSim(loadScenario('multi-realm', { engine: 'abstract', players: 1500, duration: 600 })).summary;
+  const s = runSim(loadScenario('multi-realm', { engine: 'abstract', players: 1500, duration: 900 })).summary;
   assert.equal(s.boundary.realm.reached, 0, 'separate rulesets/realms never exchange envelopes');
   assert.ok(s.convergence.steady.P >= 0.99, `multi-realm steady P ${s.convergence.steady.P}`);
   assert.equal(s.convergence.steadyDigestAgreement, 1);
@@ -285,4 +285,401 @@ test('steady-state scoping respects realm isolation and post-percolation scaling
   ];
   const sc = gate.scalingFrom('adoption', pts);
   assert.ok(Math.abs(sc.find(x => x.name === 'adoption: avg TX B/s per client').exponent) < 0.05);
+});
+
+test('R1.1: MAX_ENVS=1500 GC, TTL expiration, TRUST_DIRECT retention, and resurrection', () => {
+  const res = runSim(loadScenario('multiapp-store-full', {
+    engine: 'abstract', players: 30, duration: 600,
+    'sessions.initialOnline': 1, 'sessions.meanSessionMin': 0, 'sessions.coldJoin.share': 0,
+    'protocol.rateBytesPerSec': 5000, 'protocol.burstBytes': 20000,
+    'activity.lurkerShare': 0, 'activity.posterZipf': 0, 'activity.activeWindow': [0.02, 0.4],
+    'activity.apps': [
+      { id: 'app1', installedShare: 1, posts: 250, repliesPerPost: 1, votesPerPost: 2 },
+      { id: 'app2', installedShare: 1, posts: 250, repliesPerPost: 1, votesPerPost: 2 },
+      { id: 'app3', installedShare: 1, posts: 250, repliesPerPost: 1, votesPerPost: 2 },
+      { id: 'app4', installedShare: 1, posts: 250, repliesPerPost: 1, votesPerPost: 2 },
+    ],
+  }));
+  const eng = res.engine;
+  assert.equal(eng.MAX_ENVS, 1500);
+  assert.ok(res.summary.items.posts > 600);
+  for (let s = 0; s < eng.n; s++) assert.ok(eng.envCount[s] <= eng.MAX_ENVS, `slot ${s} exceeded MAX_ENVS`);
+  assert.ok(eng.st.evicted > 0, `expected evictions, got ${eng.st.evicted}`);
+  assert.ok(res.summary.items.evicted > 0, 'metrics.lose recorded evictions');
+
+  // TTL expiration drops items older than ttlSeconds
+  const ttlRes = runSim(loadScenario('single-guild', {
+    engine: 'abstract', players: 12, duration: 120,
+    'protocol.maxEnvs': 10, 'protocol.ttlSeconds': 30,
+    'activity.activeWindow': [0.01, 0.2], 'activity.posts': 15, 'activity.repliesPerPost': 0, 'activity.votesPerPost': 0,
+  }));
+  assert.ok(ttlRes.engine.st.evicted > 0 || ttlRes.engine.st.rejectedSkew > 0);
+});
+
+test('R1.4: settled-window q90 timely delivery and coldJoin.p95 budgets', () => {
+  const { score } = require('./lib/budgets');
+  const { probeScenario } = require('./lib/probe');
+  const sg = runSim(loadScenario('single-guild', { engine: 'abstract' })).summary;
+  assert.ok(sg.convergence.timely && sg.convergence.timely.windowSec === 240);
+  assert.ok(sg.shared.convergence.timely.posts.withinTSecPct >= 90);
+  assert.ok(sg.shared.convergence.timely.votes.withinTSecPct >= 90);
+  assert.ok(sg.shared.coldJoin.p95 <= 720);
+  for (const id of ['Q1', 'Q2', 'Q3', 'Q4', 'Q5']) {
+    const row = sg.budgets.find(b => b.name.startsWith(id + ' '));
+    assert.ok(row && row.pass === true, `${id} should pass on single-guild: ${JSON.stringify(row)}`);
+  }
+
+  // Scenarios not in Q1..Q5 should not be scored by Q1..Q5
+  const lr = runSim(loadScenario('large-realm', { engine: 'abstract', players: 300, duration: 240 })).summary;
+  assert.equal(lr.budgets.some(b => b.name.startsWith('Q1 ')), false, 'Q1 respects b.scenarios');
+
+  // Late items (t > D - T) and superseded VC votes are excluded from timely counts
+  const vcRes = runSim(probeScenario('single-guild', { engine: 'abstract', duration: 300 }, 'VC', 60));
+  const expectedT = Math.min(240, Math.round(vcRes.summary.duration * 0.4));
+  const cutoff = vcRes.summary.duration - expectedT;
+  assert.equal(vcRes.summary.convergence.timely.windowSec, expectedT);
+  const latePosts = vcRes.metrics.items.filter(it => it.kind === 'P' && it.t > cutoff).length;
+  const totalPosts = vcRes.metrics.items.filter(it => it.kind === 'P' && it.t >= 0).length;
+  assert.equal(vcRes.summary.convergence.timely.P.items, totalPosts - latePosts);
+  assert.equal(score(sg).some(b => b.name.startsWith('Q1 ') && b.pass), true);
+});
+
+test('R1.3: entangled-realm-scaled scales posts with adoption and exploratory profile is isolated', () => {
+  const { PROFILES } = require('./lib/suite');
+  const sc = loadScenario('entangled-realm-scaled');
+  assert.equal(sc.activity.posts, null);
+  assert.ok(sc.activity.postsPerAdopterHour > 0);
+  const wLow = new World(loadScenario('entangled-realm-scaled', { players: 2000, 'adoption.rate': 0.1 }));
+  const wHigh = new World(loadScenario('entangled-realm-scaled', { players: 2000, 'adoption.rate': 1.0 }));
+  assert.ok(wHigh.nPosts > wLow.nPosts * 3, `expected scaled posts: low=${wLow.nPosts} high=${wHigh.nPosts}`);
+  assert.ok(PROFILES.exploratory().some(t => t.group === 'scaled-ladder'));
+  assert.equal(PROFILES.quick().some(t => t.scenario === 'entangled-realm-scaled'), false);
+  assert.equal(PROFILES.standard().some(t => t.scenario === 'entangled-realm-scaled'), false);
+});
+
+test('R1.5: mixed-version cohorts preserve baseline RNG when null and diverge only when strict v1 rejects ext', () => {
+  const baseW = new World(loadScenario('single-guild'));
+  const sameW = new World(loadScenario('single-guild', { versionMix: null }));
+  assert.deepEqual(sameW.actions, baseW.actions);
+  assert.equal(sameW.versionCohort, null);
+
+  const mvStrict = runSim(loadScenario('mixed-version', { engine: 'abstract', players: 120, duration: 300 })).summary;
+  assert.ok(mvStrict.engineStats.rejectedSchema > 0, 'strict v1 cohort rejects extended posts');
+  assert.ok(mvStrict.convergence.digestAgreement < 1, 'strict v1 vs v2-ext diverges on digest');
+
+  const mvC1 = runSim(loadScenario('single-guild', {
+    engine: 'abstract', duration: 600,
+    versionMix: {
+      cohorts: [
+        { id: 'v1-c1', share: 0.5, strict: false },
+        { id: 'v2-ext', share: 0.5, strict: false, emitExt: true, extBeacon: true, extPostShare: 0.4 },
+      ],
+    },
+  })).summary;
+  assert.equal(mvC1.engineStats.rejectedSchema, 0);
+  assert.ok(mvC1.convergence.steady.P >= 0.99, `steady P ${mvC1.convergence.steady.P}`);
+  assert.equal(mvC1.convergence.steadyDigestAgreement, 1);
+});
+
+test('R1.6: multiapp-* presets, RNG parity, byApp metrics, and D3 vs D2 niche reach', () => {
+  for (const name of ['multiapp-noisy', 'multiapp-niche', 'multiapp-raidnight', 'multiapp-sybil-slugs', 'multiapp-store-full']) {
+    const sc = loadScenario(name);
+    assert.equal(sc.name, name);
+    assert.ok(Array.isArray(sc.activity.apps) && sc.activity.apps.length >= 2);
+  }
+  const baseW = new World(loadScenario('entangled-realm', { players: 400 }));
+  const nullW = new World(loadScenario('entangled-realm', { players: 400, 'activity.apps': null }));
+  assert.deepEqual(nullW.actions, baseW.actions);
+
+  const d3 = runSim(loadScenario('multiapp-niche', {
+    engine: 'abstract', players: 200, duration: 400,
+    'activity.apps': [
+      { id: 'scrolls', installedShare: 1.0, posts: 12, repliesPerPost: 1, votesPerPost: 2 },
+      { id: 'niche-10pct', installedShare: 0.15, posts: 8, repliesPerPost: 0, votesPerPost: 1 },
+    ],
+  })).summary;
+  const d2 = runSim(loadScenario('multiapp-niche', {
+    engine: 'abstract', players: 200, duration: 400, relayPolicy: 'installers',
+    'activity.apps': [
+      { id: 'scrolls', installedShare: 1.0, posts: 12, repliesPerPost: 1, votesPerPost: 2 },
+      { id: 'niche-10pct', installedShare: 0.15, posts: 8, repliesPerPost: 0, votesPerPost: 1 },
+    ],
+  })).summary;
+  assert.ok(d3.byApp && d3.byApp.scrolls && d3.byApp['niche-10pct']);
+  assert.ok(d3.byApp['niche-10pct'].convergence.installedFinal.P > d2.byApp['niche-10pct'].convergence.installedFinal.P,
+    `expected D3 (${d3.byApp['niche-10pct'].convergence.installedFinal.P}) > D2 (${d2.byApp['niche-10pct'].convergence.installedFinal.P})`);
+});
+
+test('R3.1: client-limits.json records verified byte 1-255 safety while keeping untested props unverified', () => {
+  const limitsJson = require('../loadsim/client-limits.json');
+  const { resolveProfile } = require('./lib/limits');
+  const lp = limitsJson.profiles.forever;
+  assert.equal(lp.byteSafety.guildBytes1to255, true);
+  assert.equal(lp.byteSafety.bnetBytes1to255, true);
+  assert.equal(lp.byteSafety.nulSafe, false);
+  assert.equal(lp.byteSafety.verified.guildBytes1to255, true);
+  assert.equal(lp.byteSafety.verified.bnetBytes1to255, true);
+  assert.equal(lp.byteSafety.verified.nulSafe, true);
+  assert.equal(lp.byteSafety.verified.invalidUtf8, false);
+  assert.equal(lp.bnet.verified.maxFrameBytes, false);
+  assert.equal(lp.bnet.verified.throttleCodes, false);
+  // 1:1 schema match required by partition.js:88-96 & limits.js:37-41
+  for (const key of ['byteSafety', 'bnet', 'prefixThrottle']) {
+    const { verified, note, ...vals } = lp[key];
+    assert.deepEqual(Object.keys(verified).sort(), Object.keys(vals).sort(), `${key} 1:1 verified keys`);
+  }
+
+  const rp = resolveProfile({ limits: 'forever' });
+  for (const key of ['maxFrameBytes', 'restrictedAccounts', 'lockdown', 'offlineWhisper',
+    'prefixThrottle.perSec', 'prefixThrottle.exemptionLiftedInInstances',
+    'byteSafety.invalidUtf8', 'bnet.maxFrameBytes', 'bnet.throttleCodes']) {
+    assert.ok(rp.unverified.includes(key), `expected ${key} in unverified`);
+  }
+  assert.equal(rp.unverified.includes('byteSafety.guildBytes1to255'), false);
+  assert.equal(rp.unverified.includes('byteSafety.bnetBytes1to255'), false);
+});
+
+test('R1.8: receiveOnlyShare blocks sends while allowing receives; BNET numeric throttle codes 3/8 work', () => {
+  const { ClientLimits } = require('./lib/limits');
+  const { CH } = require('./lib/world');
+  const scRo = loadScenario('single-guild', { engine: 'abstract', players: 20, duration: 240, 'adoption.receiveOnlyShare': 0.5 });
+  const resRo = runSim(scRo);
+  assert.ok(resRo.summary.limits.receiveOnlyBlocked > 0, 'receiveOnlyBlocked > 0');
+  assert.ok(resRo.summary.convergence.final.P > 0.5, 'receive-only clients still receive posts');
+  const w = resRo.world, m = resRo.metrics, lim = resRo.engine.limits;
+  for (let s = 0; s < w.nAdopters; s++) {
+    if (lim.receiveOnly[s]) assert.equal(m.txBytes[s], 0, 'receive-only slot transmits 0 bytes');
+  }
+
+  // BNET numeric throttle enum (code 8 ChannelThrottle) in ClientLimits & LuaEngine._sendBNet
+  const scBn = loadScenario('bnet-bridge', {
+    engine: 'abstract', players: 10, duration: 60,
+    'client.overrides': { bnetBucket: { burst: 1, perSec: 0.1, result: 8 }, bnetNumericResult: true },
+  });
+  const wBn = new World(scBn);
+  const limBn = new ClientLimits(wBn, scBn);
+  const p0 = wBn.adPlayer[0];
+  assert.equal(limBn.check(p0, CH.BNET, 0), 0);
+  assert.equal(limBn.check(p0, CH.BNET, 0.1), 8);
+  assert.equal(limBn.counts.bnetThrottled, 1);
+
+  const { LuaEngine } = require('./lib/engine-lua');
+  const { Metrics } = require('./lib/metrics');
+  const limLua = new ClientLimits(wBn, scBn);
+  const p1 = wBn.adPlayer[1];
+  if (!wBn.bnetFriends[p0].includes(p1)) {
+    wBn.bnetFriends[p0] = Int32Array.from([...wBn.bnetFriends[p0], p1]);
+  }
+  wBn.online[p0] = 1; wBn.online[p1] = 1;
+  const engLua = new LuaEngine(wBn, new Metrics(wBn, scBn), scBn, { limits: limLua, owns: () => false });
+  const tb = engLua.rt.bytes('B\t1\ttest');
+  assert.strictEqual(engLua._sendBNet(p0, p1, 'B\t1\ttest', tb, true), 0);
+  assert.strictEqual(engLua._sendBNet(p0, p1, 'B\t1\ttest', tb, true), 8);
+
+  // Legacy BNSendGameData (isCBNet = false, bnetNumericResult = false) returns boolean true / false
+  const scBnLeg = loadScenario('bnet-bridge', {
+    engine: 'abstract', players: 10, duration: 60,
+    'client.overrides': { bnetBucket: { burst: 1, perSec: 0.1, result: 8 }, bnetNumericResult: false },
+  });
+  const wBnLeg = new World(scBnLeg);
+  const q0 = wBnLeg.adPlayer[0], q1 = wBnLeg.adPlayer[1];
+  if (!wBnLeg.bnetFriends[q0].includes(q1)) {
+    wBnLeg.bnetFriends[q0] = Int32Array.from([...wBnLeg.bnetFriends[q0], q1]);
+  }
+  wBnLeg.online[q0] = 1; wBnLeg.online[q1] = 1;
+  const engLuaLeg = new LuaEngine(wBnLeg, new Metrics(wBnLeg, scBnLeg), scBnLeg, { limits: new ClientLimits(wBnLeg, scBnLeg), owns: () => false });
+  assert.strictEqual(engLuaLeg._sendBNet(q0, q1, 'B\t1\ttest', tb, false), true);
+  assert.strictEqual(engLuaLeg._sendBNet(q0, q1, 'B\t1\ttest', tb, false), false);
+});
+
+test('Step 0 Lua parity: multiapp 1-worker vs 2-worker byApp & mixed-version cohort shim', async (t) => {
+  const { hasWasmoon } = require('./lib/lua-host');
+  if (!hasWasmoon()) return t.skip('wasmoon not installed');
+  const { runSimAsync } = require('./lib/sim');
+  const strip = (s) => { const c = JSON.parse(JSON.stringify(s)); delete c.wallSec; delete c.timing; delete c.engineStats.bootMs; return JSON.stringify(c); };
+  const set = {
+    engine: 'lua', luaRuntime: 'wasmoon', players: 24, duration: 180,
+    'sessions.coldJoin.share': 0, 'sessions.meanSessionMin': 0,
+    'activity.apps': [
+      { id: 'scrolls', installedShare: 1.0, posts: 4, repliesPerPost: 1, votesPerPost: 2 },
+      { id: 'guild-news', installedShare: 1.0, posts: 4, repliesPerPost: 1, votesPerPost: 1 },
+    ],
+  };
+  const one = await runSimAsync(loadScenario('single-guild', { ...set, luaWorkers: 1 }));
+  const two = await runSimAsync(loadScenario('single-guild', { ...set, luaWorkers: 2 }));
+  assert.ok(one.summary.byApp && one.summary.byApp.scrolls && one.summary.byApp['guild-news']);
+  assert.equal(one.summary.byApp.scrolls.items.P, 4);
+  assert.equal(one.summary.byApp['guild-news'].items.P, 4);
+  assert.equal(strip(two.summary), strip(one.summary));
+
+  // LuaEngine mixed-version strict v1 vs v2-ext
+  const mvLua = await runSimAsync(loadScenario('single-guild', {
+    engine: 'lua', luaRuntime: 'wasmoon', luaWorkers: 1, players: 12, duration: 120,
+    'sessions.coldJoin.share': 0, 'sessions.meanSessionMin': 0,
+    'activity.posts': 6, 'activity.repliesPerPost': 0, 'activity.votesPerPost': 0,
+    versionMix: {
+      cohorts: [
+        { id: 'v1-strict', share: 0.5, strict: true },
+        { id: 'v2-ext', share: 0.5, strict: false, emitExt: true, extBeacon: true, extPostShare: 0.5 },
+      ],
+    },
+  }));
+  assert.ok(mvLua.summary.items.posts > 0, 'v2-ext cohort publishes posts');
+  assert.ok(mvLua.summary.engineStats.rejectedSchema > 0, 'LuaEngine strict v1 rejects extended items');
+  assert.ok(mvLua.summary.convergence.digestAgreement < 1, 'strict v1 vs v2-ext diverges on digest');
+
+  // LuaEngine v1plus + v1plus (strict: false + emitExt: true, extPostShare: 1.0) converges cleanly
+  const mvPlus = await runSimAsync(loadScenario('single-guild', {
+    engine: 'lua', luaRuntime: 'wasmoon', luaWorkers: 1, players: 24, duration: 300,
+    'sessions.coldJoin.share': 0, 'sessions.meanSessionMin': 0,
+    'activity.posts': 8, 'activity.repliesPerPost': 1, 'activity.votesPerPost': 2,
+    'activity.activeWindow': [0.02, 0.3],
+    versionMix: {
+      cohorts: [
+        { id: 'v1plus-a', share: 0.5, strict: false },
+        { id: 'v1plus-b', share: 0.5, strict: false, emitExt: true, extBeacon: true, extPostShare: 1.0 },
+      ],
+    },
+  }));
+  assert.ok(mvPlus.summary.items.posts > 0, 'v1plus publishes extended posts');
+  assert.equal(mvPlus.summary.engineStats.rejectedSchema, 0, 'v1plus accepts extended posts without rejectedSchema');
+  assert.ok(mvPlus.summary.convergence.final.P >= 0.99, `v1plus final.P ${mvPlus.summary.convergence.final.P}`);
+  assert.equal(mvPlus.summary.convergence.digestAgreement, 1, 'v1plus + v1plus reaches full digest agreement');
+});
+
+test('Step 0 edge fixes: guild-scope sync isolation, group reply/vote targeting, and multiapp preseed eviction', () => {
+  // 1. scope === 'guild' items do not leak across guilds via Bloom/IBLT anti-entropy
+  const gRes = runSim(loadScenario('bnet-bridge', {
+    engine: 'abstract', players: 30, duration: 240,
+    'guilds.fixed': [15, 15], 'guilds.guildedShare': 1,
+    'sessions.coldJoin.share': 0, 'sessions.meanSessionMin': 0,
+    'activity.activeWindow': [0.02, 0.3],
+    'activity.apps': [
+      { id: 'guild-only', installedShare: 1.0, scope: 'guild', posts: 6, repliesPerPost: 1, votesPerPost: 2 },
+    ],
+  }));
+  const gHold = gRes.metrics.hold, gW = gRes.metrics.W, gw = gRes.world;
+  for (let i = 0; i < gRes.metrics.items.length; i++) {
+    const it = gRes.metrics.items[i];
+    if (it.kind === 'K' || it.scope !== 'guild') continue;
+    const authGuild = gw.guild[it.author];
+    for (let s = 0; s < gw.nAdopters; s++) {
+      const p = gw.adPlayer[s];
+      if ((gHold[s * gW + (i >>> 5)] >>> (i & 31)) & 1) {
+        assert.equal(gw.guild[p], authGuild, `guild-scoped item ${i} must not leak to another guild`);
+      }
+    }
+  }
+
+  // 2. scope === 'group' prefers group-mates for replies/votes while remaining isolated to the raid
+  const rRes = runSim(loadScenario('multiapp-raidnight', {
+    engine: 'abstract', players: 400, duration: 300,
+    'groups.scheduled.0.count': 6,
+    'activity.apps.0.posts': 8,
+    'activity.apps.1.posts': 80,
+    'activity.apps.1.scope': 'group',
+  }));
+  assert.ok(rRes.summary.byApp['raid-dkp'].items.R > 0, 'group-scoped raid-dkp generates intra-raid replies');
+  assert.ok(rRes.summary.byApp['raid-dkp'].items.V > 0, 'group-scoped raid-dkp generates intra-raid votes');
+  assert.ok(rRes.summary.byApp['raid-dkp'].convergence.final.P < 0.15, 'group-scoped raid-dkp stays isolated to raids');
+
+  // 3. multiapp-store-full preseed + live traffic triggers MAX_ENVS=1500 eviction at 140 B/s
+  const fRes = runSim(loadScenario('multiapp-store-full', {
+    engine: 'abstract', players: 120, duration: 300,
+    'sessions.coldJoin.share': 0, 'sessions.meanSessionMin': 0,
+  }));
+  assert.ok(fRes.summary.items.evicted > 0, `expected evicted > 0, got ${fRes.summary.items.evicted}`);
+  assert.ok(fRes.summary.engineStats.evicted > 0, `expected engineStats.evicted > 0, got ${fRes.summary.engineStats.evicted}`);
+});
+
+test('Step 1B AbstractEngine DRR regressions: ctlFloor throttle/token rollback, multi-app intQ ordering, token-bounded PACK', () => {
+  const { AbstractEngine } = require('./lib/engine-abstract');
+  const { ClientLimits } = require('./lib/limits');
+  const { CH } = require('./lib/world');
+  const { Metrics } = require('./lib/metrics');
+  const sc = loadScenario('single-guild', { engine: 'abstract', players: 10, 'adoption.rate': 1.0, duration: 60 });
+  const w = new World(sc);
+  const makeEng = () => {
+    const m = new Metrics(w, sc);
+    const limits = new ClientLimits(w, sc);
+    m.limits = limits;
+    const eng = new AbstractEngine(w, m, sc, { limits });
+    eng._now = 100;
+    return { m, eng };
+  };
+  const { m, eng } = makeEng();
+  const s = 0, p = w.adPlayer[s];
+  w.online[p] = 1;
+  w.instance[p] = 0;
+
+  // (b) _hasEligibleApp scans all installed intQ entries for true min (pri, seq)
+  eng.PACK = false;
+  eng.tokens[s] = 600; eng.tokBc[s] = 3; eng.tokLast[s] = 100;
+  m.items[0] = { kind: 'P' }; m.items[1] = { kind: 'P' }; m.items[2] = { kind: 'P' };
+  eng.itemApp[0] = 'appa'; eng.itemApp[1] = 'appb'; eng.itemApp[2] = 'appa';
+  eng._enqueue(s, 2, { c: CH.GUILD, to: -1, len: 100, item: 0, from: -2, intCand: false, kind: 1, tag: 0 });
+  eng._enqueue(s, 0, { c: CH.GUILD, to: -1, len: 100, item: 1, from: -1, intCand: true, kind: 1, tag: 0 });
+  eng._enqueue(s, 0, { c: CH.GUILD, to: -1, len: 21, kT: 10, kR: 3, tag: 0 }); // CONTROL PRI_HIGH seq=3
+  eng._enqueue(s, 2, { c: CH.GUILD, to: -1, len: 100, item: 2, from: -1, intCand: true, kind: 1, tag: 0 });
+  const appInfo = eng._hasEligibleApp(s, eng.q[s], false);
+  assert.equal(appInfo.work, true);
+  assert.equal(appInfo.isInt, true);
+  assert.equal(appInfo.pri, 0, 'Must pick appb PRI_HIGH (0) over appa PRI_LOW (2)');
+
+  // (a1) cf.starving preserved when _rawSend returns throttle (2)
+  const { m: m3, eng: eng3 } = makeEng();
+  eng3.PACK = false;
+  eng3.tokens[s] = 600; eng3.tokBc[s] = 3; eng3.tokLast[s] = 100;
+  for (let i = 0; i < 30; i++) {
+    m3.items[200 + i] = { kind: 'P' };
+    eng3.itemApp[200 + i] = 'noisy';
+    eng3._enqueue(s, 0, { c: CH.GUILD, to: -1, len: 160, item: 200 + i, from: -2, intCand: false, kind: 1, tag: 0 });
+  }
+  eng3._enqueue(s, 2, { c: CH.GUILD, to: -1, len: 160, kT: 6, kR: 2, tag: 0 });
+  let thrOnce = false, thrAt = null, ctlSentAt = null;
+  const origRaw3 = eng3._rawSend.bind(eng3);
+  eng3._rawSend = (slot, player, e, flen, now, extras) => {
+    if (e._lane === 0 && !thrOnce) { thrOnce = true; thrAt = now; return 2; }
+    if (e._lane === 0) ctlSentAt = now;
+    return origRaw3(slot, player, e, flen, now, extras);
+  };
+  let t = 100;
+  for (let i = 0; i < 60; i++) { t += 0.5; eng3._flush(s, t); }
+  assert.equal(thrOnce, true);
+  assert.ok(ctlSentAt !== null && ctlSentAt - thrAt <= 6.0, `AbstractEngine ctlFloor must survive throttle (dt=${ctlSentAt - thrAt})`);
+
+  // (a2) cf.starving preserved when tokens[s] < cost rollback occurs
+  const { m: mTok, eng: engTok } = makeEng();
+  engTok.PACK = false;
+  engTok.tokens[s] = 600; engTok.tokBc[s] = 3; engTok.tokLast[s] = 100;
+  for (let i = 0; i < 30; i++) {
+    mTok.items[400 + i] = { kind: 'P' };
+    engTok.itemApp[400 + i] = 'noisy';
+    engTok._enqueue(s, 0, { c: CH.GUILD, to: -1, len: 160, item: 400 + i, from: -2, intCand: false, kind: 1, tag: 0 });
+  }
+  engTok._enqueue(s, 2, { c: CH.GUILD, to: -1, len: 180, kT: 6, kR: 3, tag: 0 }); // cost 220B
+  let tokCtlSentAt = null;
+  const origRawTok = engTok._rawSend.bind(engTok);
+  engTok._rawSend = (slot, player, e, flen, now, extras) => {
+    if (e._lane === 0) tokCtlSentAt = now;
+    return origRawTok(slot, player, e, flen, now, extras);
+  };
+  t = 100;
+  for (let i = 0; i < 37; i++) { t += 0.5; engTok._flush(s, t); } // t = 118.5, ctlFloor not ready yet
+  assert.equal(tokCtlSentAt, null);
+  engTok.tokens[s] = 0; // simulate byte drain right before ctlFloor triggers
+  for (let i = 0; i < 12; i++) { t += 0.5; engTok._flush(s, t); } // t = 119..124.5
+  assert.ok(tokCtlSentAt !== null && tokCtlSentAt <= 124.5, `AbstractEngine ctlFloor must survive tokens < cost rollback (sentAt=${tokCtlSentAt})`);
+
+  // (c) PACK bounded by tokens[s]
+  const { m: m4, eng: eng4 } = makeEng();
+  eng4.PACK = true;
+  eng4.tokens[s] = 156; eng4.tokBc[s] = 2; eng4.tokLast[s] = 100;
+  m4.items[301] = { kind: 'P' }; m4.items[302] = { kind: 'P' };
+  eng4.itemApp[301] = 'scrolls'; eng4.itemApp[302] = 'scrolls';
+  eng4._enqueue(s, 2, { c: CH.GUILD, to: -1, len: 103, item: 301, from: -2, intCand: false, kind: 1, tag: 0 });
+  eng4._enqueue(s, 2, { c: CH.GUILD, to: -1, len: 103, item: 302, from: -2, intCand: false, kind: 1, tag: 0 });
+  eng4._flush(s, 100);
+  assert.equal(eng4.st.framesSent, 1, 'AbstractEngine must send head unpacked when packed M exceeds tokens[s]');
+  assert.equal(eng4.qn[s], 1, 'Second item remains queued');
 });

@@ -1,0 +1,16 @@
+{
+  "extends": "entangled-realm",
+  "name": "multiapp-niche",
+  "description": "Multi-app niche adoption: scrolls (100%) alongside niche-3pct (3%) and niche-10pct (10%) to compare D3 (relayPolicy=all) vs D2 (relayPolicy=installers).",
+  "engine": "abstract",
+  "players": 4000,
+  "duration": 900,
+  "adoption": { "rate": 1.0 },
+  "activity": {
+    "apps": [
+      { "id": "scrolls", "installedShare": 1.0, "posts": 30, "repliesPerPost": 2, "votesPerPost": 6 },
+      { "id": "niche-3pct", "installedShare": 0.03, "posts": 15, "repliesPerPost": 1, "votesPerPost": 4 },
+      { "id": "niche-10pct", "installedShare": 0.10, "posts": 15, "repliesPerPost": 1, "votesPerPost": 4 }
+    ]
+  }
+}

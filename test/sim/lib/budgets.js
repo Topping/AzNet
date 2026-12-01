@@ -21,7 +21,24 @@ function sharedMetrics(s) {
     avgClientTxBps: s.client.txBytesPerSec.avg,
     perClient: { txBytesPerSec: { avg: { p50: s.client.txBytesPerSec.p50, p95: s.client.txBytesPerSec.p95, p99: s.client.txBytesPerSec.p99, max: s.client.txBytesPerSec.max } } },
     clientLimits: s.clientLimits,
-    convergence: { postsPct: pct(st.P), repliesPct: pct(st.R), votesPct: pct(st.V), authorCertsPct: pct(st.K), certsPct: pct(s.convergence.final.K), digest: { largestGroupPct: pct(dgShare), distinct: dgDist } },
+    convergence: {
+      postsPct: pct(st.P), repliesPct: pct(st.R), votesPct: pct(st.V), authorCertsPct: pct(st.K), certsPct: pct(s.convergence.final.K),
+      digest: { largestGroupPct: pct(dgShare), distinct: dgDist },
+      timely: s.convergence.timely ? {
+        windowSec: s.convergence.timely.windowSec,
+        posts: s.convergence.timely.P,
+        replies: s.convergence.timely.R,
+        votes: s.convergence.timely.V,
+      } : undefined,
+    },
+    coldJoin: s.coldJoin ? {
+      joins: s.coldJoin.joins,
+      converged: s.coldJoin.converged,
+      convergedPct: s.coldJoin.joins ? pct(s.coldJoin.converged / s.coldJoin.joins) : null,
+      p50: s.coldJoin.converged ? s.coldJoin.p50 : null,
+      p95: s.coldJoin.converged ? s.coldJoin.p95 : null,
+      max: s.coldJoin.converged ? s.coldJoin.max : null,
+    } : undefined,
     amplification: {
       redundancy: { posts: red(k.P), replies: red(k.R), votes: red(k.V), certs: red(k.K) },
       duplicates: { duplicateRatio: a.duplicateRatio, wastedBytes: a.wastedBytes },
@@ -64,6 +81,7 @@ function score(s, profile) {
   const rows = [];
   for (const b of TARGETS.budgets) {
     if (/^(micro|scaling):/.test(b.metric)) continue;
+    if (b.scenarios && !b.scenarios.includes(s.scenario)) continue;
     let limit = b.max !== undefined ? b.max : b.min, kind = b.min !== undefined ? 'min' : 'max';
     if (b.maxFromProfile && profile && profile.prefixBucket) {
       const base = b.maxFromProfile.value === 'throttleBurst' ? profile.prefixBucket.burst : profile.prefixBucket.perSec;

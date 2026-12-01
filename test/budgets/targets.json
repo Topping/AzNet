@@ -324,6 +324,46 @@
       "min": 90,
       "rationale": "Share of (tracked post, other guild with AzNet members statically connected to the author) pairs in which the post reached at least one member of that guild by the end of the run. Guilds the friend / BNet graph does not connect at all are not counted, so this measures the protocol, not the topology. Realm simulator only.",
       "source": "self-imposed"
+    },
+    {
+      "id": "Q1 timely post delivery (settled window)",
+      "metric": "convergence.timely.posts.withinTSecPct",
+      "min": 90,
+      "scenarios": ["tiny-friends", "single-guild", "backlog-catchup"],
+      "rationale": "At least 90% of under-quota posts published in [0, D - T] reach 90% of online adopters within T = min(240s, 0.4*D).",
+      "source": "phase4-adversarial-review §6.C.1"
+    },
+    {
+      "id": "Q2 timely vote delivery (settled window)",
+      "metric": "convergence.timely.votes.withinTSecPct",
+      "min": 90,
+      "scenarios": ["tiny-friends", "single-guild", "backlog-catchup"],
+      "rationale": "At least 90% of latest-version votes on settled posts reach 90% of online adopters within T = min(240s, 0.4*D).",
+      "source": "phase4-adversarial-review §6.C.1"
+    },
+    {
+      "id": "Q3 post q90 latency p95",
+      "metric": "convergence.timely.posts.to90pct.p95",
+      "max": 180,
+      "scenarios": ["tiny-friends", "single-guild", "backlog-catchup"],
+      "rationale": "p95 time for settled-window posts to reach 90% of online adopters <= 180 s.",
+      "source": "phase4-adversarial-review §6.C.1"
+    },
+    {
+      "id": "Q4 vote q90 latency p95",
+      "metric": "convergence.timely.votes.to90pct.p95",
+      "max": 180,
+      "scenarios": ["tiny-friends", "single-guild", "backlog-catchup"],
+      "rationale": "p95 time for settled-window votes to reach 90% of online adopters <= 180 s.",
+      "source": "phase4-adversarial-review §6.C.1"
+    },
+    {
+      "id": "Q5 cold-join catch-up p95",
+      "metric": "coldJoin.p95",
+      "max": 720,
+      "scenarios": ["single-guild", "backlog-catchup"],
+      "rationale": "p95 catch-up latency for cold joiners in single-guild and backlog-catchup <= 720 s.",
+      "source": "phase4-adversarial-review §6.C.1"
     }
   ]
 }

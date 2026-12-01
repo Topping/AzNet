@@ -1,0 +1,11 @@
+{
+  "extends": "entangled-realm",
+  "name": "entangled-realm-scaled",
+  "description": "entangled-realm with per-adopter content rate (postsPerAdopterHour=0.012, ~40 posts at 20k/100%) so S8 tests content scaling with adoption.",
+  "activity": {
+    "posts": null,
+    "postsPerAdopterHour": 0.012,
+    "repliesPerPost": 2,
+    "votesPerPost": 8
+  }
+}

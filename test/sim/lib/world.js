@@ -232,7 +232,76 @@ class World {
     this.groups = new Map();
     this.nextGroupId = 0;
     this.dyn = substream(sc.seed, 'dynamics');
+
+    this.apps = ['scrolls'];
+    this.appIndex = new Map([['scrolls', 0]]);
+    this.versionCohort = null;
+    const vm = sc.versionMix;
+    if (vm && Array.isArray(vm.cohorts) && vm.cohorts.length) {
+      const vrng = substream(sc.seed, 'version-mix');
+      const tot = vm.cohorts.reduce((s, c) => s + (c.share || 0), 0) || 1;
+      const cdf = [];
+      let acc = 0;
+      for (const c of vm.cohorts) { acc += (c.share || 0) / tot; cdf.push(acc); }
+      this.versionCohort = new Array(nAd);
+      for (let k = 0; k < nAd; k++) {
+        const u = vrng();
+        let ci = 0;
+        while (ci < cdf.length - 1 && u >= cdf[ci]) ci++;
+        this.versionCohort[k] = vm.cohorts[ci];
+      }
+    }
+
+    this.appSpecs = null;
+    this.installedApps = null;
+    this.installedByApp = null;
+    const appList = act.apps;
+    if (Array.isArray(appList) && appList.length) {
+      const expanded = [];
+      for (const spec of appList) {
+        const nSlugs = spec.slugs || spec.slugCount || 1;
+        if (nSlugs > 1) {
+          const prefix = spec.slugPrefix || `${spec.id}-`;
+          for (let j = 1; j <= nSlugs; j++) {
+            const id = `${prefix}${j}`;
+            this.appId(id);
+            expanded.push({ ...spec, id, groupKey: spec.id, posts: spec.postsPerSlug != null ? spec.postsPerSlug : spec.posts });
+          }
+        } else {
+          this.appId(spec.id);
+          expanded.push({ ...spec, groupKey: spec.id });
+        }
+      }
+      this.appSpecs = expanded;
+      const irng = substream(sc.seed, 'app-installs');
+      this.installedApps = Array.from({ length: nAd }, () => new Set());
+      this.installedByApp = new Map();
+      for (const sp of expanded) this.installedByApp.set(sp.id, []);
+      for (let k = 0; k < nAd; k++) {
+        const p = this.adPlayer[k];
+        for (const sp of expanded) {
+          const share = sp.installedShare != null ? sp.installedShare : 1.0;
+          if (share >= 1 || irng() < share) {
+            this.installedApps[k].add(sp.id);
+            this.installedByApp.get(sp.id).push(p);
+          }
+        }
+      }
+    }
   }
+
+  appId(name) {
+    const slug = name || 'scrolls';
+    let id = this.appIndex.get(slug);
+    if (id === undefined) {
+      id = this.apps.length;
+      this.apps.push(slug);
+      this.appIndex.set(slug, id);
+    }
+    return id;
+  }
+
+  appName(id) { return this.apps[id] || 'scrolls'; }
 
   _buildGraph(o, isBnet, rng) {
     const N = this.N, R = this.R;
@@ -280,49 +349,199 @@ class World {
   // --------------------------------------------------------------- activity
   _buildActions() {
     const sc = this.sc, act = sc.activity, D = sc.duration;
-    const rng = substream(sc.seed, 'actions');
-    const lo = act.activeWindow[0] * D, hi = act.activeWindow[1] * D;
-    const nPosts = typeof act.posts === 'number'
-      ? act.posts
-      : poisson(rng, act.postsPerAdopterHour * this.nAdopters * (hi - lo) / 3600);
     const actions = [];
-    const cands = (sampler) => {
-      const c = new Int32Array(8);
-      for (let k = 0; k < 8; k++) c[k] = this.adPlayer[sampler.pick(rng)];
-      return c;
-    };
-    const mkPost = (t, k) => ({
-      t, kind: 'P', post: k, cands: cands(this.postSampler),
-      titleLen: Math.round(rangeVal(act.titleLen, rng)),
-      bodyLen: Math.max(8, Math.min(880, Math.round(lognormal(rng, act.bodyLenMean, act.bodyLenSigma)))),
-    });
-    for (let k = 0; k < nPosts; k++) {
-      const t = lo + rng() * (hi - lo);
-      actions.push(mkPost(t, k));
-      const pop = lognormal(rng, 1, act.popularitySigma);
-      const nR = poisson(rng, act.repliesPerPost * pop);
-      const nV = Math.min(this.nAdopters, poisson(rng, act.votesPerPost * pop));
-      for (let i = 0; i < nR; i++) {
-        const tt = t + 5 + expo(rng, act.replyTauSec);
-        if (tt < D - 1) actions.push({ t: tt, kind: 'R', post: k, cands: cands(this.voteSampler), bodyLen: Math.max(4, Math.min(480, Math.round(lognormal(rng, act.replyLenMean, 0.8)))) });
-      }
-      for (let i = 0; i < nV; i++) {
-        const tt = t + 3 + expo(rng, act.voteTauSec);
-        if (tt < D - 1) actions.push({ t: tt, kind: 'V', post: k, cands: cands(this.voteSampler), val: rng() < 0.85 ? 1 : -1 });
-      }
-    }
-    // activity.script: explicit single events at fixed times (used by --probe).
-    //   P / R / V  publish; R and V target the most recently published post
-    //   VC         a previous voter on that post flips their vote
-    let nScriptPosts = 0;
+    let nPosts = 0, nScriptPosts = 0;
     this.sessionScript = [];
-    for (const ev of act.script || []) {
-      if (ev.kind === 'P') actions.push({ ...mkPost(ev.t, nPosts + nScriptPosts++), scripted: true });
-      else if (ev.kind === 'R') actions.push({ t: ev.t, kind: 'R', post: -2, cands: cands(this.voteSampler), bodyLen: 60, scripted: true });
-      else if (ev.kind === 'V') actions.push({ t: ev.t, kind: 'V', post: -2, cands: cands(this.voteSampler), val: 1, scripted: true });
-      else if (ev.kind === 'VC') actions.push({ t: ev.t, kind: 'VC', post: -2, cands: new Int32Array(0), scripted: true });
-      else this.sessionScript.push(ev);       // cold-login, logout, login, party
+    this.preseed = [];
+
+    if (!this.appSpecs) {
+      const rng = substream(sc.seed, 'actions');
+      const lo = act.activeWindow[0] * D, hi = act.activeWindow[1] * D;
+      nPosts = typeof act.posts === 'number'
+        ? act.posts
+        : poisson(rng, act.postsPerAdopterHour * this.nAdopters * (hi - lo) / 3600);
+      const cands = (sampler) => {
+        const c = new Int32Array(8);
+        for (let k = 0; k < 8; k++) c[k] = this.adPlayer[sampler.pick(rng)];
+        return c;
+      };
+      const mkPost = (t, k) => ({
+        t, kind: 'P', post: k, cands: cands(this.postSampler),
+        titleLen: Math.round(rangeVal(act.titleLen, rng)),
+        bodyLen: Math.max(8, Math.min(880, Math.round(lognormal(rng, act.bodyLenMean, act.bodyLenSigma)))),
+      });
+      for (let k = 0; k < nPosts; k++) {
+        const t = lo + rng() * (hi - lo);
+        actions.push(mkPost(t, k));
+        const pop = lognormal(rng, 1, act.popularitySigma);
+        const nR = poisson(rng, act.repliesPerPost * pop);
+        const nV = Math.min(this.nAdopters, poisson(rng, act.votesPerPost * pop));
+        for (let i = 0; i < nR; i++) {
+          const tt = t + 5 + expo(rng, act.replyTauSec);
+          if (tt < D - 1) actions.push({ t: tt, kind: 'R', post: k, cands: cands(this.voteSampler), bodyLen: Math.max(4, Math.min(480, Math.round(lognormal(rng, act.replyLenMean, 0.8)))) });
+        }
+        for (let i = 0; i < nV; i++) {
+          const tt = t + 3 + expo(rng, act.voteTauSec);
+          if (tt < D - 1) actions.push({ t: tt, kind: 'V', post: k, cands: cands(this.voteSampler), val: rng() < 0.85 ? 1 : -1 });
+        }
+      }
+      // activity.script: explicit single events at fixed times (used by --probe).
+      //   P / R / V  publish; R and V target the most recently published post
+      //   VC         a previous voter on that post flips their vote
+      for (const ev of act.script || []) {
+        if (ev.kind === 'P') actions.push({ ...mkPost(ev.t, nPosts + nScriptPosts++), scripted: true });
+        else if (ev.kind === 'R') actions.push({ t: ev.t, kind: 'R', post: -2, cands: cands(this.voteSampler), bodyLen: 60, scripted: true });
+        else if (ev.kind === 'V') actions.push({ t: ev.t, kind: 'V', post: -2, cands: cands(this.voteSampler), val: 1, scripted: true });
+        else if (ev.kind === 'VC') actions.push({ t: ev.t, kind: 'VC', post: -2, cands: new Int32Array(0), scripted: true });
+        else this.sessionScript.push(ev);       // cold-login, logout, login, party
+      }
+
+      // Pre-existing content: published "before t=0" and already converged.
+      const ps = act.preseed || {};
+      for (let k = 0; k < (ps.posts || 0); k++) {
+        const p = mkPost(-1, -1);
+        p.author = p.cands[0];
+        this.preseed.push(p);
+        const nV = Math.min(this.nAdopters, poisson(rng, ps.votesPerPost || 0));
+        const seen = new Set([p.author]);
+        for (let i = 0; i < nV; i++) {
+          const v = this.adPlayer[this.voteSampler.pick(rng)];
+          if (seen.has(v)) continue;
+          seen.add(v);
+          this.preseed.push({ t: -1, kind: 'V', seedPost: p, author: v, val: rng() < 0.85 ? 1 : -1 });
+        }
+      }
+    } else {
+      const arng = substream(sc.seed, 'actions-apps');
+      const lo = act.activeWindow[0] * D, hi = act.activeWindow[1] * D;
+      const fixedAuthorsByGroup = new Map();
+      const pickCands = (pool, sampler) => {
+        const c = new Int32Array(8);
+        if (!pool.length) return c;
+        if (pool.length === this.nAdopters && sampler) {
+          for (let k = 0; k < 8; k++) c[k] = this.adPlayer[sampler.pick(arng)];
+        } else {
+          for (let k = 0; k < 8; k++) c[k] = pool[Math.floor(arng() * pool.length)];
+        }
+        return c;
+      };
+      for (const sp of this.appSpecs) {
+        const pool = this.installedByApp.get(sp.id);
+        if (!pool || !pool.length) continue;
+        let fixedAuthors = null;
+        if (sp.authors && sp.authors.count > 0) {
+          fixedAuthors = fixedAuthorsByGroup.get(sp.groupKey);
+          if (!fixedAuthors) {
+            fixedAuthors = [];
+            const avail = pool.slice();
+            for (let j = 0; j < sp.authors.count && avail.length; j++) {
+              const idx = Math.floor(arng() * avail.length);
+              fixedAuthors.push(avail.splice(idx, 1)[0]);
+            }
+            fixedAuthorsByGroup.set(sp.groupKey, fixedAuthors);
+          }
+        }
+        const appNPosts = typeof sp.posts === 'number'
+          ? sp.posts
+          : poisson(arng, (sp.postsPerAdopterHour != null ? sp.postsPerAdopterHour : act.postsPerAdopterHour) * pool.length * (hi - lo) / 3600);
+        const rPer = sp.repliesPerPost != null ? sp.repliesPerPost : act.repliesPerPost;
+        const vPer = sp.votesPerPost != null ? sp.votesPerPost : act.votesPerPost;
+        const bodyMean = sp.bodyLenMean != null ? sp.bodyLenMean : act.bodyLenMean;
+        const replyMean = sp.replyLenMean != null ? sp.replyLenMean : act.replyLenMean;
+        const scope = sp.scope || 'realm';
+        let firstPostIdx = -1, firstPostT = Infinity;
+        for (let k = 0; k < appNPosts; k++) {
+          const postIdx = nPosts++;
+          const t = lo + arng() * (hi - lo);
+          if (firstPostIdx < 0 || t < firstPostT) { firstPostIdx = postIdx; firstPostT = t; }
+          const postCands = fixedAuthors ? Int32Array.from({ length: 8 }, (_, j) => fixedAuthors[(k + j) % fixedAuthors.length]) : pickCands(pool, this.postSampler);
+          actions.push({
+            t, kind: 'P', post: postIdx, cands: postCands,
+            titleLen: Math.round(rangeVal(act.titleLen, arng)),
+            bodyLen: Math.max(8, Math.min(880, Math.round(lognormal(arng, bodyMean, act.bodyLenSigma)))),
+            app: sp.id, scope,
+          });
+          const pop = lognormal(arng, 1, act.popularitySigma);
+          const nR = poisson(arng, rPer * pop);
+          const nV = Math.min(pool.length, poisson(arng, vPer * pop));
+          for (let i = 0; i < nR; i++) {
+            const tt = t + 5 + expo(arng, act.replyTauSec);
+            if (tt < D - 1) actions.push({ t: tt, kind: 'R', post: postIdx, cands: pickCands(pool, this.voteSampler), bodyLen: Math.max(4, Math.min(480, Math.round(lognormal(arng, replyMean, 0.8)))), app: sp.id, scope });
+          }
+          for (let i = 0; i < nV; i++) {
+            const tt = t + 3 + expo(arng, act.voteTauSec);
+            if (tt < D - 1) actions.push({ t: tt, kind: 'V', post: postIdx, cands: pickCands(pool, this.voteSampler), val: arng() < 0.85 ? 1 : -1, app: sp.id, scope });
+          }
+        }
+        if (sp.buggyVoters && sp.buggyVoters.count > 0 && firstPostIdx >= 0) {
+          const iv = sp.buggyVoters.intervalSec || 2;
+          const startAt = Math.max(sp.buggyVoters.startSec || 20, firstPostT + 15);
+          for (let b = 0; b < sp.buggyVoters.count; b++) {
+            const actor = pool[Math.floor(arng() * pool.length)];
+            let step = 0;
+            for (let tt = startAt; tt < D - 5; tt += iv) {
+              actions.push({
+                t: tt, kind: 'V', post: firstPostIdx, actor,
+                cands: new Int32Array(0),
+                val: (step % 2 === 0 ? 1 : -1),
+                change: step > 0,
+                app: sp.id, scope,
+              });
+              step++;
+            }
+          }
+        }
+        if (sp.preseed && sp.preseed.posts > 0) {
+          const prng = substream(sc.seed, `actions-apps-preseed-${sp.id}`);
+          const ps = sp.preseed;
+          const psRPer = ps.repliesPerPost || 0;
+          const psVPer = ps.votesPerPost || 0;
+          const psCands = () => {
+            const c = new Int32Array(8);
+            for (let j = 0; j < 8; j++) c[j] = pool[Math.floor(prng() * pool.length)];
+            return c;
+          };
+          for (let k = 0; k < ps.posts; k++) {
+            const pc = psCands();
+            const p = {
+              t: -1, kind: 'P', post: -1, cands: pc, author: pc[0],
+              titleLen: Math.round(rangeVal(act.titleLen, prng)),
+              bodyLen: Math.max(8, Math.min(880, Math.round(lognormal(prng, bodyMean, act.bodyLenSigma)))),
+              app: sp.id, scope,
+            };
+            this.preseed.push(p);
+            const nR = poisson(prng, psRPer);
+            for (let i = 0; i < nR; i++) {
+              const rc = psCands();
+              this.preseed.push({
+                t: -1, kind: 'R', seedPost: p, cands: rc, author: rc[0],
+                bodyLen: Math.max(4, Math.min(480, Math.round(lognormal(prng, replyMean, 0.8)))),
+                app: sp.id, scope,
+              });
+            }
+            const nV = Math.min(pool.length, poisson(prng, psVPer));
+            const seen = new Set([p.author]);
+            for (let i = 0; i < nV; i++) {
+              const v = pool[Math.floor(prng() * pool.length)];
+              if (seen.has(v)) continue;
+              seen.add(v);
+              this.preseed.push({ t: -1, kind: 'V', seedPost: p, author: v, val: prng() < 0.85 ? 1 : -1, app: sp.id, scope });
+            }
+          }
+        }
+      }
     }
+
+    if (sc.versionMix && Array.isArray(sc.versionMix.cohorts)) {
+      const extCoh = sc.versionMix.cohorts.find(c => c.emitExt && c.extPostShare > 0);
+      if (extCoh) {
+        const erng = substream(sc.seed, 'actions-ext');
+        for (const a of actions) {
+          if (a.kind === 'P') a.ext = erng() < extCoh.extPostShare;
+        }
+      }
+    }
+
     actions.sort((a, b) => a.t - b.t);
     this.actions = actions;
     this.nPosts = nPosts + nScriptPosts;
@@ -330,24 +549,8 @@ class World {
     this.voters = new Map();
     this.scriptLog = [];
     this.postItem = new Int32Array(this.nPosts).fill(-1);   // post index -> engine item index
+    this.postAuthor = new Int32Array(this.nPosts).fill(-1); // post index -> author player index
     this.voted = new Set();
-
-    // Pre-existing content: published "before t=0" and already converged.
-    const ps = act.preseed || {};
-    this.preseed = [];
-    for (let k = 0; k < (ps.posts || 0); k++) {
-      const p = mkPost(-1, -1);
-      p.author = p.cands[0];
-      this.preseed.push(p);
-      const nV = Math.min(this.nAdopters, poisson(rng, ps.votesPerPost || 0));
-      const seen = new Set([p.author]);
-      for (let i = 0; i < nV; i++) {
-        const v = this.adPlayer[this.voteSampler.pick(rng)];
-        if (seen.has(v)) continue;
-        seen.add(v);
-        this.preseed.push({ t: -1, kind: 'V', seedPost: p, author: v, val: rng() < 0.85 ? 1 : -1 });
-      }
-    }
   }
 
   // ---------------------------------------------------------------- dynamics
@@ -367,7 +570,7 @@ class World {
     // seeded post to the next candidate author and drop their seeded votes.
     this.preseed = this.preseed.filter((p) => {
       if (!this.cold[p.author]) return true;
-      if (p.kind !== 'P') return false;
+      if (p.kind !== 'P' && !(p.kind === 'R' && p.cands)) return false;
       const alt = Array.from(p.cands).find(c => !this.cold[c]);
       if (alt === undefined) return false;
       p.author = alt;
@@ -665,14 +868,68 @@ class World {
       this.stats.actionsDone++;
       return;
     }
+    if (a.actor != null) {
+      const i = a.actor;
+      if (!this.online[i] || this.afk[i] || this.combat[i] || (a.kind !== 'P' && !h.has(i, target))) {
+        this.stats.actionsSkipped++;
+        return;
+      }
+      if (a.kind === 'V' && !a.change) {
+        const key = i * 1048576 + post;
+        if (this.voted.has(key)) { this.stats.actionsSkipped++; return; }
+        this.voted.add(key);
+      }
+      const item = h.publish(a, i, target, t);
+      if (item >= 0) {
+        if (a.kind === 'P') { this.postItem[post] = item; this.postAuthor[post] = i; this.lastPost = post; }
+        if (a.kind === 'V' && !a.change) { if (!this.voters.has(post)) this.voters.set(post, []); this.voters.get(post).push(i); }
+        this.stats.actionsDone++;
+        return;
+      }
+      this.stats.actionsSkipped++;
+      return;
+    }
     let cands = a.cands;
     if (a.scripted) {
       // Scripted events must happen: fall back to any eligible online adopter.
       cands = Array.from(a.cands).concat(this.onlineAd);
     }
+    if (a.kind !== 'P' && a.scope === 'group' && post >= 0) {
+      const pa = this.postAuthor[post];
+      const pg = pa >= 0 ? this.groupOf[pa] : -1;
+      const grp = pg >= 0 ? this.groups.get(pg) : null;
+      if (grp && grp.onAd.length) {
+        const mates = [], rest = [], seenM = new Set();
+        for (let k = 0; k < cands.length; k++) {
+          const i = cands[k];
+          if (this.groupOf[i] === pg) { if (!seenM.has(i)) { mates.push(i); seenM.add(i); } }
+          else rest.push(i);
+        }
+        const off = (cands[0] || 0) % grp.onAd.length;
+        for (let k = 0; k < grp.onAd.length; k++) {
+          const i = grp.onAd[(off + k) % grp.onAd.length];
+          if (!seenM.has(i)) { mates.push(i); seenM.add(i); }
+        }
+        cands = mates.concat(rest);
+      }
+    }
+    if (a.ext && this.versionCohort) {
+      const extFirst = [], rest = [];
+      for (let k = 0; k < cands.length; k++) {
+        const i = cands[k];
+        if (this.versionCohort[this.slot[i]] && this.versionCohort[this.slot[i]].emitExt) extFirst.push(i);
+        else rest.push(i);
+      }
+      for (let k = 0; k < this.onlineAd.length && extFirst.length < 4; k++) {
+        const i = this.onlineAd[k];
+        if (this.versionCohort[this.slot[i]] && this.versionCohort[this.slot[i]].emitExt) extFirst.push(i);
+      }
+      cands = extFirst.concat(rest);
+    }
     for (let k = 0; k < cands.length; k++) {
       const i = cands[k];
       if (!this.online[i] || this.afk[i] || this.combat[i]) continue;
+      if (this.installedApps && a.app && !this.installedApps[this.slot[i]].has(a.app)) continue;
       if (a.kind !== 'P') {
         if (!h.has(i, target)) continue;
         if (a.kind === 'V') {
@@ -683,7 +940,7 @@ class World {
       }
       const item = h.publish(a, i, target, t);
       if (item >= 0) {
-        if (a.kind === 'P') { this.postItem[post] = item; this.lastPost = post; }
+        if (a.kind === 'P') { this.postItem[post] = item; this.postAuthor[post] = i; this.lastPost = post; }
         if (a.kind === 'V') { if (!this.voters.has(post)) this.voters.set(post, []); this.voters.get(post).push(i); }
         if (a.scripted) this.scriptLog.push({ t, kind: a.kind });
         this.stats.actionsDone++;

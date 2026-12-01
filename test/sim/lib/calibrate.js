@@ -93,7 +93,10 @@ function linfit(pairs) {
 function fitSizes(luaRes) {
   const s = luaRes.summary, w = luaRes.world, eng = luaRes.engine;
   let nl = 0;
-  for (let k = 0; k < w.nAdopters; k++) nl += eng.fullName(w.adPlayer[k]).length;
+  for (let k = 0; k < w.nAdopters; k++) {
+    const p = w.adPlayer[k];
+    nl += (typeof eng.fullName === 'function' ? eng.fullName(p) : `P${p} Realm${w.realm[p]}`).length;
+  }
   nl /= w.nAdopters;
   const ft = s.server.byFrameType;
   const sizes = { ...DEFAULT_CAL };

@@ -489,7 +489,7 @@ end
 local function parsePayload(kind, bodyWire)
     if type(bodyWire) ~= "string" then return nil end
     if kind == "P" then
-        local rawApp, rawBoard, tPack, bPack, tags = string.match(bodyWire, "^([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)$")
+        local rawApp, rawBoard, tPack, bPack, tags = string.match(bodyWire, "^([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)")
         if not rawApp then return nil end
         local app = validateApp(rawApp)
         if not app then return nil end
@@ -504,7 +504,7 @@ local function parsePayload(kind, bodyWire)
         end
         return { app = app, board = board, title = title, body = body, tags = tagList }
     elseif kind == "R" then
-        local rawApp, root, parent, bPack = string.match(bodyWire, "^([^\t]+)\t([^\t]+)\t([^\t]+)\t(.*)$")
+        local rawApp, root, parent, bPack = string.match(bodyWire, "^([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]*)")
         if not rawApp then return nil end
         local app = validateApp(rawApp)
         if not app or not isValidId(root) or not isValidId(parent) then return nil end
@@ -512,14 +512,16 @@ local function parsePayload(kind, bodyWire)
         if body == "" then return nil end
         return { app = app, root = root, parent = parent, body = body }
     elseif kind == "V" then
-        local target, vStr = string.match(bodyWire, "^([%w_%-]+)\t([%+%-]?%d)$")
+        local target, vStr, rest = string.match(bodyWire, "^([%w_%-]+)\t([%+%-]?%d)(.*)$")
+        if not target or (rest ~= "" and sub(rest, 1, 1) ~= "\t") then return nil end
         local val = tonumber(vStr)
-        if not target or #target > MAX_ID_LEN or (val ~= -1 and val ~= 0 and val ~= 1) then return nil end
+        if #target > MAX_ID_LEN or (val ~= -1 and val ~= 0 and val ~= 1) then return nil end
         if val == 0 then val = 0 end
         return { target = target, val = val }
     elseif kind == "D" then
-        local target = string.match(bodyWire, "^([%w_%-]+)$")
-        if not target or #target > MAX_ID_LEN then return nil end
+        local target, rest = string.match(bodyWire, "^([%w_%-]+)(.*)$")
+        if not target or (rest ~= "" and sub(rest, 1, 1) ~= "\t") then return nil end
+        if #target > MAX_ID_LEN then return nil end
         return { target = target }
     end
     return nil
@@ -599,6 +601,16 @@ local function markVoteAttached(vEnv)
     idx.unattachedVoteCount[ak] = c > 0 and c or nil
 end
 
+local function voteBeats(newEnv, oldEnv)
+    if not oldEnv then return true end
+    local nTs = floor(A.Num(newEnv.ts) or 0)
+    local oTs = floor(A.Num(oldEnv.ts) or 0)
+    if nTs ~= oTs then return nTs > oTs end
+    local nWire, oWire = newEnv.wire or "", oldEnv.wire or ""
+    if nWire ~= oWire then return nWire > oWire end
+    return (newEnv.sig or "") > (oldEnv.sig or "")
+end
+
 local function indexAdd(e)
     idx.byId[e.id] = e
     digestAdd(e)
@@ -632,7 +644,7 @@ local function indexAdd(e)
         local vt = idx.votesByTarget[d.target]
         if not vt then vt = {}; idx.votesByTarget[d.target] = vt end
         local prev = vt[ak]
-        if not prev or e.ts >= prev.ts then vt[ak] = e end
+        if not prev or voteBeats(e, prev) then vt[ak] = e end
         local tgt = idx.byId[d.target]
         if not tgt or (tgt.kind ~= "P" and tgt.kind ~= "R") then
             markVoteUnattached(e)
@@ -770,13 +782,20 @@ function S.GetScore(targetId)
 end
 
 local function envApp(e, rdb)
+    if type(e) ~= "table" then return "__unscoped__" end
     local d = e.data
+    if not d and type(e.wire) == "string" then
+        d = parsePayload(e.kind, e.wire)
+    end
     if e.kind == "P" or e.kind == "R" then
         return (d and d.app) or "__unscoped__"
     end
-    local tgt = d and d.target and rdb.envs[d.target]
+    if not d or not d.target then return "__unscoped__" end
+    if not rdb and isReady() then rdb = A.RealmDB() end
+    local tgt = rdb and rdb.envs and rdb.envs[d.target]
     return (tgt and tgt.data and tgt.data.app) or "__unscoped__"
 end
+S.EnvApp = envApp
 
 local function retentionPriority(e, now)
     if S.IsMuted(e.author, e.kid) then return -1e12 + (e.ts or 0) end
@@ -791,16 +810,27 @@ function S.GarbageCollect()
     local rdb = A.RealmDB()
     local now = A.Now()
     local live = {}
-    for id, e in pairs(rdb.envs) do
+    local expired = {}
+    local maxTsEvicted = false
+    local function evictOne(e)
+        if (e.ts or 0) >= idx.maxTs then maxTsEvicted = true end
+        rdb.envs[e.id] = nil
+        indexRemove(e)
+        S.stats.evicted = S.stats.evicted + 1
+    end
+    for _, e in pairs(rdb.envs) do
         if now - (e.ts or 0) > S.TTL_SECONDS then
-            rdb.envs[id] = nil
-            S.stats.evicted = S.stats.evicted + 1
+            expired[#expired + 1] = e
         else
             live[#live + 1] = e
         end
     end
+    for i = 1, #expired do
+        evictOne(expired[i])
+    end
     if #live > S.MAX_ENVS then
-        local needDrop = #live - S.MAX_ENVS
+        local gcTarget = max(0, floor(S.MAX_ENVS * 0.95))
+        local needDrop = #live - gcTarget
         local prio = {}
         local appOf = {}
         local muted, unverified, direct = {}, {}, {}
@@ -825,8 +855,7 @@ function S.GarbageCollect()
             sort(muted, cmpPrioAsc)
             local n = min(needDrop, #muted)
             for i = 1, n do
-                rdb.envs[muted[i].id] = nil
-                S.stats.evicted = S.stats.evicted + 1
+                evictOne(muted[i])
             end
             needDrop = needDrop - n
         end
@@ -916,16 +945,14 @@ function S.GarbageCollect()
                 local g = groups[app]
                 local toDrop = #g - keep[app]
                 for j = 1, toDrop do
-                    rdb.envs[g[j].id] = nil
-                    S.stats.evicted = S.stats.evicted + 1
+                    evictOne(g[j])
                 end
             end
         end
         if needDrop > 0 then
             if #unverified <= needDrop then
                 for i = 1, #unverified do
-                    rdb.envs[unverified[i].id] = nil
-                    S.stats.evicted = S.stats.evicted + 1
+                    evictOne(unverified[i])
                 end
                 needDrop = needDrop - #unverified
                 if needDrop > 0 then
@@ -941,7 +968,13 @@ function S.GarbageCollect()
             end
         end
     end
-    S.RebuildIndex()
+    if maxTsEvicted then
+        local newMax = 0
+        for _, e in pairs(rdb.envs) do
+            if (e.ts or 0) > newMax then newMax = e.ts or 0 end
+        end
+        idx.maxTs = newMax
+    end
 end
 
 -------------------------------------------------------------------------------
@@ -997,11 +1030,15 @@ function S.IngestEnvelope(env, directSender)
     local ak = author .. ":" .. kid
     local existing = rdb.envs[expectedId]
     if existing then
-        if kind == "V" and ts > existing.ts then
+        if kind == "V" and voteBeats(env, existing) then
             -- Fall through to full verification before replacing
         else
             S.stats.duplicate = S.stats.duplicate + 1
-            if kind == "V" and ts < existing.ts then rejectRemember(rejKey) end
+            if kind == "V" and ts < existing.ts then
+                local tabs = 0
+                for _ in gmatch(wire, "\t") do tabs = tabs + 1 end
+                if tabs <= 1 then rejectRemember(rejKey) end
+            end
             return false, "duplicate"
         end
     elseif (kind == "P" or kind == "R") and idx.tombstones[expectedId] and idx.tombstones[expectedId][ak] then
@@ -1037,8 +1074,12 @@ function S.IngestEnvelope(env, directSender)
     local parsed = parsePayload(kind, wire)
     if not parsed then
         S.stats.rejectedSchema = S.stats.rejectedSchema + 1
-        -- (not for votes: their id covers the target only, so a forged body must not shadow the real vote)
-        if kind ~= "V" then rejectRemember(rejKey) end
+        -- (not for votes: their id covers the target only, so a forged body must not shadow the real vote;
+        --  and never negative-cache items carrying C1 trailing extension fields)
+        local baseTabs = (kind == "P" and 4) or (kind == "R" and 3) or (kind == "V" and 1) or 0
+        local tabs = 0
+        for _ in gmatch(wire, "\t") do tabs = tabs + 1 end
+        if kind ~= "V" and tabs <= baseTabs then rejectRemember(rejKey) end
         return false, "malformed payload"
     end
 

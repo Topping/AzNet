@@ -40,7 +40,7 @@ const PRI_HIGH = 0, PRI_NORMAL = 1, PRI_LOW = 2;
 const popcnt = (x) => { x -= (x >>> 1) & 0x55555555; x = (x & 0x33333333) + ((x >>> 2) & 0x33333333); return (Math.imul((x + (x >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24); };
 
 const DEFAULT_CAL = {
-  B: 71, S: 194, W: 12, K_base: 95, V_base: 81,
+  B: 76, S: 194, W: 12, K_base: 95, V_base: 81,
   P_base: 84, P_ratio: 0.93, R_base: 109, R_ratio: 0.93,
   chunkHeader: 10,
 };
@@ -120,6 +120,8 @@ class AbstractEngine {
     this.RATE = P.rateBytesPerSec != null ? P.rateBytesPerSec : 140;
     this.BURST = P.burstBytes != null ? P.burstBytes : 600;
     this.MSG_OVERHEAD = 40; this.MSG_BURST = 3; this.MSG_PER_SEC = 0.19; this.WH_TARGETS = 5;
+    this.BNET_MSG_BURST = 5; this.BNET_MSG_PER_SEC = 0.50;
+    this.INTERACTIVE_BURST = 3; this.INTERACTIVE_PER_SEC = 1 / 30;
     this.LOW_TTL_UNICAST = 90; this.LOW_TTL_BCAST = 60;   // Wire.LOW_TTL_*
     this.PACK = P.pack != null ? !!P.pack : true;           // Wire.PACK
     this.RELAY_MAX_AGE = 480;                                // Sync.GUILD_RELAY_MAX_AGE
@@ -138,6 +140,7 @@ class AbstractEngine {
     this.lastDirtySent = f64(-999);
     this.tokens = f64(this.BURST); this.tokLast = f64(NaN);
     this.tokBc = f64(this.MSG_BURST); this.tokWh = f64(this.MSG_BURST);
+    this.tokBn = f64(this.BNET_MSG_BURST);
     this.whTargets = new Array(n).fill(null);   // slot -> flat [peer0, at0, peer1, at1, ...] (rolling 60 s)
     this.whMinAt = f64(Infinity);
     this.minLowExp = f64(Infinity);
@@ -164,6 +167,8 @@ class AbstractEngine {
     this.ovCursor = new Int32Array(n);
     this.unpSent = new Int32Array(n);
     this.q = new Array(n).fill(null);
+    this.intBuckets = new Array(n).fill(null);
+    this.itemFrom = new Array(n).fill(null);
     this.qk = new Array(n).fill(null); this.qk2 = new Array(n).fill(null);
     this.qn = new Int32Array(n);
     this.isActive = new Uint8Array(n); this.active = [];
@@ -193,17 +198,37 @@ class AbstractEngine {
     this.frn = new Array(n).fill(null);    // slot -> Map peer -> toldAt: Battle.net friends known to be on another scope
     this.itemLen = [];              // wire payload length of envelope items
     this.itemRoot = [];             // for replies: root post item
+    this.itemApp = [];              // app slug for P/R
+    this.itemScope = [];            // 'realm' | 'guild' | 'group'
+    this.itemExt = [];              // 1 if extended-field item (versionMix)
+    this.itemVal = [];              // vote value (+1/-1)
+    this.itemTarget = [];           // target post item for V
+    this.hasGroupScoped = false;
+    this.hasGuildScoped = false;
+    this.hasMixed = !!(sc.versionMix && this.world.versionCohort);
+    this.relayInstallersOnly = sc.relayPolicy === 'installers' && !!this.world.installedApps;
     this.authorItems = new Map();   // author player -> item indexes (Store's per-author quota)
     this.authorAll = new Map();     // author player -> every item it signed (Bloom author lookups)
+    this.authorVotes = new Map();   // author player -> vote item indexes
+    this.targetVotes = new Map();   // target item -> vote item indexes
+    this._gcDirStamp = new Int32Array(world.N);
+    this._gcDirVal = new Uint8Array(world.N);
+    this._gcStamp = 0;
+    this._gcAppIdMap = new Map([['__unscoped__', 0]]);
+    this._gcAppStats = [{ uCnt: 0, uMinP: Infinity, uMinId: -1, dCnt: 0, dMinP: Infinity, dMinId: -1 }];
+    this.MAX_ENVS = P.maxEnvs != null ? P.maxEnvs : 1500;
+    this.GC_TARGET = P.gcTarget != null ? P.gcTarget : Math.floor(this.MAX_ENVS * 0.95);
+    this.TTL_SECONDS = P.ttlSeconds != null ? P.ttlSeconds : 14 * 86400;
     this.QUOTA_UNVERIFIED = 20; this.QUOTA_VERIFIED = 80;
+    this.QUOTA_UNVERIFIED_GLOBAL = 60; this.QUOTA_VERIFIED_GLOBAL = 240;
+    this.QUOTA_UNATTACHED_V_UNVERIFIED = 20; this.QUOTA_UNATTACHED_V_VERIFIED = 40;
     this.guildStat = new Array(world.guilds.length).fill(null);
     this.ticksEvery = Math.max(1, Math.round(2.0 / sc.step));
     this.buckets = Array.from({ length: this.ticksEvery }, () => []);
     this.bucketOf = new Int32Array(n).fill(-1); this.bucketPos = new Int32Array(n);
     this.stepIdx = 0;
     this.st = { framesSent: 0, suppressedEcho: 0, accepted: 0, duplicate: 0, rejectedCached: 0, pendingCert: 0, sSent: 0, sSkippedCooldown: 0, sSkippedStale: 0, sFollowUpTried: 0, sFollowUpSent: 0, sDeferredTried: 0, sDeferredSent: 0, sShardWalkTried: 0, sShardWalkSent: 0, sServingRefused: 0, catchUps: 0, servingChosen: 0, beaconReplies: 0, guildRelayed: 0, guildRelayCancelled: 0, bloomFalsePositives: 0, dropped: 0, throttled: 0,
-      unreachableDropped: 0, expired: 0, superseded: 0, packed: 0, sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sResponseSent: 0, sQueuedQG: 0, sQueuedQU: 0, sQueuedAG: 0, sQueuedAU: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0 };
-    this.warnedCap = false;
+      unreachableDropped: 0, expired: 0, superseded: 0, packed: 0, sBeaconTried: 0, sBeaconSent: 0, sSlotTried: 0, sSlotSent: 0, sResponseSent: 0, sQueuedQG: 0, sQueuedQU: 0, sQueuedAG: 0, sQueuedAU: 0, sAnswered: 0, sAnswerEnvs: 0, sAnswerCerts: 0, rejectedQuota: 0, evicted: 0, rejectedSkew: 0, rejectedSchema: 0 };
   }
 
   _rnd(s) {
@@ -322,9 +347,117 @@ class AbstractEngine {
   }
 
   // ------------------------------------------------------------------- wire
+  _baseQuantum(chatType) {
+    const msgRate = chatType === CH.BNET ? this.BNET_MSG_PER_SEC : this.MSG_PER_SEC;
+    return Math.max((250 + this.MSG_OVERHEAD) / this.RATE, 1 / msgRate);
+  }
+  _frameCost(bytesCharged, chatType, msgShare = 1) {
+    const msgRate = chatType === CH.BNET ? this.BNET_MSG_PER_SEC : this.MSG_PER_SEC;
+    return Math.max(bytesCharged / this.RATE, msgShare / msgRate);
+  }
+  _consumeInteractive(s, appSlug, now) {
+    let ib = this.intBuckets[s];
+    if (!ib) ib = this.intBuckets[s] = new Map();
+    let rec = ib.get(appSlug);
+    if (!rec) {
+      rec = { tokens: this.INTERACTIVE_BURST, lastAt: now };
+      ib.set(appSlug, rec);
+    } else {
+      const dt = Math.max(0, now - rec.lastAt);
+      rec.lastAt = now;
+      rec.tokens = Math.min(this.INTERACTIVE_BURST, rec.tokens + dt * this.INTERACTIVE_PER_SEC);
+    }
+    if (rec.tokens >= 1) { rec.tokens -= 1; return true; }
+    return false;
+  }
+  _noteItemFrom(s, item, from) {
+    let fm = this.itemFrom[s];
+    if (!fm) fm = this.itemFrom[s] = new Map();
+    if (!fm.has(item) && fm.size >= 2000) {
+      const firstK = fm.keys().next().value;
+      fm.delete(firstK);
+    }
+    fm.set(item, from);
+  }
+  _removeOrderItem(arr, cur, key) {
+    const idx = arr.indexOf(key);
+    if (idx < 0) return cur;
+    arr.splice(idx, 1);
+    if (arr.length === 0) return 0;
+    if (idx < cur) return cur - 1;
+    if (cur >= arr.length) return 0;
+    return cur;
+  }
+  _drrRemove(s, Q, x, knownIdx = -1) {
+    const arr = x._arr;
+    if (arr) {
+      if (knownIdx >= 0 && arr[knownIdx] === x) arr.splice(knownIdx, 1);
+      else { const k = arr.indexOf(x); if (k >= 0) arr.splice(k, 1); }
+    }
+    this.qn[s]--;
+    this._qDel(s, x);
+    this._unkey(s, x);
+    if (x._lane === 1) {
+      const ch = x._child;
+      if (ch) {
+        ch.count--;
+        if (!x._isInt) {
+          const sl = x._sl, fr = x._fr;
+          if (fr && fr.items.length === 0 && sl) {
+            sl.byFrom.delete(fr.key);
+            sl.fromCursor = this._removeOrderItem(sl.fromOrder, sl.fromCursor, fr.key);
+          }
+          if (sl) {
+            sl.count--;
+            if (sl.count === 0) {
+              ch.slugs.delete(sl.key);
+              ch.slugCursor = this._removeOrderItem(ch.slugOrder, ch.slugCursor, sl.key);
+            }
+          }
+        }
+        if (ch.count === 0) {
+          Q.apps.delete(ch.key);
+          Q.appCursor = this._removeOrderItem(Q.appOrder, Q.appCursor, ch.key);
+        }
+      }
+    }
+  }
+  _visitDrrArrays(Q, fn, includeCtlHigh = true) {
+    for (let p = includeCtlHigh ? PRI_HIGH : PRI_NORMAL; p <= PRI_LOW; p++) fn(Q.ctl[p]);
+    for (let i = 0; i < Q.appOrder.length; i++) {
+      const ch = Q.apps.get(Q.appOrder[i]);
+      if (!ch) continue;
+      fn(ch.intQ);
+      for (let j = 0; j < ch.slugOrder.length; j++) {
+        const sl = ch.slugs.get(ch.slugOrder[j]);
+        if (!sl) continue;
+        for (let k = 0; k < sl.fromOrder.length; k++) {
+          const fr = sl.byFrom.get(sl.fromOrder[k]);
+          if (fr) fn(fr.items);
+        }
+      }
+    }
+  }
+
   _enqueue(s, pri, e) {
     let Q = this.q[s];
-    if (!Q) Q = this.q[s] = [[], [], []];
+    if (!Q) {
+      Q = this.q[s] = {
+        ctl: [[], [], []],
+        ctlBucket: {
+          lastAt: NaN,
+          bytes: Math.min(this.BURST, Math.max(250 + this.MSG_OVERHEAD, 0.70 * this.BURST)),
+          bcast: Math.max(1, 0.70 * this.MSG_BURST),
+          whisper: Math.max(1, 0.70 * this.MSG_BURST),
+          bnet: Math.max(1, 0.70 * this.BNET_MSG_BURST),
+        },
+        ctlFloor: { lastAt: NaN, bytes: 0, bcast: 0, whisper: 0, bnet: 0, starving: false },
+        apps: new Map(),
+        appOrder: [],
+        appCursor: 0,
+        seq: 0,
+      };
+    }
     if (e.kT) {
       // Dedup-key index (Wire's queuedByKey) plus a per-(key, channel) count for echo cancellation.
       let ks = this.qk[s];
@@ -340,7 +473,44 @@ class AbstractEngine {
     e.nf = e.len <= limit ? 1 : Math.ceil(e.len / 215);
     e.sent = 0;
     e.at = this._now;                    // Wire entry.at (phase 3: LOW entries expire)
-    Q[pri].push(e);
+    e.pri = pri;
+    e._seq = ++Q.seq;
+    if (e.item == null || e.item < 0) {
+      e._lane = 0;
+      e._arr = Q.ctl[pri];
+      Q.ctl[pri].push(e);
+    } else {
+      const p = this.world.adPlayer[s];
+      const appSlug = this._envApp(s, p, e.item);
+      const isInstalled = appSlug !== '__unscoped__' && (!this.world.installedApps || this.world.installedApps[s].has(appSlug));
+      const childKey = isInstalled ? appSlug : '__foreign__';
+      const fromKey = ((e.c === CH.WHISPER || e.c === CH.BNET) && e.serve) ? -1 : (e.from != null ? e.from : -1);
+      let ch = Q.apps.get(childKey);
+      if (!ch) {
+        ch = { key: childKey, weight: isInstalled ? 2 : 1, deficit: 0, isForeign: !isInstalled, intQ: [], slugs: new Map(), slugOrder: [], slugCursor: 0, count: 0 };
+        Q.apps.set(childKey, ch);
+        Q.appOrder.push(childKey);
+      }
+      const useInt = isInstalled && !!e.intCand && this._consumeInteractive(s, appSlug, this._now);
+      e._lane = 1;
+      e._child = ch;
+      e._isInt = useInt;
+      ch.count++;
+      if (useInt) {
+        e._arr = ch.intQ;
+        ch.intQ.push(e);
+      } else {
+        let sl = ch.slugs.get(appSlug);
+        if (!sl) { sl = { key: appSlug, byFrom: new Map(), fromOrder: [], fromCursor: 0, count: 0 }; ch.slugs.set(appSlug, sl); ch.slugOrder.push(appSlug); }
+        let fr = sl.byFrom.get(fromKey);
+        if (!fr) { fr = { key: fromKey, items: [], deficit: 0 }; sl.byFrom.set(fromKey, fr); sl.fromOrder.push(fromKey); }
+        sl.count++;
+        e._sl = sl;
+        e._fr = fr;
+        e._arr = fr.items;
+        fr.items.push(e);
+      }
+    }
     this.qn[s]++;
     this._qAdd(s, pri, e);
     if (!this.isActive[s]) { this.isActive[s] = 1; this.active.push(s); }
@@ -365,21 +535,28 @@ class AbstractEngine {
     if (!Q || !this.qn[s]) return;
     const k2 = this.qk2[s];
     if (!k2 || !k2.has((kR * 16 + kT) * 8 + chan)) return;
-    for (let p = PRI_NORMAL; p <= PRI_LOW; p++) {
-      const q = Q[p];
-      for (let k = q.length - 1; k >= 0; k--) {
-        const x = q[k];
-        if (x.kT === kT && x.kR === kR && x.sent === 0 && x.c === chan) { q.splice(k, 1); this.qn[s]--; this._qDel(s, x); this._unkey(s, x); this.st.suppressedEcho++; }
+    const hits = [];
+    this._visitDrrArrays(Q, (arr) => {
+      for (let k = 0; k < arr.length; k++) {
+        const x = arr[k];
+        if (x.kT === kT && x.kR === kR && x.sent === 0 && x.c === chan) hits.push(x);
       }
+    }, true);
+    for (let k = 0; k < hits.length; k++) {
+      this._drrRemove(s, Q, hits[k]);
+      this.st.suppressedEcho++;
     }
   }
 
   _beacon(s) {
     const off = s * 8;
+    const coh = this.hasMixed ? this.world.versionCohort[s] : null;
+    const extBeacon = !!(coh && coh.extBeacon);
     return {
-      tag: TAG.B, len: this.cal.B + (this.envCount[s] > 9 ? (this.envCount[s] > 99 ? 2 : 1) : 0),
+      tag: TAG.B, len: this.cal.B + (this.envCount[s] > 9 ? (this.envCount[s] > 99 ? 2 : 1) : 0) + (extBeacon ? 3 : 0),
       d1: this.h1[s], d2: this.h2[s], cnt: this.envCount[s],
       bSum: this.bSum.slice(off, off + 8), bCnt: this.bCnt.slice(off, off + 8),
+      extBeacon,
     };
   }
 
@@ -389,15 +566,205 @@ class AbstractEngine {
     return this._enqueue(s, pri, e);
   }
 
+  _pickBestInArr(s, arr, inst, now) {
+    const lim = Math.min(arr.length, 128);
+    let fbK = -1;
+    for (let k = 0; k < lim; k++) {
+      const x = arr[k];
+      if (this._msgOk(s, x, inst)) {
+        if (x.sent > 0) return k;
+        if (x.c !== CH.WHISPER && x.c !== CH.BNET) {
+          if (!(inst && fbK >= 0 && arr[fbK].c === CH.WHISPER && now - arr[fbK].at >= 15)) return k;
+        } else if (fbK < 0) fbK = k;
+      }
+    }
+    return fbK;
+  }
+
+  _ctlBudgetOk(cb, x, bytesCharged, inst) {
+    if (cb.bytes < bytesCharged) return false;
+    if (x.c === CH.BNET) return cb.bnet >= 1;
+    if (x.c === CH.WHISPER) return cb.whisper >= 1 && (!inst || cb.bcast >= 1);
+    return cb.bcast >= 1;
+  }
+
+  _ctlWithinCap(Q, x, bytesCharged, inst) {
+    return this._ctlBudgetOk(Q.ctlBucket, x, bytesCharged, inst);
+  }
+
+  _ctlFloorOk(Q, x, bytesCharged, inst) {
+    return this._ctlBudgetOk(Q.ctlFloor, x, bytesCharged, inst);
+  }
+
+  _spendCtlBudget(Q, x, bytesCharged, inst, msgShare = 1) {
+    const cb = Q.ctlBucket, cf = Q.ctlFloor;
+    cb.bytes = Math.max(0, cb.bytes - bytesCharged);
+    cf.bytes = Math.max(0, cf.bytes - bytesCharged);
+    if (x.c === CH.BNET) {
+      cb.bnet = Math.max(0, cb.bnet - msgShare);
+      cf.bnet = Math.max(0, cf.bnet - msgShare);
+    } else if (x.c === CH.WHISPER) {
+      cb.whisper = Math.max(0, cb.whisper - msgShare);
+      cf.whisper = Math.max(0, cf.whisper - msgShare);
+      if (inst) {
+        cb.bcast = Math.max(0, cb.bcast - msgShare);
+        cf.bcast = Math.max(0, cf.bcast - msgShare);
+      }
+    } else {
+      cb.bcast = Math.max(0, cb.bcast - msgShare);
+      cf.bcast = Math.max(0, cf.bcast - msgShare);
+    }
+  }
+
+  _hasEligibleApp(s, Q, inst) {
+    let intPri = 99, intSeq = Infinity;
+    for (let i = 0; i < Q.appOrder.length; i++) {
+      const ch = Q.apps.get(Q.appOrder[i]);
+      if (!ch || ch.isForeign || ch.intQ.length === 0) continue;
+      for (let m = 0; m < Math.min(ch.intQ.length, 128); m++) {
+        const it = ch.intQ[m];
+        if (this._msgOk(s, it, inst) && (it.pri < intPri || (it.pri === intPri && it._seq < intSeq))) {
+          intPri = it.pri;
+          intSeq = it._seq;
+        }
+      }
+    }
+    if (intSeq < Infinity) return { work: true, isInt: true, pri: intPri, seq: intSeq };
+    let bestPri = 99, bestSeq = Infinity;
+    for (let i = 0; i < Q.appOrder.length; i++) {
+      const ch = Q.apps.get(Q.appOrder[i]);
+      if (!ch) continue;
+      for (let j = 0; j < ch.slugOrder.length; j++) {
+        const sl = ch.slugs.get(ch.slugOrder[j]);
+        if (!sl) continue;
+        for (let k = 0; k < sl.fromOrder.length; k++) {
+          const fr = sl.byFrom.get(sl.fromOrder[k]);
+          if (fr) {
+            for (let m = 0; m < Math.min(fr.items.length, 128); m++) {
+              const it = fr.items[m];
+              if (this._msgOk(s, it, inst) && (it.pri < bestPri || (it.pri === bestPri && it._seq < bestSeq))) {
+                bestPri = it.pri;
+                bestSeq = it._seq;
+              }
+            }
+          }
+        }
+      }
+    }
+    return bestSeq < Infinity ? { work: true, isInt: false, pri: bestPri, seq: bestSeq } : { work: false, isInt: false, pri: 99, seq: Infinity };
+  }
+
+  _pickAppsItem(s, Q, inst, now) {
+    const nApps = Q.appOrder.length;
+    if (nApps === 0) return null;
+    const startCur = Q.appCursor < nApps ? Q.appCursor : 0;
+
+    // Tier 1: M3 interactive FIFO across installed apps (RR)
+    for (let step = 0; step < nApps; step++) {
+      const idx = (startCur + step) % nApps;
+      const ch = Q.apps.get(Q.appOrder[idx]);
+      if (ch && !ch.isForeign && ch.intQ.length > 0) {
+        const k = this._pickBestInArr(s, ch.intQ, inst, now);
+        if (k >= 0) {
+          return { lane: 1, isInt: true, child: ch, childIdx: idx, arr: ch.intQ, arrIdx: k, head: ch.intQ[k], nextAppCursor: (idx + 1) % nApps };
+        }
+      }
+    }
+
+    // Tier 2: M1/M2 weighted DRR across bulk queues
+    const savedChDef = new Map(), savedFromDef = new Map();
+    const savedAppCur = startCur;
+    let cur = startCur;
+    const maxRounds = 16 * nApps;
+    for (let r = 0; r < maxRounds; r++) {
+      const ch = Q.apps.get(Q.appOrder[cur]);
+      let firstChat = -1;
+      if (ch) {
+        for (let j = 0; j < ch.slugOrder.length && firstChat < 0; j++) {
+          const sl = ch.slugs.get(ch.slugOrder[j]);
+          if (!sl) continue;
+          for (let k = 0; k < sl.fromOrder.length && firstChat < 0; k++) {
+            const fr = sl.byFrom.get(sl.fromOrder[k]);
+            if (fr) for (let m = 0; m < Math.min(fr.items.length, 128); m++) { if (this._msgOk(s, fr.items[m], inst)) { firstChat = fr.items[m].c; break; } }
+          }
+        }
+      }
+      if (ch && firstChat >= 0) {
+        const qCh = this._baseQuantum(firstChat);
+        if (ch.deficit <= 0) {
+          if (!savedChDef.has(ch)) savedChDef.set(ch, ch.deficit);
+          ch.deficit += ch.weight * qCh;
+        }
+        if (ch.deficit > 0) {
+          const nSlugs = ch.slugOrder.length;
+          const sc = ch.slugCursor < nSlugs ? ch.slugCursor : 0;
+          for (let sStep = 0; sStep < nSlugs; sStep++) {
+            const sIdx = (sc + sStep) % nSlugs;
+            const sl = ch.slugs.get(ch.slugOrder[sIdx]);
+            if (!sl) continue;
+            const nFrom = sl.fromOrder.length;
+            const fc = sl.fromCursor < nFrom ? sl.fromCursor : 0;
+            for (let fStep = 0; fStep < 16 * nFrom; fStep++) {
+              const fIdx = (fc + fStep) % nFrom;
+              const fr = sl.byFrom.get(sl.fromOrder[fIdx]);
+              if (fr && fr.items.length > 0) {
+                const k = this._pickBestInArr(s, fr.items, inst, now);
+                if (k >= 0) {
+                  const it = fr.items[k];
+                  const qFr = this._baseQuantum(it.c);
+                  if (fr.deficit <= 0) {
+                    if (!savedFromDef.has(fr)) savedFromDef.set(fr, fr.deficit);
+                    fr.deficit += qFr;
+                  }
+                  if (fr.deficit > 0) {
+                    return { lane: 1, isInt: false, child: ch, childIdx: cur, sl, slugIdx: sIdx, fr, fromIdx: fIdx, arr: fr.items, arrIdx: k, head: it, savedChDef, savedFromDef, savedAppCur };
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      cur = (cur + 1) % nApps;
+    }
+    for (const [obj, v] of savedChDef) obj.deficit = v;
+    for (const [obj, v] of savedFromDef) obj.deficit = v;
+    return null;
+  }
+
+  _rollbackPick(Q, pick) {
+    if (!pick) return;
+    if (pick.savedChDef) for (const [obj, v] of pick.savedChDef) obj.deficit = v;
+    if (pick.savedFromDef) for (const [obj, v] of pick.savedFromDef) obj.deficit = v;
+    if (pick.savedAppCur != null) Q.appCursor = pick.savedAppCur;
+  }
+
   _flush(s, now) {
     const Q = this.q[s];
     if (!Q) return;
     const p = this.world.adPlayer[s];
+    const cb = Q.ctlBucket, cf = Q.ctlFloor;
     if (this.tokLast[s] === this.tokLast[s]) {
       const dt = Math.max(0, now - this.tokLast[s]);
       this.tokens[s] = Math.min(this.BURST, this.tokens[s] + dt * this.RATE);
       this.tokBc[s] = Math.min(this.MSG_BURST, this.tokBc[s] + dt * this.MSG_PER_SEC);
       this.tokWh[s] = Math.min(this.MSG_BURST, this.tokWh[s] + dt * this.MSG_PER_SEC);
+      this.tokBn[s] = Math.min(this.BNET_MSG_BURST, this.tokBn[s] + dt * this.BNET_MSG_PER_SEC);
+      const ctlByteCap = Math.min(this.BURST, Math.max(250 + this.MSG_OVERHEAD, 0.70 * this.BURST));
+      cb.bytes = Math.min(ctlByteCap, cb.bytes + dt * 0.70 * this.RATE);
+      cb.bcast = Math.min(Math.max(1, 0.70 * this.MSG_BURST), cb.bcast + dt * 0.70 * this.MSG_PER_SEC);
+      cb.whisper = Math.min(Math.max(1, 0.70 * this.MSG_BURST), cb.whisper + dt * 0.70 * this.MSG_PER_SEC);
+      cb.bnet = Math.min(Math.max(1, 0.70 * this.BNET_MSG_BURST), cb.bnet + dt * 0.70 * this.BNET_MSG_PER_SEC);
+      if (!cf.starving || (Q.ctl[0].length + Q.ctl[1].length + Q.ctl[2].length === 0)) {
+        cf.bytes = 0; cf.bcast = 0; cf.whisper = 0; cf.bnet = 0;
+        cf.starving = false;
+      } else {
+        const ctlFloorByteCap = Math.min(this.BURST, Math.max(250 + this.MSG_OVERHEAD, 0.40 * this.BURST));
+        cf.bytes = Math.min(ctlFloorByteCap, cf.bytes + dt * 0.40 * this.RATE);
+        cf.bcast = Math.min(Math.max(1, 0.40 * this.MSG_BURST), cf.bcast + dt * 0.40 * this.MSG_PER_SEC);
+        cf.whisper = Math.min(Math.max(1, 0.40 * this.MSG_BURST), cf.whisper + dt * 0.40 * this.MSG_PER_SEC);
+        cf.bnet = Math.min(Math.max(1, 0.40 * this.BNET_MSG_BURST), cf.bnet + dt * 0.40 * this.BNET_MSG_PER_SEC);
+      }
     }
     this.tokLast[s] = now;
     const wt = this.whTargets[s];
@@ -413,85 +780,179 @@ class AbstractEngine {
       }
       this.whMinAt[s] = minAt;
     }
-    // Wire's expireLow: unsent sync entries that waited too long are stale.
-    { const q = Q[PRI_LOW];
-      if (q.length > 0 && now > this.minLowExp[s]) {
-        let minExp = Infinity;
-        for (let k = q.length - 1; k >= 0; k--) {
-          const x = q[k], ttl = x.c === CH.WHISPER || x.c === CH.BNET ? this.LOW_TTL_UNICAST : this.LOW_TTL_BCAST;
+    // Wire's expireLow: unsent sync (PRI_LOW) entries that waited too long are stale.
+    if (this.qn[s] > 0 && now > this.minLowExp[s]) {
+      let minExp = Infinity;
+      const hits = [];
+      this._visitDrrArrays(Q, (arr) => {
+        for (let k = 0; k < arr.length; k++) {
+          const x = arr[k];
+          if (x.pri !== PRI_LOW) continue;
+          const ttl = x.c === CH.WHISPER || x.c === CH.BNET ? this.LOW_TTL_UNICAST : this.LOW_TTL_BCAST;
           const maxAge = x.sent === 0 ? ttl : Math.max(ttl, 90);
           const expAt = x.at + maxAge;
-          if (now - x.at > maxAge) { q.splice(k, 1); this.qn[s]--; this._qDel(s, x); this._unkey(s, x); this.st.expired++; }
+          if (now - x.at > maxAge) hits.push(x);
           else if (expAt < minExp) minExp = expAt;
         }
-        this.minLowExp[s] = minExp;
-      } }
-    if (this.world.combat[p]) return;            // Wire: nothing goes out in lockdown, own posts included (phase 3)
-    const maxPri = PRI_LOW;
-    const inst = !!this.world.instance[p];
-    if (this.qBnet[s] === 0 && (this.qBc[s] === 0 || this.tokBc[s] < 1) && (this.qWh[s] === 0 || this.tokWh[s] < 1 || (inst && this.tokBc[s] < 1))) return;
-    let sent = 0;
-    // Wire.Flush: highest priority first; inside a queue prefer a ready broadcast frame over unicast;
-    // the shared byte bucket is never skipped.
-    while (sent < 6) {
-      let q = null, i = -1;
-      for (let pri = 0; pri <= maxPri && !q; pri++) {
-        const qq = Q[pri], lim = Math.min(qq.length, 128);
-        let fbK = -1;
-        for (let k = 0; k < lim; k++) {
-          const x = qq[k];
-          if (this._msgOk(s, x, inst)) {
-            if (x.sent > 0) { q = qq; i = k; break; }
-            if (x.c !== CH.WHISPER && x.c !== CH.BNET) {
-              if (!(inst && fbK >= 0 && qq[fbK].c === CH.WHISPER && now - qq[fbK].at >= 15)) {
-                q = qq; i = k; break;
-              }
-            } else if (fbK < 0) fbK = k;
-          }
-        }
-        if (!q && fbK >= 0) { q = qq; i = fbK; }
+      }, true);
+      for (let k = 0; k < hits.length; k++) {
+        this._drrRemove(s, Q, hits[k]);
+        this.st.expired++;
       }
-      if (!q) return;
-      const e = q[i];
-      // Sync's whisperReachable, asked by Wire at send time (phase 3): an online character friend or a connected
-      // member of our group; anything else is dropped unsent.
-      if (e.c === CH.WHISPER && !this._reachable(s, p, e.to, now)) { q.splice(i, 1); this.qn[s]--; this._qDel(s, e); this._unkey(s, e); this.st.unreachableDropped++; continue; }
+      this.minLowExp[s] = minExp;
+    }
+    if (this.world.combat[p]) return;            // Wire: nothing goes out in lockdown, own posts included (phase 3)
+    if (this.qn[s] === 0) return;
+    const inst = !!this.world.instance[p];
+    if ((this.qBnet[s] === 0 || this.tokBn[s] < 1) && (this.qBc[s] === 0 || this.tokBc[s] < 1) && (this.qWh[s] === 0 || this.tokWh[s] < 1 || (inst && this.tokBc[s] < 1))) return;
+    let sent = 0;
+    while (sent < 6) {
+      let ctlArr = null, ctlIdx = -1;
+      for (let pri = 0; pri <= PRI_LOW; pri++) {
+        const k = this._pickBestInArr(s, Q.ctl[pri], inst, now);
+        if (k >= 0) { ctlArr = Q.ctl[pri]; ctlIdx = k; break; }
+      }
+      const appInfo = this._hasEligibleApp(s, Q, inst);
+      const appWork = appInfo.work;
+      let pick = null;
+      if (ctlArr) {
+        const ctlHead = ctlArr[ctlIdx];
+        const ctlFlen = ctlHead.nf === 1 ? ctlHead.len : (ctlHead.sent < ctlHead.nf - 1 ? 215 : ctlHead.len - 215 * (ctlHead.nf - 1)) + this.cal.chunkHeader;
+        const capOk = this._ctlWithinCap(Q, ctlHead, ctlFlen + this.MSG_OVERHEAD, inst);
+        const allowCtl = !appWork
+          || (capOk
+            && (ctlHead.pri < appInfo.pri
+              || (ctlHead.pri === appInfo.pri && ctlHead._seq < appInfo.seq)
+              || this._ctlFloorOk(Q, ctlHead, ctlFlen + this.MSG_OVERHEAD, inst)));
+        if (allowCtl) {
+          pick = { lane: 0, arr: ctlArr, arrIdx: ctlIdx, head: ctlHead };
+        } else if (capOk && (now - ctlHead.at >= 1.5)) {
+          cf.starving = true;
+        }
+      }
+      if (!pick) pick = this._pickAppsItem(s, Q, inst, now);
+      if (!pick && ctlArr && !appWork) pick = { lane: 0, arr: ctlArr, arrIdx: ctlIdx, head: ctlArr[ctlIdx] };
+      if (!pick) return;
+      const e = pick.head;
+      if (e.c === CH.WHISPER && !this._reachable(s, p, e.to, now)) {
+        this._rollbackPick(Q, pick);
+        this._drrRemove(s, Q, e, pick.arrIdx);
+        this.st.unreachableDropped++;
+        continue;
+      }
       let flen = e.nf === 1 ? e.len : (e.sent < e.nf - 1 ? 215 : e.len - 215 * (e.nf - 1)) + this.cal.chunkHeader;
-      if (this.tokens[s] < flen + this.MSG_OVERHEAD) return;
-      // Wire.PACK: single-frame entries for the same destination ride in one M frame (<len>:<payload> parts).
+      if (this.tokens[s] < flen + this.MSG_OVERHEAD) { this._rollbackPick(Q, pick); return; }
       let extras = null;
-      if (this.PACK && e.nf === 1 && e.sent === 0) {
+      const packLimit = Math.min(250, Math.floor(this.tokens[s] - this.MSG_OVERHEAD));
+      if (this.PACK && e.nf === 1 && e.sent === 0 && packLimit > flen) {
         let tot = 1 + e.len + 5;
-        for (let pri = 0; pri <= maxPri; pri++) {
-          const qq = Q[pri], lim = Math.min(qq.length, 128);
-          for (let k = 0; k < lim; k++) {
-            const x = qq[k];
-            if (x === e || x.nf !== 1 || x.sent !== 0 || x.c !== e.c || x.to !== e.to || tot + x.len + 5 > 250) continue;
+        const tryPackArr = (arr) => {
+          for (let k = 0; k < Math.min(arr.length, 128); k++) {
+            const x = arr[k];
+            if (x === e || x.nf !== 1 || x.sent !== 0 || x.c !== e.c || x.to !== e.to || tot + x.len + 5 > packLimit) continue;
             tot += x.len + 5;
             (extras || (extras = [])).push(x);
           }
+        };
+        const tryPackApps = (skipCh) => {
+          for (let i = 0; i < Q.appOrder.length; i++) {
+            const ch = Q.apps.get(Q.appOrder[i]);
+            if (!ch || ch === skipCh) continue;
+            tryPackArr(ch.intQ);
+            for (let j = 0; j < ch.slugOrder.length; j++) {
+              const sl = ch.slugs.get(ch.slugOrder[j]);
+              if (sl) for (let k = 0; k < sl.fromOrder.length; k++) tryPackArr(sl.byFrom.get(sl.fromOrder[k]).items);
+            }
+          }
+        };
+        if (pick.lane === 0) {
+          for (let pri = 0; pri <= PRI_LOW; pri++) tryPackArr(Q.ctl[pri]);
+          if (e.c !== CH.BNET) tryPackApps(null);
+        } else {
+          const headCh = e._child;
+          if (headCh) {
+            tryPackArr(headCh.intQ);
+            for (let j = 0; j < headCh.slugOrder.length; j++) {
+              const sl = headCh.slugs.get(headCh.slugOrder[j]);
+              if (sl) for (let k = 0; k < sl.fromOrder.length; k++) tryPackArr(sl.byFrom.get(sl.fromOrder[k]).items);
+            }
+          }
+          tryPackApps(headCh);
+          if (e.c !== CH.BNET) {
+            for (let pri = 0; pri <= PRI_LOW; pri++) tryPackArr(Q.ctl[pri]);
+          }
         }
-        if (extras) flen = tot;
+        if (extras) {
+          if (tot + this.MSG_OVERHEAD <= this.tokens[s]) flen = tot;
+          else extras = null;
+        }
       }
       const cost = flen + this.MSG_OVERHEAD;
-      if (this.tokens[s] < cost) return;
+      if (this.tokens[s] < cost) { this._rollbackPick(Q, pick); return; }
       const res = this._rawSend(s, p, e, flen, now, extras);
-      if (res === 2) { this.tokens[s] = 0; this.st.throttled++; return; }        // Wire: AddonMessageThrottle -> empty the bucket, retry later
-      // Refused for good (offline target, no audience): drop it, but the attempt spends the budget like Wire.
-      if (res === 1) {
-        this.tokens[s] -= cost; this._msgSpend(s, e, inst, now); sent++; q.splice(i, 1); this.qn[s]--; this._qDel(s, e); this._unkey(s, e); this.st.dropped++;
-        continue;
+      if (res === 2) {
+        this._rollbackPick(Q, pick);
+        this.tokens[s] = 0;
+        if (e.c === CH.BNET) this.tokBn[s] = 0;
+        this.st.throttled++;
+        return;
       }
       this.tokens[s] -= cost;
       this._msgSpend(s, e, inst, now);
       sent++;
+      const qBase = this._baseQuantum(e.c);
+      let sumParts = e.len;
+      if (extras) for (let k = 0; k < extras.length; k++) sumParts += extras[k].len;
+      const overhead = (flen - sumParts) + this.MSG_OVERHEAD;
+      const headBytes = extras ? (e.len + overhead * (e.len / sumParts)) : cost;
+      const headShare = extras ? (e.len / sumParts) : 1;
+      if (pick.lane === 0) {
+        cf.starving = false;
+        if (appWork) this._spendCtlBudget(Q, e, headBytes, inst, headShare);
+      } else {
+        const headCost = this._frameCost(headBytes, e.c, headShare);
+        const ch = pick.child;
+        if (pick.isInt) {
+          ch.deficit = Math.max(-ch.weight * qBase, ch.deficit - headCost);
+          Q.appCursor = pick.nextAppCursor;
+        } else {
+          ch.deficit -= headCost;
+          pick.fr.deficit -= headCost;
+          pick.sl.fromCursor = pick.fr.deficit <= 0 ? (pick.fromIdx + 1) % pick.sl.fromOrder.length : pick.fromIdx;
+          ch.slugCursor = (pick.slugIdx + 1) % ch.slugOrder.length;
+          Q.appCursor = ch.deficit <= 0 ? (pick.childIdx + 1) % Q.appOrder.length : pick.childIdx;
+        }
+      }
+      if (extras) {
+        for (let k = 0; k < extras.length; k++) {
+          const x = extras[k];
+          const bytesX = x.len + overhead * (x.len / sumParts);
+          const shareX = x.len / sumParts;
+          if (x._lane === 0) {
+            if (appWork) this._spendCtlBudget(Q, e, bytesX, inst, shareX);
+          } else {
+            const costX = this._frameCost(bytesX, e.c, shareX);
+            const pch = x._child;
+            if (pch) {
+              if (x._isInt) pch.deficit = Math.max(-pch.weight * qBase, pch.deficit - costX);
+              else { pch.deficit -= costX; if (x._fr) x._fr.deficit -= costX; }
+            }
+          }
+        }
+      }
+      if (res === 1) {
+        this._drrRemove(s, Q, e, pick.arrIdx);
+        this.st.dropped++;
+        continue;
+      }
       this.st.framesSent++;
-      if (++e.sent >= e.nf) { q.splice(i, 1); this.qn[s]--; this._qDel(s, e); this._unkey(s, e); }
+      if (++e.sent >= e.nf) this._drrRemove(s, Q, e, pick.arrIdx);
       if (extras) {
         this.st.packed += extras.length;
-        for (const x of extras) {
-          for (let pri = 0; pri <= PRI_LOW; pri++) { const k = Q[pri].indexOf(x); if (k >= 0) { Q[pri].splice(k, 1); break; } }
-          x.sent = 1; this.qn[s]--; this._qDel(s, x); this._unkey(s, x);
+        for (let k = 0; k < extras.length; k++) {
+          const x = extras[k];
+          x.sent = 1;
+          this._drrRemove(s, Q, x);
         }
       }
     }
@@ -540,18 +1001,24 @@ class AbstractEngine {
   _dropServeTo(s, peer, serveTag = 0) {
     const Q = this.q[s];
     if (!Q || !this.qn[s]) return;
-    for (let pri = PRI_NORMAL; pri <= PRI_LOW; pri++) {
-      const q = Q[pri];
-      for (let k = q.length - 1; k >= 0; k--) {
-        const x = q[k];
-        if (x.serve && (!serveTag || x.serve === 1 || x.serve === serveTag) && x.sent === 0 && x.to === peer && (x.c === CH.WHISPER || x.c === CH.BNET)) { q.splice(k, 1); this.qn[s]--; this._qDel(s, x); this._unkey(s, x); this.st.superseded++; }
+    const hits = [];
+    this._visitDrrArrays(Q, (arr) => {
+      for (let k = 0; k < arr.length; k++) {
+        const x = arr[k];
+        if (x.serve && (!serveTag || x.serve === 1 || x.serve === serveTag) && x.sent === 0 && x.to === peer && (x.c === CH.WHISPER || x.c === CH.BNET)) {
+          hits.push(x);
+        }
       }
+    }, false);
+    for (let k = 0; k < hits.length; k++) {
+      this._drrRemove(s, Q, hits[k]);
+      this.st.superseded++;
     }
   }
 
   // Wire's msgBudgetOk / spendMsgBudget.
   _msgOk(s, e, inst) {
-    if (e.c === CH.BNET) return true;
+    if (e.c === CH.BNET) return this.tokBn[s] >= 1;
     if (e.c === CH.WHISPER) {
       if (this.tokWh[s] < 1 || (inst && this.tokBc[s] < 1)) return false;
       const wt = this.whTargets[s];
@@ -562,7 +1029,7 @@ class AbstractEngine {
     return this.tokBc[s] >= 1;
   }
   _msgSpend(s, e, inst, now) {
-    if (e.c === CH.BNET) return;
+    if (e.c === CH.BNET) { this.tokBn[s] -= 1; return; }
     if (e.c === CH.WHISPER) {
       this.tokWh[s] -= 1;
       if (inst) this.tokBc[s] -= 1;
@@ -592,7 +1059,7 @@ class AbstractEngine {
     const each = (fn) => { if (all) for (const x of all) fn(x, clsOf(x)); else fn(e, cls); };
     if (e.c === CH.WHISPER) {
       const code = L.check(p, CH.WHISPER, now);
-      if (code) return code === 3 ? 2 : 1;
+      if (code) return (code === 3 || code === 8) ? 2 : 1;
       const dest = e.to;
       let status = 0;
       if (!w.online[dest]) status = 1;
@@ -608,7 +1075,7 @@ class AbstractEngine {
       const dest = e.to;
       if (!w.online[dest]) { m.bnetRefused(); return 1; }
       const code = L.check(p, CH.BNET, now);
-      if (code) return code === 3 ? 2 : 1;
+      if (code) return (code === 3 || code === 8) ? 2 : 1;
       const status = w.adopter[dest] ? 0 : 2;
       m.unicast(now, p, CH.BNET, tag, flen, dest, status);
       if (last) each((x, c) => { if (status === 0) this.pend.push({ e: x, s, to: dest, aud: null, st: null }); if (c >= 0) m.itemTx(c, status === 0 ? 1 : 0); });
@@ -617,7 +1084,7 @@ class AbstractEngine {
     const aud = w.audience(p, e.c);
     if (!aud) return 1;
     const code = L.check(p, e.c, now);
-    if (code) return code === 3 ? 2 : 1;
+    if (code) return (code === 3 || code === 8) ? 2 : 1;
     m.broadcast(now, p, e.c, tag, flen, aud);
     if (last) { const a = aud.slice(), st = this._chanStat(p, e.c); each((x, c) => { this.pend.push({ e: x, s, to: -1, aud: a, st }); if (c >= 0) m.itemTx(c, aud.length - 1); }); }
     return 0;
@@ -765,15 +1232,26 @@ class AbstractEngine {
   }
 
   _broadcastEnvelope(s, p, item, now, prevD1, prevD2) {
+    this._noteItemFrom(s, item, -1);
     const w = this.world;
+    const scope = this.itemScope[item] || 'realm';
     const sent = new Set();
     const push = (chan, to) => {
       const key = chan * 2097152 + (to + 1);
       if (sent.has(key)) return;
       sent.add(key);
-      const e = this._envEntry(item); e.c = chan; e.to = to;
+      const e = this._envEntry(item); e.c = chan; e.to = to; e.from = -1; e.intCand = true;
       this._enqueue(s, PRI_HIGH, e);
     };
+    if (scope === 'group') {
+      const gc = w.groupChan(p);
+      if (gc >= 0) push(gc, -1);
+      return;
+    }
+    if (scope === 'guild') {
+      if (w.guild[p] >= 0) push(CH.GUILD, -1);
+      return;
+    }
     if (w.guild[p] >= 0) push(CH.GUILD, -1);
     const gc = w.groupChan(p);
     if (gc >= 0) push(gc, -1);
@@ -929,9 +1407,10 @@ class AbstractEngine {
   }
 
   // Store.ExactMissingForBuckets: 0-RTT / 1-RTT symmetric 8-cell IBLT solver; sets this.exPeerExtra.
-  _exactMissing(rs, e) {
+  _exactMissing(rs, e, r = -1, sp = -1) {
     this.exPeerExtra = false;
     if (!e.bSum || !e.bCnt) return null;
+    const sameGuild = r >= 0 && sp >= 0 && this.world.guild[r] >= 0 && this.world.guild[r] === this.world.guild[sp];
     const moff = rs * 8, ps = e.bSum, pc = e.bCnt;
     const need = new Int8Array(8), delta = new Int32Array(8);
     let total = 0, peerExtra = 0;
@@ -961,6 +1440,8 @@ class AbstractEngine {
             const bit = 31 - Math.clz32(word & -word); word &= word - 1;
             const it = (k << 5) + bit;
             if (m.itemCls[it] === 3 || (gone && gone.has(it))) continue;
+            if (this.hasGroupScoped && this.itemScope[it] === 'group' && e.c !== CH.PARTY && e.c !== CH.RAID) continue;
+            if (this.hasGuildScoped && this.itemScope[it] === 'guild' && e.c !== CH.GUILD && !sameGuild) continue;
             if (AbstractEngine.bucketWord(it) === ds) { hit = it; matches++; if (peerExtra === 0) break; }
           }
           if (peerExtra === 0 && hit >= 0) break;
@@ -976,6 +1457,8 @@ class AbstractEngine {
             const bit = 31 - Math.clz32(word & -word); word &= word - 1;
             const it = (k << 5) + bit;
             if (m.itemCls[it] === 3 || (gone && gone.has(it))) continue;
+            if (this.hasGroupScoped && this.itemScope[it] === 'group' && e.c !== CH.PARTY && e.c !== CH.RAID) continue;
+            if (this.hasGuildScoped && this.itemScope[it] === 'guild' && e.c !== CH.GUILD && !sameGuild) continue;
             const bw = AbstractEngine.bucketWord(it), want = (ds - bw + 65521) % 65521;
             if (seen.has(want)) { p1 = seen.get(want); p2 = it; break; }
             seen.set(bw, it);
@@ -1441,6 +1924,8 @@ class AbstractEngine {
     }
     switch (e.tag) {
       case TAG.B: {
+        const coh = this.hasMixed ? this.world.versionCohort[rs] : null;
+        if (coh && coh.strict && e.extBeacon) return;
         if (!rec) rec = this._peek(rs, sp);         // TouchPeer: a broadcast beacon updates a known peer too
         if (rec) {
           rec.d1 = e.d1; rec.d2 = e.d2; rec.hasD = true; rec.cnt = e.cnt;
@@ -1476,7 +1961,7 @@ class AbstractEngine {
         if (unicast) {
           if (e.bSum && peerCount > 0 && myCount > 0 && Math.abs(myCount - peerCount) <= 8
             && !(rec.exHas && rec.exD1 === e.d1 && rec.exD2 === e.d2)) {
-            const exact = this._exactMissing(rs, e);
+            const exact = this._exactMissing(rs, e, r, sp);
             if (exact && exact.length) {
               rec.exHas = true; rec.exD1 = e.d1; rec.exD2 = e.d2;
               rec.lastIn = now;
@@ -1646,6 +2131,7 @@ class AbstractEngine {
         const res = this._store(rs, r, item, chan, now, sp);
         this.m.itemRx(this.m.itemCls[item], res, e.len, chan);
         if (res !== 1) return;
+        this._noteItemFrom(rs, item, sp);
         if (rec && rec.hasD && rec.d1 === preD1 && rec.d2 === preD2 && rec.t >= this.world.loginAt[r]) {
           rec.d1 = this.h1[rs]; rec.d2 = this.h2[rs]; rec.cnt = this.envCount[rs];
         }
@@ -1659,7 +2145,9 @@ class AbstractEngine {
           }
         }
         let queuedGRelay = false;
-        if (unicast) {
+        const scItem = this.itemScope[item] || 'realm';
+        const relayOk = scItem === 'realm';
+        if (unicast && relayOk) {
           // Echo-cancelled guild relay ONLY of fresh live off-guild unicast items (not during catch-up, and never
           // re-broadcasting items pulled from a guildmate).
           const gCrowdNow = this.world.guild[r] >= 0 ? this._crowd(rs, r, CH.GUILD, now) : 0;
@@ -1673,7 +2161,7 @@ class AbstractEngine {
             if (q.size < 24 && !q.has(item)) { q.set(item, now + (isPost ? 1.5 : 1.0) + this._rnd(rs) * gSpan); queuedGRelay = true; }
           }
         }
-        this._armDirty(rs, r, item, chan, now, sp, queuedGRelay, preD1, preD2);
+        if (relayOk) this._armDirty(rs, r, item, chan, now, sp, queuedGRelay, preD1, preD2);
         const sfu = this.fu[rs] && this.fu[rs].get(sp);
         const walkingShards = !!(sfu && !sfu.deferred && (sfu.rem || 0) > 0);
         const root = this.itemRoot[item];
@@ -1684,17 +2172,59 @@ class AbstractEngine {
     }
   }
 
-  // Store's per-author quota: a node keeps at most 20 posts + replies from an author it has never heard
-  // directly (80 once the key is direct-verified). Votes are neither limited nor counted (a97039b).
+  _envApp(rs, r, item) {
+    const kind = this.m.items[item].kind;
+    if (kind === 'P' || kind === 'R') return this.itemApp[item] || '__unscoped__';
+    const tgt = this.itemTarget[item];
+    return (tgt >= 0 && this._inStore(rs, r, tgt)) ? (this.itemApp[tgt] || '__unscoped__') : '__unscoped__';
+  }
+
+  _itemAppForNode(rs, r, item) {
+    const kind = this.m.items[item].kind;
+    if (kind === 'P' || kind === 'R') return this.itemApp[item] || '__unscoped__';
+    const tgt = this.itemTarget[item];
+    if (tgt >= 0) {
+      if (this._inStore(rs, r, tgt)) return this.itemApp[tgt] || '__unscoped__';
+      return this.itemApp[tgt] || '__unscoped__';
+    }
+    return this.m.items[item].app || '__unscoped__';
+  }
+
+  // Store's per-author quota: a node keeps at most 20 posts + replies per app (80 direct-verified) and
+  // 60 globally (240 direct-verified). Unattached votes are capped at 20 (40 direct-verified).
   _overQuota(r, rs, item, sp) {
     const it = this.m.items[item];
-    if (it.kind === 'V') return false;
+    if (it.kind === 'V') {
+      const tgt = this.itemTarget[item];
+      if (tgt >= 0 && this._inStore(rs, r, tgt)) return false;
+      const vList = this.authorVotes.get(it.author);
+      if (!vList || vList.length < this.QUOTA_UNATTACHED_V_UNVERIFIED) return false;
+      let unatt = 0;
+      for (let k = 0; k < vList.length; k++) {
+        const v = vList[k];
+        if (!this._inStore(rs, r, v)) continue;
+        const vt = this.itemTarget[v];
+        if (vt < 0 || !this._inStore(rs, r, vt)) unatt++;
+      }
+      if (unatt < this.QUOTA_UNATTACHED_V_UNVERIFIED) return false;
+      return unatt >= (this._direct(r, rs, it.author, sp) ? this.QUOTA_UNATTACHED_V_VERIFIED : this.QUOTA_UNATTACHED_V_UNVERIFIED);
+    }
     const list = this.authorItems.get(it.author);     // posts + replies only
-    if (!list || list.length <= this.QUOTA_UNVERIFIED) return false;
-    let held = 0;
-    for (let k = 0; k < list.length; k++) if (this.m.has(r, list[k])) held++;
-    if (held < this.QUOTA_UNVERIFIED) return false;
-    return held >= (this._direct(r, rs, it.author, sp) ? this.QUOTA_VERIFIED : this.QUOTA_UNVERIFIED);
+    if (!list || list.length < this.QUOTA_UNVERIFIED) return false;
+    const app = this.itemApp[item] || '__unscoped__';
+    let heldApp = 0, heldGlobal = 0;
+    for (let k = 0; k < list.length; k++) {
+      const itK = list[k];
+      if (this._inStore(rs, r, itK)) {
+        heldGlobal++;
+        if ((this.itemApp[itK] || '__unscoped__') === app) heldApp++;
+      }
+    }
+    if (heldApp < this.QUOTA_UNVERIFIED && heldGlobal < this.QUOTA_UNVERIFIED_GLOBAL) return false;
+    const direct = this._direct(r, rs, it.author, sp);
+    const appLim = direct ? this.QUOTA_VERIFIED : this.QUOTA_UNVERIFIED;
+    const globLim = direct ? this.QUOTA_VERIFIED_GLOBAL : this.QUOTA_UNVERIFIED_GLOBAL;
+    return heldApp >= appLim || heldGlobal >= globLim;
   }
   _direct(r, rs, author, sp) {
     if (author === r || author === sp) return true;
@@ -1702,6 +2232,11 @@ class AbstractEngine {
     if (rec && rec.t > -Infinity) return true;
     const w = this.world, g = w.guild[r];
     if (g >= 0 && w.guild[author] === g && this.guildStat[g] && this.guildStat[g].map.has(w.slot[author])) return true;
+    const grpId = w.groupOf[r];
+    if (grpId >= 0 && w.groupOf[author] === grpId) {
+      const grp = w.groups.get(grpId);
+      if (grp && grp.stat && grp.stat.map.has(w.slot[author])) return true;
+    }
     return false;
   }
 
@@ -1749,14 +2284,284 @@ class AbstractEngine {
   // Store.IngestEnvelope after the cert check. Returns 1 = stored, 0 = duplicate (an older version of a vote we
   // hold), 2 = refused.
   _store(rs, r, item, chan, now, sp) {
+    const coh = this.hasMixed ? this.world.versionCohort[rs] : null;
+    if (coh && coh.strict && this.itemExt[item]) {
+      this.st.rejectedSchema++;
+      if (this.m.items[item].kind !== 'V') this._rejRemember(rs, item, now);
+      return 2;
+    }
+    if (this.relayInstallersOnly) {
+      const app = this._itemAppForNode(rs, r, item);
+      if (app !== '__unscoped__' && !this.world.installedApps[rs].has(app)) {
+        this._rejRemember(rs, item, now);
+        return 2;
+      }
+    }
+    const itT = this.m.items[item].t >= 0 ? this.m.items[item].t : 0;
+    if (now - itT > this.TTL_SECONDS) { this.st.rejectedSkew++; this._rejRemember(rs, item, now); return 2; }
     if (this.voteNewer[item] >= 0 && this._newerVoteHeld(rs, r, item)) { this.st.duplicate++; this._rejRemember(rs, item, now); return 0; }
     if (this._overQuota(r, rs, item, sp)) { this.st.rejectedQuota++; this._rejRemember(rs, item, now); return 2; }
     if (!this.m.gain(r, item, now)) { this.st.duplicate++; return 0; }
     this._mixItem(rs, item);
     this.envCount[rs]++;
     if (this.voteOlder[item] >= 0) this._dropOlderVotes(rs, r, item);
+    if (this.envCount[rs] > this.MAX_ENVS) this._gc(rs, r, now);
     this.st.accepted++;
     return 1;
+  }
+
+  _evictItem(rs, r, it) {
+    if (this.m.lose(r, it)) {
+      this._mixItem(rs, it, -1);
+      this.envCount[rs]--;
+      this.st.evicted++;
+    }
+  }
+
+  _gcAppIdx(app) {
+    let id = this._gcAppIdMap.get(app);
+    if (id === undefined) {
+      id = this._gcAppStats.length;
+      this._gcAppIdMap.set(app, id);
+      this._gcAppStats.push({ uCnt: 0, uMinP: Infinity, uMinId: -1, dCnt: 0, dMinP: Infinity, dMinId: -1 });
+    }
+    return id;
+  }
+
+  _itemScoreInStore(rs, r, it, gcStamp = 0) {
+    const vt = this.targetVotes.get(it);
+    if (!vt || !vt.length) return 0;
+    let verNet = 0, unvNet = 0;
+    const hold = this.m.hold, base = rs * this.m.W, gone = this.gone[rs];
+    const dirStamp = this._gcDirStamp, dirVal = this._gcDirVal;
+    for (let k = 0; k < vt.length; k++) {
+      const v = vt[k];
+      if (!((hold[base + (v >>> 5)] >>> (v & 31)) & 1) || (gone && gone.has(v))) continue;
+      const val = this.itemVal[v];
+      if (!val) continue;
+      const va = this.m.items[v].author;
+      let isDir;
+      if (va === r) isDir = true;
+      else if (gcStamp) {
+        if (dirStamp[va] === gcStamp) isDir = dirVal[va] === 1;
+        else { isDir = this._direct(r, rs, va, -1); dirStamp[va] = gcStamp; dirVal[va] = isDir ? 1 : 0; }
+      } else isDir = this._direct(r, rs, va, -1);
+      if (isDir) verNet += val;
+      else unvNet += val;
+    }
+    const capped = Math.max(-2, Math.min(2, unvNet));
+    return verNet + capped;
+  }
+
+  // Mirror of Store.GarbageCollect() (Store.lua:781-945): TTL expiration, trust tiering,
+  // retentionPriority, and per-app water-filling fair-share eviction. Does NOT add to rej (enables resurrection).
+  _gc(rs, r, now) {
+    const m = this.m, W = m.W, base = rs * W, gone = this.gone[rs], items = m.items, hold = m.hold, itemCls = m.itemCls;
+    const checkTtl = now > this.TTL_SECONDS;
+    const stamp = ++this._gcStamp;
+    const dirStamp = this._gcDirStamp, dirVal = this._gcDirVal;
+
+    if (!checkTtl && this.envCount[rs] - this.GC_TARGET === 1) {
+      const stats = this._gcAppStats;
+      for (let i = 0; i < stats.length; i++) {
+        const s = stats[i];
+        s.uCnt = 0; s.uMinP = Infinity; s.uMinId = -1;
+        s.dCnt = 0; s.dMinP = Infinity; s.dMinId = -1;
+      }
+      let unvTotal = 0;
+      for (let k = 0; k < W; k++) {
+        let word = hold[base + k];
+        while (word) {
+          const b = 31 - Math.clz32(word & -word);
+          word &= word - 1;
+          const it = (k << 5) + b;
+          if (itemCls[it] === 3 || (gone && gone.has(it))) continue;
+          const obj = items[it], kind = obj.kind, author = obj.author;
+          let isDir;
+          if (dirStamp[author] === stamp) isDir = dirVal[author] === 1;
+          else { isDir = this._direct(r, rs, author, -1); dirStamp[author] = stamp; dirVal[author] = isDir ? 1 : 0; }
+          const trust = isDir ? 2 : 0;
+          const sc = (kind === 'P' || kind === 'R') ? this._itemScoreInStore(rs, r, it, stamp) : 0;
+          const kb = kind === 'P' ? 7200 : kind === 'D' ? 5400 : kind === 'R' ? 3600 : 0;
+          const ts = obj.t >= 0 ? obj.t : 0;
+          const pr = trust * 1e8 + sc * 1800 + kb + ts;
+          let appStr;
+          if (kind === 'P' || kind === 'R') appStr = this.itemApp[it] || '__unscoped__';
+          else {
+            const tgt = this.itemTarget[it];
+            appStr = (tgt >= 0 && ((hold[base + (tgt >>> 5)] >>> (tgt & 31)) & 1) && !(gone && gone.has(tgt)))
+              ? (this.itemApp[tgt] || '__unscoped__') : '__unscoped__';
+          }
+          const aid = this._gcAppIdx(appStr);
+          const rec = stats[aid];
+          if (isDir) {
+            rec.dCnt++;
+            if (pr < rec.dMinP || (pr === rec.dMinP && it < rec.dMinId)) { rec.dMinP = pr; rec.dMinId = it; }
+          } else {
+            unvTotal++;
+            rec.uCnt++;
+            if (pr < rec.uMinP || (pr === rec.uMinP && it < rec.uMinId)) { rec.uMinP = pr; rec.uMinId = it; }
+          }
+        }
+      }
+      let bestTot = -1, bestP = Infinity, bestId = -1;
+      if (unvTotal > 0) {
+        for (let i = 0; i < stats.length; i++) {
+          const rec = stats[i];
+          if (rec.uCnt === 0) continue;
+          const tot = rec.dCnt + rec.uCnt;
+          if (tot > bestTot || (tot === bestTot && (rec.uMinP < bestP || (rec.uMinP === bestP && rec.uMinId < bestId)))) {
+            bestTot = tot; bestP = rec.uMinP; bestId = rec.uMinId;
+          }
+        }
+      } else {
+        for (let i = 0; i < stats.length; i++) {
+          const rec = stats[i];
+          if (rec.dCnt === 0) continue;
+          const tot = rec.dCnt;
+          if (tot > bestTot || (tot === bestTot && (rec.dMinP < bestP || (rec.dMinP === bestP && rec.dMinId < bestId)))) {
+            bestTot = tot; bestP = rec.dMinP; bestId = rec.dMinId;
+          }
+        }
+      }
+      if (bestId >= 0) this._evictItem(rs, r, bestId);
+      return;
+    }
+
+    const live = [];
+    for (let k = 0; k < W; k++) {
+      let word = hold[base + k];
+      while (word) {
+        const b = 31 - Math.clz32(word & -word);
+        word &= word - 1;
+        const it = (k << 5) + b;
+        if (itemCls[it] === 3 || (gone && gone.has(it))) continue;
+        if (checkTtl) {
+          const itT = items[it].t >= 0 ? items[it].t : 0;
+          if (now - itT > this.TTL_SECONDS) { this._evictItem(rs, r, it); continue; }
+        }
+        live.push(it);
+      }
+    }
+    if (live.length <= this.MAX_ENVS) return;
+    let needDrop = live.length - this.GC_TARGET;
+    if (needDrop <= 0) return;
+
+    const prio = new Map();
+    const appOf = new Map();
+    const unverified = [], direct = [];
+    for (let k = 0; k < live.length; k++) {
+      const it = live[k], obj = items[it], kind = obj.kind, author = obj.author;
+      let isDir;
+      if (dirStamp[author] === stamp) isDir = dirVal[author] === 1;
+      else { isDir = this._direct(r, rs, author, -1); dirStamp[author] = stamp; dirVal[author] = isDir ? 1 : 0; }
+      const trust = isDir ? 2 : 0;
+      const sc = (kind === 'P' || kind === 'R') ? this._itemScoreInStore(rs, r, it, stamp) : 0;
+      const kb = kind === 'P' ? 7200 : kind === 'D' ? 5400 : kind === 'R' ? 3600 : 0;
+      const ts = obj.t >= 0 ? obj.t : 0;
+      prio.set(it, trust * 1e8 + sc * 1800 + kb + ts);
+      appOf.set(it, this._envApp(rs, r, it));
+      if (isDir) direct.push(it);
+      else unverified.push(it);
+    }
+
+    const cmpPrioAsc = (a, b) => (prio.get(a) - prio.get(b)) || (a - b);
+    const evictFairShare = (pool, dropCount, baseByApp) => {
+      if (dropCount <= 0 || !pool.length) return;
+      const groups = new Map(), apps = [], baseMap = new Map(), keep = new Map();
+      for (let k = 0; k < pool.length; k++) {
+        const it = pool[k], app = appOf.get(it);
+        let g = groups.get(app);
+        if (!g) {
+          g = [];
+          groups.set(app, g);
+          apps.push(app);
+          baseMap.set(app, (baseByApp && baseByApp.get(app)) || 0);
+        }
+        g.push(it);
+      }
+      for (let k = 0; k < apps.length; k++) {
+        const app = apps[k], g = groups.get(app);
+        g.sort(cmpPrioAsc);
+        keep.set(app, g.length);
+      }
+      let dropLeft = dropCount;
+      while (dropLeft > 0) {
+        let maxTotal = -1, secondMax = 0;
+        for (let k = 0; k < apps.length; k++) {
+          const app = apps[k], kp = keep.get(app);
+          if (kp > 0) {
+            const tot = baseMap.get(app) + kp;
+            if (tot > maxTotal) maxTotal = tot;
+          }
+        }
+        if (maxTotal < 0) break;
+        const topApps = [];
+        let minKeep = Infinity;
+        for (let k = 0; k < apps.length; k++) {
+          const app = apps[k], kp = keep.get(app);
+          if (kp > 0) {
+            const tot = baseMap.get(app) + kp;
+            if (tot === maxTotal) {
+              topApps.push(app);
+              if (kp < minKeep) minKeep = kp;
+            } else if (tot > secondMax) {
+              secondMax = tot;
+            }
+          }
+        }
+        if (!topApps.length) break;
+        const gap = maxTotal - secondMax;
+        const step = Math.min(gap > 0 ? gap : minKeep, minKeep);
+        const needed = topApps.length * step;
+        if (dropLeft >= needed) {
+          for (let k = 0; k < topApps.length; k++) {
+            const app = topApps[k];
+            keep.set(app, keep.get(app) - step);
+          }
+          dropLeft -= needed;
+        } else {
+          const q = Math.floor(dropLeft / topApps.length);
+          const rem = dropLeft % topApps.length;
+          if (q > 0) {
+            for (let k = 0; k < topApps.length; k++) {
+              const app = topApps[k];
+              keep.set(app, keep.get(app) - q);
+            }
+          }
+          if (rem > 0) {
+            topApps.sort((a, b) => {
+              const ga = groups.get(a), gb = groups.get(b);
+              const ea = ga[ga.length - keep.get(a)], eb = gb[gb.length - keep.get(b)];
+              return cmpPrioAsc(ea, eb);
+            });
+            for (let k = 0; k < rem; k++) {
+              const app = topApps[k];
+              keep.set(app, keep.get(app) - 1);
+            }
+          }
+          dropLeft = 0;
+        }
+      }
+      for (let k = 0; k < apps.length; k++) {
+        const app = apps[k], g = groups.get(app);
+        const toDrop = g.length - keep.get(app);
+        for (let j = 0; j < toDrop; j++) this._evictItem(rs, r, g[j]);
+      }
+    };
+
+    if (unverified.length <= needDrop) {
+      for (let k = 0; k < unverified.length; k++) this._evictItem(rs, r, unverified[k]);
+      needDrop -= unverified.length;
+      if (needDrop > 0) evictFairShare(direct, needDrop, null);
+    } else {
+      const baseByApp = new Map();
+      for (let k = 0; k < direct.length; k++) {
+        const app = appOf.get(direct[k]);
+        baseByApp.set(app, (baseByApp.get(app) || 0) + 1);
+      }
+      evictFairShare(unverified, needDrop, baseByApp);
+    }
   }
 
   // Sync's E handler: arm the scoped cross-bridge relay (not for envelopes flushed from the pending-cert queue,
@@ -1838,6 +2643,8 @@ class AbstractEngine {
     const cands = [];
     let fpItems = null;
     const gone = this.gone[rs];
+    const r = this.world.adPlayer[rs];
+    const sameGuild = sp >= 0 && this.world.guild[r] >= 0 && this.world.guild[r] === this.world.guild[sp];
     const mask = e.bits ? this._shardMask(e.bits, e.sIdx) : null;
     for (let k = 0; k < W; k++) {
       let word = m.hold[base + k] & ~(k < snap.length ? snap[k] : 0);
@@ -1848,6 +2655,8 @@ class AbstractEngine {
         const item = (k << 5) + b;
         if (m.itemCls[item] === 3) continue;                 // cert-tracking pseudo items
         if (gone && gone.has(item)) continue;              // superseded vote version
+        if (this.hasGroupScoped && this.itemScope[item] === 'group' && e.c !== CH.PARTY && e.c !== CH.RAID) continue;
+        if (this.hasGuildScoped && this.itemScope[item] === 'guild' && e.c !== CH.GUILD && !sameGuild) continue;
         if (this._rnd(rs) < fp) { this.st.bloomFalsePositives++; (fpItems || (fpItems = [])).push(item); continue; }
         cands.push(item);
       }
@@ -1944,6 +2753,8 @@ class AbstractEngine {
     if (frames > frameCap) return -1;
     this.st.sAnswerEnvs++;
     const en = this._envEntry(item); en.serve = serveTag || 1;
+    const fm = this.itemFrom[rs];
+    en.from = (fm && fm.has(item)) ? fm.get(item) : (this.m.items[item].author === r ? -1 : sp);
     if (viaG) { en.c = CH.GUILD; en.to = -1; this._enqueue(rs, PRI_LOW, en); }
     else this._toPeer(rs, r, sp, en, PRI_LOW);
     return frames;
@@ -1997,7 +2808,10 @@ class AbstractEngine {
       for (const [item, due] of rq) {
         if (now < due) continue;
         rq.delete(item);
-        const e = this._envEntry(item); e.c = CH.GUILD; e.to = -1; this._enqueue(s, PRI_LOW, e);
+        const e = this._envEntry(item); e.c = CH.GUILD; e.to = -1;
+        const fm = this.itemFrom[s];
+        e.from = (fm && fm.has(item)) ? fm.get(item) : -2;
+        this._enqueue(s, PRI_LOW, e);
         this.st.guildRelayed++;
         if (++relayed >= 2) break;
       }
@@ -2074,19 +2888,39 @@ class AbstractEngine {
 
   _payloadLen(a, author) {
     const c = this.cal, nl = this.nameLen[author];
-    if (a.kind === 'P') return Math.round(c.P_base + nl + c.P_ratio * (a.titleLen + a.bodyLen));
-    if (a.kind === 'R') return Math.round(c.R_base + nl + c.R_ratio * a.bodyLen);
+    const appAdj = (a.app ? a.app.length : 7) - 7;
+    const extAdj = a.ext ? 5 : 0;
+    if (a.kind === 'P') return Math.round(c.P_base + nl + appAdj + c.P_ratio * (a.titleLen + a.bodyLen)) + extAdj;
+    if (a.kind === 'R') return Math.round(c.R_base + nl + appAdj + c.R_ratio * a.bodyLen);
     return c.V_base + nl + (a.val < 0 ? 1 : 0);
   }
 
   _newItem(a, author, target, t) {
-    const item = this.m.newItem(a.kind, author, t);
+    const app = a.app || 'scrolls';
+    const scope = a.scope || 'realm';
+    const item = this.m.newItem(a.kind, author, t, { app, scope });
     this.itemLen[item] = this._payloadLen(a, author);
     this.itemRoot[item] = a.kind === 'R' ? target : -1;
+    this.itemApp[item] = (a.kind === 'P' || a.kind === 'R') ? app : null;
+    this.itemScope[item] = scope;
+    if (scope === 'group') this.hasGroupScoped = true;
+    else if (scope === 'guild') this.hasGuildScoped = true;
+    this.itemExt[item] = a.ext ? 1 : 0;
+    this.itemVal[item] = a.kind === 'V' ? (a.val || 0) : 0;
+    this.itemTarget[item] = a.kind === 'V' ? target : -1;
     if (a.kind !== 'V') {
       let list = this.authorItems.get(author);
       if (!list) { list = []; this.authorItems.set(author, list); }
       list.push(item);
+    } else {
+      let vl = this.authorVotes.get(author);
+      if (!vl) { vl = []; this.authorVotes.set(author, vl); }
+      vl.push(item);
+      if (target >= 0) {
+        let tv = this.targetVotes.get(target);
+        if (!tv) { tv = []; this.targetVotes.set(target, tv); }
+        tv.push(item);
+      }
     }
     let all = this.authorAll.get(author);
     if (!all) { all = []; this.authorAll.set(author, all); }
@@ -2097,10 +2931,6 @@ class AbstractEngine {
       const key = author * 1048576 + target, prev = this.voteSlot.get(key);
       if (prev !== undefined) { this.voteOlder[item] = prev; this.voteNewer[prev] = item; }
       this.voteSlot.set(key, item);
-    }
-    if (!this.warnedCap && item > 1400) {
-      this.warnedCap = true;
-      process.stderr.write('\n[abstract] warning: >1400 items in play; Store GC/eviction (MAX_ENVS=1500) is not modelled.\n');
     }
     return item;
   }
@@ -2113,19 +2943,29 @@ class AbstractEngine {
       if (it.kind !== 'P' && !(it.seedPost.item >= 0)) continue;
       const item = this._newItem(it, author, it.kind === 'P' ? -1 : it.seedPost.item, -1);
       it.item = item;
+      const app = this.itemApp[item] || '__unscoped__';
+      const scItem = this.itemScope[item] || 'realm';
       for (let s = 0; s < this.n; s++) {
         const p = w.adPlayer[s];
         if (w.cold[p]) continue;
+        if (p !== author) {
+          if (scItem === 'guild' && (w.guild[p] < 0 || w.guild[p] !== w.guild[author])) continue;
+          if (this.relayInstallersOnly && it.kind !== 'V' && !w.installedApps[s].has(app)) continue;
+        }
         m.gainCert(p, author, -1);
         if (p !== author && it.kind !== 'V') {
           const mine = this.authorItems.get(author);
-          let held = 0;
-          for (let k = 0; k < mine.length; k++) if (m.has(p, mine[k])) held++;
-          if (held >= this.QUOTA_UNVERIFIED) continue;
+          let heldApp = 0, heldGlobal = 0;
+          for (let k = 0; k < mine.length; k++) {
+            const mk = mine[k];
+            if (m.has(p, mk)) { heldGlobal++; if ((this.itemApp[mk] || '__unscoped__') === app) heldApp++; }
+          }
+          if (heldApp >= this.QUOTA_UNVERIFIED || heldGlobal >= this.QUOTA_UNVERIFIED_GLOBAL) continue;
         }
         m.gain(p, item, -1);
         this._mixItem(s, item);
         this.envCount[s]++;
+        if (this.envCount[s] > this.MAX_ENVS) this._gc(s, p, 0);
       }
     }
   }
@@ -2139,6 +2979,7 @@ class AbstractEngine {
     if (this.voteOlder[item] >= 0) this._dropOlderVotes(s, actor, item);
     this._mixItem(s, item);
     this.envCount[s]++;
+    if (this.envCount[s] > this.MAX_ENVS) this._gc(s, actor, t);
     this.m.trackCert(actor, t);
     this.m.content(a.kind === 'V' ? 1 : (a.titleLen || 0) + a.bodyLen);
     this._broadcastEnvelope(s, actor, item, t, prevD1, prevD2);
@@ -2149,11 +2990,11 @@ class AbstractEngine {
   onLogin(i, cold, t) {
     const s = this.world.slot[i];
     // Fresh Lua session: queues, timers and per-session memos reset; the peer table (SavedVariables) survives.
-    this.q[s] = null; this.qn[s] = 0; this.qk[s] = null; this.qk2[s] = null;
+    this.q[s] = null; this.intBuckets[s] = null; this.itemFrom[s] = null; this.qn[s] = 0; this.qk[s] = null; this.qk2[s] = null;
     this.qBnet[s] = 0; this.qWh[s] = 0; this.qBc[s] = 0; this.whMinAt[s] = Infinity; this.minLowExp[s] = Infinity;
     this.slots[s] = null; this.pendCert[s] = null; this.rej[s] = null; this.fu[s] = null; this.syncRecent[s] = null;
     this._clearCatchUp(s); this.relay[s] = null; this.relayCert[s] = null; this.unpSent[s] = 0;
-    this.tokens[s] = this.BURST; this.tokLast[s] = NaN; this.tokBc[s] = this.tokWh[s] = this.MSG_BURST; this.whTargets[s] = null;
+    this.tokens[s] = this.BURST; this.tokLast[s] = NaN; this.tokBc[s] = this.tokWh[s] = this.MSG_BURST; this.tokBn[s] = this.BNET_MSG_BURST; this.whTargets[s] = null;
     this.certGuild[s] = this.certGroup[s] = -1e9;
     this.dirtyAt[s] = NaN; this.dirtyPeer[s] = -1; this.dirtyGRelay[s] = 0; this.dirtyNeedG[s] = 0; this.dirtyUni[s] = 0; this.dirtyItem[s] = -1; this.lastDirtySent[s] = -999;
     this.lastProbe[s] = -999; this.probeInt[s] = 120; this.lastRx[s] = -1e9;
@@ -2179,7 +3020,7 @@ class AbstractEngine {
       if (last !== s) { list[pos] = last; this.bucketPos[last] = pos; }
       this.bucketOf[s] = -1;
     }
-    this.q[s] = null; this.qn[s] = 0; this.qk[s] = null; this.qk2[s] = null;
+    this.q[s] = null; this.intBuckets[s] = null; this.itemFrom[s] = null; this.qn[s] = 0; this.qk[s] = null; this.qk2[s] = null;
     this.qBnet[s] = 0; this.qWh[s] = 0; this.qBc[s] = 0; this.whMinAt[s] = Infinity; this.minLowExp[s] = Infinity;
   }
 

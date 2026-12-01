@@ -56,6 +56,9 @@ class Metrics {
     this.classHeldOnline = [0, 0, 0, 0];
     this.tracked = [];              // tracked posts for boundary latency: { item, firstGuild: Map, firstFaction, firstRealm }
     this.trackedByItem = new Map();
+    this.trackedPerApp = new Map();
+    this.evicted = 0;
+    this.evictedByApp = new Map();
 
     // ---- catch-up tracking (cold joiners and returning players)
     this.joinBound = new Int32Array(nAd).fill(-1);   // items with idx < bound existed at login
@@ -148,16 +151,30 @@ class Metrics {
     if (idx >= this.itemCls.length) this._growItems();
     while (idx >= this.W * 32) this._growWords();
     const cls = CLS[kind];
-    const it = { kind, cls, author, t };
+    const it = { kind, cls, author, t, app: 'scrolls', scope: 'realm' };
     if (extra) Object.assign(it, extra);
     this.items.push(it);
     this.itemCls[idx] = cls;
     if (t < 0) this.firstRelay[idx] = -1;
     this.classCount[cls]++;
-    if (kind === 'P' && t >= 0 && this.tracked.length < this.sc.metrics.trackedPosts) {
-      const tr = { item: idx, firstGuild: new Map(), firstFaction: [NaN, NaN], firstRealm: new Float64Array(this.world.R).fill(NaN) };
-      this.tracked.push(tr);
-      this.trackedByItem.set(idx, tr);
+    if (kind === 'P' && t >= 0) {
+      const nApps = this.world.apps ? this.world.apps.length : 1;
+      let shouldTrack = false;
+      if (nApps <= 1) {
+        shouldTrack = this.tracked.length < this.sc.metrics.trackedPosts;
+      } else {
+        const perApp = Math.max(8, Math.floor(this.sc.metrics.trackedPosts / nApps));
+        const curApp = this.trackedPerApp.get(it.app) || 0;
+        if (curApp < perApp) {
+          this.trackedPerApp.set(it.app, curApp + 1);
+          shouldTrack = true;
+        }
+      }
+      if (shouldTrack) {
+        const tr = { item: idx, firstGuild: new Map(), firstFaction: [NaN, NaN], firstRealm: new Float64Array(this.world.R).fill(NaN) };
+        this.tracked.push(tr);
+        this.trackedByItem.set(idx, tr);
+      }
     }
     if (this.trace) this.trace.onItem(idx, it);
     return idx;
@@ -222,6 +239,25 @@ class Metrics {
       }
     }
     if (this.trace) this.trace.onGain(player, item, t);
+    return true;
+  }
+
+  // Node `player` evicted `item` during GC/TTL. Returns true if it was held.
+  lose(player, item) {
+    const w = this.world, s = w.slot[player];
+    const wOff = item >>> 5, wi = s * this.W + wOff, bit = 1 << (item & 31);
+    if (!(this.hold[wi] & bit)) return false;
+    this.hold[wi] &= ~bit;
+    this.holdersAll[item]--;
+    if (w.online[player]) {
+      this.holdersOnline[item]--;
+      this.classHeldOnline[this.itemCls[item]]--;
+    }
+    const jb = this.joinBound[s];
+    if (jb >= 0 && item < jb && this.itemCls[item] !== CLS.K) this.joinNeed[s]++;
+    this.evicted++;
+    const app = this.items[item] && this.items[item].app;
+    if (app) this.evictedByApp.set(app, (this.evictedByApp.get(app) || 0) + 1);
     return true;
   }
 
@@ -414,10 +450,12 @@ class Metrics {
         case O.GAIN: this.gain(ev[k + 1], ev[k + 2], ev[k + 3]); k += 4; break;
         case O.GAIN_CERT: this.gainCert(ev[k + 1], ev[k + 2], ev[k + 3]); k += 4; break;
         case O.NEW_ITEM: {
-          const idx = this.newItem(CLASSES[ev[k + 1]], ev[k + 2], ev[k + 3]);
+          const app = this.world.appName ? this.world.appName(ev[k + 5]) : 'scrolls';
+          const idx = this.newItem(CLASSES[ev[k + 1]], ev[k + 2], ev[k + 3], { app });
           if (idx !== ev[k + 4]) throw new Error(`replay: item ${idx} recorded as ${ev[k + 4]}`);
-          k += 5; break;
+          k += 6; break;
         }
+        case O.LOSE: this.lose(ev[k + 1], ev[k + 2]); k += 3; break;
         case O.TRACK_CERT: this.trackCert(ev[k + 1], ev[k + 2]); k += 3; break;
         case O.ITEM_TX: this.itemTx(ev[k + 1], ev[k + 2]); k += 3; break;
         case O.ITEM_RX: this.itemRx(ev[k + 1], ev[k + 2], ev[k + 3], ev[k + 4]); k += 5; break;
@@ -643,11 +681,29 @@ class Metrics {
     }
     const dg = engine ? engine.digestStats() : { modalShare: 1, distinct: 1 };
 
+    const voteNewer = engine && engine.voteNewer;
+    const authorAppPRCount = new Map();
+    const authorGlobalPRCount = new Map();
+    const itemUnderQuota = new Uint8Array(this.items.length).fill(1);
+    for (let i = 0; i < this.items.length; i++) {
+      const cls = this.itemCls[i];
+      if (cls === CLS.P || cls === CLS.R) {
+        const it = this.items[i], a = it.author, app = it.app || 'scrolls';
+        const ak = `${a}:${app}`;
+        const ca = (authorAppPRCount.get(ak) || 0) + 1;
+        const cg = (authorGlobalPRCount.get(a) || 0) + 1;
+        authorAppPRCount.set(ak, ca);
+        authorGlobalPRCount.set(a, cg);
+        if (ca > 20 || cg > 60) itemUnderQuota[i] = 0;
+      }
+    }
+
     const spread = {};
     for (let c = 0; c < 4; c++) {
       const a50 = [], a90 = [], a99 = []; let n = 0;
       for (let i = 0; i < this.items.length; i++) {
-        if (this.itemCls[i] !== c || this.items[i].t < 0) continue;
+        if (this.itemCls[i] !== c || this.items[i].t < 0 || !itemUnderQuota[i]) continue;
+        if (c === CLS.V && voteNewer && voteNewer[i] >= 0) continue;
         n++;
         if (this.q50[i] === this.q50[i]) a50.push(this.q50[i]);
         if (this.q90[i] === this.q90[i]) a90.push(this.q90[i]);
@@ -655,6 +711,37 @@ class Metrics {
       }
       const pack = (a) => { const q = quantiles(a); return { reached: n ? round(a.length / n, 3) : null, p50: round(q.p50, 1), p95: round(q.p95, 1), max: round(q.max, 1) }; };
       spread[CLASSES[c]] = { items: n, to50pct: pack(a50), to90pct: pack(a90), to99pct: pack(a99) };
+    }
+
+    const timelyT = Math.min((sc.metrics && sc.metrics.timelySec) || 240, Math.round(D * 0.4));
+    const timelyCutoff = D - timelyT;
+    const timely = { windowSec: timelyT };
+    for (let c = 0; c < 4; c++) {
+      const a90 = [];
+      let tot = 0, within = 0;
+      for (let i = 0; i < this.items.length; i++) {
+        const it = this.items[i];
+        if (this.itemCls[i] !== c || it.t < 0 || it.t > timelyCutoff || !itemUnderQuota[i]) continue;
+        if (c === CLS.V && voteNewer && voteNewer[i] >= 0) continue;
+        tot++;
+        if (this.q90[i] === this.q90[i]) {
+          a90.push(this.q90[i]);
+          if (this.q90[i] <= timelyT) within++;
+        }
+      }
+      const q = quantiles(a90);
+      timely[CLASSES[c]] = {
+        items: tot,
+        withinTSec: within,
+        withinTSecPct: tot ? round((100 * within) / tot, 2) : null,
+        reachedPct: tot ? round((100 * a90.length) / tot, 2) : null,
+        to90pct: {
+          reached: tot ? round(a90.length / tot, 3) : null,
+          p50: a90.length ? round(q.p50, 1) : null,
+          p95: a90.length ? round(q.p95, 1) : null,
+          max: a90.length ? round(q.max, 1) : null,
+        },
+      };
     }
 
     // Time at which every class first reaches 99% after the last publish.
@@ -929,6 +1016,12 @@ class Metrics {
     // from the author in the temporal co-online session graph within (settleBaseC1 + hopSecC1 * hops).
     const gLat = [], fLat = [], rLat = [];
     let gPairs = 0, fPairs = 0, rPairs = 0, gConnPairs = 0, gConnReached = 0;
+    const appBoundary = new Map();
+    const getAppB = (app) => {
+      let b = appBoundary.get(app);
+      if (!b) appBoundary.set(app, b = { lat: [], pairs: 0, connPairs: 0, connReached: 0 });
+      return b;
+    };
     const guildsWithAd = [];
     const guildHasPers = new Uint8Array(G);
     for (const g of w.guilds) {
@@ -939,14 +1032,15 @@ class Metrics {
     for (let s = 0; s < nAd; s++) { const p = w.adPlayer[s]; facHasAd[w.faction[p]] = 1; realmHasAd[w.realm[p]] = 1; }
     for (const tr of this.tracked) {
       const it = this.items[tr.item], og = w.guild[it.author];
+      const ab = getAppB(it.app || 'scrolls');
       const aSlot = w.slot[it.author], aClus = aSlot >= 0 ? clusOf[aSlot] : -1;
       const fr = this.firstRelay[tr.item];
       const arr = (fr === fr && aClus >= 0) ? earliestArrival(clusEdgeIvs, false, aClus, fr, hopSecC1) : null;
       for (const g of guildsWithAd) {
         if (g === og) continue;
-        gPairs++;
+        gPairs++; ab.pairs++;
         const ft = tr.firstGuild.get(g);
-        if (ft !== undefined) gLat.push(ft - it.t);
+        if (ft !== undefined) { gLat.push(ft - it.t); ab.lat.push(ft - it.t); }
         if (arr && guildHasPers[g] && D - arr[g] >= settleBaseC1) {
           const wg = w.guilds[g];
           let liveAtEnd = false;
@@ -954,7 +1048,7 @@ class Metrics {
             const mp = wg.members[k];
             if (w.adopter[mp] && w.online[mp] && w.loginAt[mp] <= fr + 60) { liveAtEnd = true; break; }
           }
-          if (liveAtEnd) { gConnPairs++; if (ft !== undefined) gConnReached++; }
+          if (liveAtEnd) { gConnPairs++; ab.connPairs++; if (ft !== undefined) { gConnReached++; ab.connReached++; } }
         }
       }
       const of = w.faction[it.author];
@@ -1014,17 +1108,6 @@ class Metrics {
       guildMidRelayCache.set(key, res);
       return res;
     };
-    const voteNewer = engine && engine.voteNewer;
-    const authorPRCount = new Map();
-    const itemUnderQuota = new Uint8Array(this.items.length).fill(1);
-    for (let i = 0; i < this.items.length; i++) {
-      const cls = this.itemCls[i];
-      if (cls === CLS.P || cls === CLS.R) {
-        const a = this.items[i].author, c = (authorPRCount.get(a) || 0) + 1;
-        authorPRCount.set(a, c);
-        if (c > 20) itemUnderQuota[i] = 0;
-      }
-    }
     const steady = {};
     for (let c = 0; c < 4; c++) {
       let sHeld = 0, sTot = 0;
@@ -1178,6 +1261,89 @@ class Metrics {
     for (const g of w.guilds) { if (g.members.length > guildMax) guildMax = g.members.length; guilded += g.members.length; }
     for (let i = 0; i < w.N; i++) { cf += w.charFriends[i].length; bf += w.bnetFriends[i].length; }
 
+    let byApp;
+    if (w.apps && w.apps.length > 1) {
+      byApp = {};
+      const allAppNames = new Set(w.apps);
+      for (const it of this.items) if (it.app) allAppNames.add(it.app);
+      for (const appName of allAppNames) {
+        const appItems = { P: 0, R: 0, V: 0 };
+        const aFinal = {}, aInstFinal = {}, aSteady = {}, aTimely = { windowSec: timelyT };
+        let retained = 0, totalAppItems = 0;
+        const instOnlineSlots = [];
+        if (w.installedApps) {
+          for (let k = 0; k < w.onlineAd.length; k++) {
+            const s = w.slot[w.onlineAd[k]];
+            if (w.installedApps[s] && w.installedApps[s].has(appName)) instOnlineSlots.push(s);
+          }
+        }
+        for (let c = 0; c < 3; c++) {
+          let held = 0, n = 0, instHeld = 0;
+          let sHeld = 0, sTot = 0;
+          const a90 = []; let tTot = 0, tWithin = 0;
+          for (let i = 0; i < this.items.length; i++) {
+            const it = this.items[i];
+            if (this.itemCls[i] !== c || (it.app || 'scrolls') !== appName) continue;
+            appItems[CLASSES[c]]++;
+            totalAppItems++;
+            if (this.holdersOnline[i] > 0) retained++;
+            n++; held += this.holdersOnline[i];
+            if (instOnlineSlots.length) {
+              for (let k = 0; k < instOnlineSlots.length; k++) {
+                const s = instOnlineSlots[k];
+                if ((this.hold[s * this.W + (i >>> 5)] >>> (i & 31)) & 1) instHeld++;
+              }
+            }
+            if (itemUnderQuota[i] && !(c === CLS.V && voteNewer && voteNewer[i] >= 0)) {
+              const aSlot = w.slot[it.author], aClus = aSlot >= 0 ? clusOf[aSlot] : -1;
+              if (aClus >= 0) {
+                const fr = it.t < 0 ? -1 : (this.firstRelay[i] === this.firstRelay[i] ? this.firstRelay[i] : (w.online[it.author] && !w.combat[it.author] ? it.t : NaN));
+                if (fr === fr && (fr < 0 || D - fr >= settleBase)) {
+                  const arr = fr < 0 ? null : earliestArrival(steadyDirIvs, true, aClus, fr, hopSecSteady);
+                  for (let k = 0; k < evalSlots.length; k++) {
+                    const s = evalSlots[k], sc2 = clusOf[s];
+                    if (sc2 < 0) continue;
+                    if (fr < 0) { if (clusComp[sc2] !== clusComp[aClus]) continue; }
+                    else if (D - arr[sc2] < settleBase || (sc2 < G && isGuildMidRelay(sc2, i))) continue;
+                    sTot++;
+                    if ((this.hold[s * this.W + (i >>> 5)] >>> (i & 31)) & 1) sHeld++;
+                  }
+                }
+              }
+              if (it.t >= 0 && it.t <= timelyCutoff) {
+                tTot++;
+                if (this.q90[i] === this.q90[i]) {
+                  a90.push(this.q90[i]);
+                  if (this.q90[i] <= timelyT) tWithin++;
+                }
+              }
+            }
+          }
+          aFinal[CLASSES[c]] = n && on ? round(held / (n * on), 4) : null;
+          aInstFinal[CLASSES[c]] = n && instOnlineSlots.length ? round(instHeld / (n * instOnlineSlots.length), 4) : aFinal[CLASSES[c]];
+          aSteady[CLASSES[c]] = sTot ? round(sHeld / sTot, 4) : 1;
+          const q = quantiles(a90);
+          aTimely[CLASSES[c]] = {
+            items: tTot, withinTSec: tWithin,
+            withinTSecPct: tTot ? round((100 * tWithin) / tTot, 2) : null,
+            to90pct: { reached: tTot ? round(a90.length / tTot, 3) : null, p50: a90.length ? round(q.p50, 1) : null, p95: a90.length ? round(q.p95, 1) : null },
+          };
+        }
+        const ab = appBoundary.get(appName);
+        byApp[appName] = {
+          items: appItems,
+          retainedItems: retained,
+          retainedPct: totalAppItems ? round((100 * retained) / totalAppItems, 2) : null,
+          evicted: this.evictedByApp.get(appName) || 0,
+          convergence: { final: aFinal, installedFinal: aInstFinal, steady: aSteady, timely: aTimely },
+          boundary: {
+            guild: ab ? { ...lat(ab.lat, ab.pairs), connectedPairs: ab.connPairs, reachedOfConnected: ab.connPairs ? round(ab.connReached / ab.connPairs, 3) : null }
+              : { pairs: 0, reached: null, p50: 0, p95: 0, max: 0, connectedPairs: 0, reachedOfConnected: null },
+          },
+        };
+      }
+    }
+
     return {
       scenario: sc.name, engine: extra.engine, seed: sc.seed, players: w.N, adopters: nAd, duration: D,
       wallSec: extra.wallSec, step: sc.step,
@@ -1187,13 +1353,14 @@ class Metrics {
         bnetOffRealmMeanDegree: w.offRealmEdges ? round(w.offRealmEdges.bnet / w.N, 2) : 0,
         avgAdoptersOnline: round(avgOnline, 1), cells: w.cells.length, posters: w.nPosters,
       },
-      items: { posts: this.classCount[0], replies: this.classCount[1], votes: this.classCount[2], trackedCerts: this.classCount[3] },
+      items: { posts: this.classCount[0], replies: this.classCount[1], votes: this.classCount[2], trackedCerts: this.classCount[3], evicted: this.evicted },
       convergence: {
         final, settled, steady, allAdoptersInclOffline: everyone,
         digestAgreement: round(dg.modalShare, 4), distinctDigests: dg.distinct,
         steadyDigestAgreement, steadyDistinctDigests: steadyDistinct,
-        timeToConvergeAfterLastPublish: timeToConverge, spread,
+        timeToConvergeAfterLastPublish: timeToConverge, spread, timely,
       },
+      ...(byApp ? { byApp } : {}),
       client: {
         txBytesPerSec: roundAll(quantiles(tx)), rxBytesPerSec: roundAll(quantiles(rx)),
         txMsgsPerSec: roundAll(quantiles(txm), 3), rxMsgsPerSec: roundAll(quantiles(rxm), 3),
@@ -1224,7 +1391,7 @@ class Metrics {
 // recorder assigned, BROADCAST omits the audience).
 const REPLAY_OPS = {
   GAIN: 1, GAIN_CERT: 2, NEW_ITEM: 3, TRACK_CERT: 4, ITEM_TX: 5, ITEM_RX: 6, CONTENT: 7,
-  BROADCAST: 8, UNICAST: 9, BNET_REFUSED: 10,
+  BROADCAST: 8, UNICAST: 9, BNET_REFUSED: 10, LOSE: 11,
 };
 
 module.exports = { Metrics, TAGS, TAG, CLASSES, CLS, quantiles, round, REPLAY_OPS };

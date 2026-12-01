@@ -16,6 +16,10 @@ function printSummary(s, log = console.log) {
   log(`    settled (>120s old): posts ${pct(c.settled.P)} replies ${pct(c.settled.R)} votes ${pct(c.settled.V)}   converged ${c.timeToConvergeAfterLastPublish == null ? 'never (in run)' : c.timeToConvergeAfterLastPublish + 's after last publish'}`);
   const sp = c.spread.P, sv2 = c.spread.V;
   log(`    time to 90% of online adopters: posts p50 ${num(sp.to90pct.p50)}s p95 ${num(sp.to90pct.p95)}s (${pct(sp.to90pct.reached)} reached) | votes p50 ${num(sv2.to90pct.p50)}s p95 ${num(sv2.to90pct.p95)}s (${pct(sv2.to90pct.reached)} reached)`);
+  if (c.timely) {
+    const tp = c.timely.P, tv = c.timely.V;
+    log(`    timely (<=${c.timely.windowSec}s in [0, D-${c.timely.windowSec}s]): posts ${num(tp && tp.withinTSecPct, 1)}% (p95 ${num(tp && tp.to90pct && tp.to90pct.p95)}s) | votes ${num(tv && tv.withinTSecPct, 1)}% (p95 ${num(tv && tv.to90pct && tv.to90pct.p95)}s)`);
+  }
   const q = (o, d = 1) => `avg ${num(o.avg, d)} p50 ${num(o.p50, d)} p95 ${num(o.p95, d)} p99 ${num(o.p99, d)} max ${num(o.max, d)}`;
   log(`  Client TX  : ${q(cl.txBytesPerSec)} B/s | ${q(cl.txMsgsPerSec, 3)} msg/s`);
   log(`  Client RX  : ${q(cl.rxBytesPerSec)} B/s | ${q(cl.rxMsgsPerSec, 3)} msg/s`);
@@ -85,6 +89,10 @@ const KEY_METRICS = {
   'digest.agree': 'convergence.digestAgreement',
   'post.t90.p50': 'convergence.spread.P.to90pct.p50',
   'vote.t90.p50': 'convergence.spread.V.to90pct.p50',
+  'post.timely.pct': 'convergence.timely.P.withinTSecPct',
+  'vote.timely.pct': 'convergence.timely.V.withinTSecPct',
+  'post.t90.p95': 'convergence.timely.P.to90pct.p95',
+  'vote.t90.p95': 'convergence.timely.V.to90pct.p95',
   'tx.avg': 'client.txBytesPerSec.avg',
   'tx.p95': 'client.txBytesPerSec.p95',
   'tx.p99': 'client.txBytesPerSec.p99',

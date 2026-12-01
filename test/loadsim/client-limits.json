@@ -3,7 +3,7 @@
   "default": "forever",
   "profiles": {
     "forever": {
-      "description": "World of Warcraft Forever (_forever_ install, product wowf, client 1.60.1, interface 16001) - the addon's target client. Despite the 1.x version it runs the retail 12.1.5 UI/API (warcraft.wiki.gg Patch 1.60.1 API notes), so the retail rules apply. Verified in game by the owner on 1.60.1: YELL returns 4; a burst of 15 GUILD sends gives 10x result 0 then 5x result 3; 15 rapid whispers in the open world all return 0; C_ChatInfo.InChatMessagingLockdown() exists and is false in the open world (AreOutgoingAddonChatMessagesRestricted does not exist on this build).",
+      "description": "World of Warcraft Forever (_forever_ install, product wowf, client 1.60.1, interface 16001) - the addon's target client. Despite the 1.x version it runs the retail 12.1.5 UI/API (warcraft.wiki.gg Patch 1.60.1 API notes), so the retail rules apply. Verified in game by the owner on 1.60.1: YELL returns 4; a burst of 15 GUILD sends gives 10x result 0 then 5x result 3; 15 rapid whispers in the open world all return 0; C_ChatInfo.InChatMessagingLockdown() exists and is false in the open world (AreOutgoingAddonChatMessagesRestricted does not exist on this build); bytes 1-255 pass through unchanged on GUILD and Battle.net (only NUL 0x00 is unsafe; Wire.lua:7-9, test/aznet.test.js:65).",
       "enforce": true,
       "validChatTypes": {
         "value": [
@@ -68,6 +68,31 @@
       "maxFrameBytes": {
         "value": 255,
         "verified": false
+      },
+      "byteSafety": {
+        "guildBytes1to255": true,
+        "bnetBytes1to255": true,
+        "nulSafe": false,
+        "invalidUtf8": null,
+        "verified": {
+          "guildBytes1to255": true,
+          "bnetBytes1to255": true,
+          "nulSafe": true,
+          "invalidUtf8": false
+        },
+        "note": "Checked on Forever 1.60.1 (Wire.lua:7-9, test/aznet.test.js:65): GUILD and Battle.net carry every byte 1-255 unchanged; only NUL (0x00) is unsafe. Arbitrary invalid UTF-8 sequences outside Wire.Esc have not been probed."
+      },
+      "bnet": {
+        "maxFrameBytes": 250,
+        "throttleCodes": [
+          3,
+          8
+        ],
+        "verified": {
+          "maxFrameBytes": false,
+          "throttleCodes": false
+        },
+        "note": "C_BattleNet.SendGameData / BNSendGameData max frame size and numeric throttle result codes (3/8) are not yet verified in-game on Forever 1.60.1."
       }
     },
     "retail": {

@@ -1,0 +1,15 @@
+{
+  "extends": "entangled-realm",
+  "name": "multiapp-noisy",
+  "description": "Multi-app noisy voter: normal scrolls traffic plus one client running Vote() in a 0.5 Hz loop.",
+  "engine": "abstract",
+  "players": 4000,
+  "duration": 900,
+  "adoption": { "rate": 1.0 },
+  "activity": {
+    "apps": [
+      { "id": "scrolls", "installedShare": 1.0, "posts": 40, "repliesPerPost": 2, "votesPerPost": 8 },
+      { "id": "noisy-voter", "installedShare": 1.0, "posts": 2, "repliesPerPost": 0, "votesPerPost": 2, "buggyVoters": { "count": 1, "intervalSec": 2, "startSec": 20 } }
+    ]
+  }
+}

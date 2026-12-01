@@ -1,0 +1,1259 @@
+{
+ "generatedAt": "2026-11-30T20:55:20.809Z",
+ "duration": 1800,
+ "results": [
+  {
+   "id": "k0_1800s",
+   "label": "entangled-realm K=0 (1800s)",
+   "scenario": "entangled-realm",
+   "k": 0,
+   "players": 20000,
+   "adopters": 20000,
+   "duration": 1800,
+   "wallSec": 3.57,
+   "items": {
+    "posts": 0,
+    "replies": 0,
+    "votes": 0,
+    "trackedCerts": 0,
+    "evicted": 0
+   },
+   "tx": {
+    "payloadBpsTW": 0.719,
+    "chargedBpsTW": 1.098,
+    "payloadBpsMean": 1.312,
+    "chargedBpsMean": 2.002,
+    "p99Bps": 11.44,
+    "max1sInclOverhead": 696
+   },
+   "convergence": {
+    "postsFinal": null,
+    "votesFinal": null,
+    "postsSteady": 1,
+    "votesSteady": 1,
+    "digestAgreement": 1,
+    "distinctDigests": 1,
+    "q90PostsWithinPct": null,
+    "q90PostsP95": null,
+    "q90VotesWithinPct": null,
+    "q90VotesP95": null,
+    "coldJoinP95": null
+   },
+   "store": {
+    "evicted": 0,
+    "rejectedQuota": 0,
+    "rejectedSchema": 0,
+    "accepted": 0
+   },
+   "boundaryGuildPct": 0,
+   "byKind": {
+    "B": {
+     "payloadBpsTW": 0.719,
+     "chargedBpsTW": 1.098,
+     "payloadBpsMean": 1.312
+    },
+    "S": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "W": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "E-P": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "E-R": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "E-V": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "E-D": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "K": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "M": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    }
+   },
+   "byChannel": {
+    "GUILD": {
+     "payloadBpsTW": 0.029,
+     "chargedBpsTW": 0.044
+    },
+    "PARTY": {
+     "payloadBpsTW": 0.04,
+     "chargedBpsTW": 0.061
+    },
+    "RAID": {
+     "payloadBpsTW": 0.004,
+     "chargedBpsTW": 0.006
+    },
+    "WHISPER": {
+     "payloadBpsTW": 0.291,
+     "chargedBpsTW": 0.444
+    },
+    "BNET": {
+     "payloadBpsTW": 0.355,
+     "chargedBpsTW": 0.542
+    }
+   },
+   "byKindChannelTW": {
+    "B": {
+     "GUILD": 0.029,
+     "PARTY": 0.04,
+     "RAID": 0.004,
+     "WHISPER": 0.291,
+     "BNET": 0.355
+    },
+    "S": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "W": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "E-P": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "E-R": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "E-V": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "E-D": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "K": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "M": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    }
+   }
+  },
+  {
+   "id": "k1_1800s",
+   "label": "entangled-realm K=1 (1800s)",
+   "scenario": "entangled-realm",
+   "k": 1,
+   "players": 20000,
+   "adopters": 20000,
+   "duration": 1800,
+   "wallSec": 78.63,
+   "items": {
+    "posts": 39,
+    "replies": 46,
+    "votes": 146,
+    "trackedCerts": 219,
+    "evicted": 0
+   },
+   "tx": {
+    "payloadBpsTW": 21.734,
+    "chargedBpsTW": 27.789,
+    "payloadBpsMean": 22.424,
+    "chargedBpsMean": 28.839,
+    "p99Bps": 58.19,
+    "max1sInclOverhead": 705
+   },
+   "convergence": {
+    "postsFinal": 0.9788,
+    "votesFinal": 0.9394,
+    "postsSteady": 1,
+    "votesSteady": 1,
+    "digestAgreement": 0.8874,
+    "distinctDigests": 1009,
+    "q90PostsWithinPct": 100,
+    "q90PostsP95": 92.2,
+    "q90VotesWithinPct": 100,
+    "q90VotesP95": 90.9,
+    "coldJoinP95": 645.2
+   },
+   "store": {
+    "evicted": 0,
+    "rejectedQuota": 0,
+    "rejectedSchema": 0,
+    "accepted": 2899742
+   },
+   "boundaryGuildPct": 100,
+   "byKind": {
+    "B": {
+     "payloadBpsTW": 2.683,
+     "chargedBpsTW": 4.009,
+     "payloadBpsMean": 3.298
+    },
+    "S": {
+     "payloadBpsTW": 3.223,
+     "chargedBpsTW": 4.016,
+     "payloadBpsMean": 4.612
+    },
+    "W": {
+     "payloadBpsTW": 0.003,
+     "chargedBpsTW": 0.007,
+     "payloadBpsMean": 0.006
+    },
+    "E-P": {
+     "payloadBpsTW": 4.788,
+     "chargedBpsTW": 5.889,
+     "payloadBpsMean": 4.582
+    },
+    "E-R": {
+     "payloadBpsTW": 3.595,
+     "chargedBpsTW": 4.44,
+     "payloadBpsMean": 3.202
+    },
+    "E-V": {
+     "payloadBpsTW": 7.003,
+     "chargedBpsTW": 8.881,
+     "payloadBpsMean": 6.321
+    },
+    "E-D": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "K": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "M": {
+     "payloadBpsTW": 0.439,
+     "chargedBpsTW": 0.547,
+     "payloadBpsMean": 0.403
+    }
+   },
+   "byChannel": {
+    "GUILD": {
+     "payloadBpsTW": 0.853,
+     "chargedBpsTW": 1.128
+    },
+    "PARTY": {
+     "payloadBpsTW": 0.255,
+     "chargedBpsTW": 0.387
+    },
+    "RAID": {
+     "payloadBpsTW": 0.025,
+     "chargedBpsTW": 0.038
+    },
+    "WHISPER": {
+     "payloadBpsTW": 7.796,
+     "chargedBpsTW": 9.822
+    },
+    "BNET": {
+     "payloadBpsTW": 12.805,
+     "chargedBpsTW": 16.414
+    }
+   },
+   "byKindChannelTW": {
+    "B": {
+     "GUILD": 0.117,
+     "PARTY": 0.255,
+     "RAID": 0.025,
+     "WHISPER": 0.852,
+     "BNET": 1.434
+    },
+    "S": {
+     "GUILD": 0.007,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 1.322,
+     "BNET": 1.893
+    },
+    "W": {
+     "GUILD": 0.003,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "E-P": {
+     "GUILD": 0.202,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 1.811,
+     "BNET": 2.775
+    },
+    "E-R": {
+     "GUILD": 0.183,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 1.269,
+     "BNET": 2.143
+    },
+    "E-V": {
+     "GUILD": 0.329,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 2.36,
+     "BNET": 4.314
+    },
+    "E-D": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "K": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "M": {
+     "GUILD": 0.012,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.182,
+     "BNET": 0.245
+    }
+   }
+  },
+  {
+   "id": "k2_1800s",
+   "label": "entangled-realm K=2 (1800s)",
+   "scenario": "entangled-realm",
+   "k": 2,
+   "players": 20000,
+   "adopters": 20000,
+   "duration": 1800,
+   "wallSec": 129.77,
+   "items": {
+    "posts": 76,
+    "replies": 86,
+    "votes": 277,
+    "trackedCerts": 256,
+    "evicted": 0
+   },
+   "tx": {
+    "payloadBpsTW": 33.742,
+    "chargedBpsTW": 42.775,
+    "payloadBpsMean": 32.484,
+    "chargedBpsMean": 41.378,
+    "p99Bps": 77.16,
+    "max1sInclOverhead": 714
+   },
+   "convergence": {
+    "postsFinal": 0.9427,
+    "votesFinal": 0.8523,
+    "postsSteady": 0.9999,
+    "votesSteady": 1,
+    "digestAgreement": 0.3737,
+    "distinctDigests": 2777,
+    "q90PostsWithinPct": 89.47,
+    "q90PostsP95": 259.9,
+    "q90VotesWithinPct": 36.46,
+    "q90VotesP95": 524.3,
+    "coldJoinP95": 1068.1
+   },
+   "store": {
+    "evicted": 0,
+    "rejectedQuota": 0,
+    "rejectedSchema": 0,
+    "accepted": 5023379
+   },
+   "boundaryGuildPct": 100,
+   "byKind": {
+    "B": {
+     "payloadBpsTW": 2.783,
+     "chargedBpsTW": 4.132,
+     "payloadBpsMean": 3.317
+    },
+    "S": {
+     "payloadBpsTW": 5.528,
+     "chargedBpsTW": 6.889,
+     "payloadBpsMean": 6.609
+    },
+    "W": {
+     "payloadBpsTW": 0.005,
+     "chargedBpsTW": 0.011,
+     "payloadBpsMean": 0.009
+    },
+    "E-P": {
+     "payloadBpsTW": 9.466,
+     "chargedBpsTW": 11.604,
+     "payloadBpsMean": 8.678
+    },
+    "E-R": {
+     "payloadBpsTW": 5.196,
+     "chargedBpsTW": 6.425,
+     "payloadBpsMean": 4.494
+    },
+    "E-V": {
+     "payloadBpsTW": 10.04,
+     "chargedBpsTW": 12.798,
+     "payloadBpsMean": 8.735
+    },
+    "E-D": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "K": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "M": {
+     "payloadBpsTW": 0.724,
+     "chargedBpsTW": 0.916,
+     "payloadBpsMean": 0.641
+    }
+   },
+   "byChannel": {
+    "GUILD": {
+     "payloadBpsTW": 1.397,
+     "chargedBpsTW": 1.832
+    },
+    "PARTY": {
+     "payloadBpsTW": 0.272,
+     "chargedBpsTW": 0.411
+    },
+    "RAID": {
+     "payloadBpsTW": 0.027,
+     "chargedBpsTW": 0.041
+    },
+    "WHISPER": {
+     "payloadBpsTW": 11.82,
+     "chargedBpsTW": 14.772
+    },
+    "BNET": {
+     "payloadBpsTW": 20.226,
+     "chargedBpsTW": 25.719
+    }
+   },
+   "byKindChannelTW": {
+    "B": {
+     "GUILD": 0.172,
+     "PARTY": 0.271,
+     "RAID": 0.027,
+     "WHISPER": 0.828,
+     "BNET": 1.485
+    },
+    "S": {
+     "GUILD": 0.012,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 2.25,
+     "BNET": 3.265
+    },
+    "W": {
+     "GUILD": 0.005,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "E-P": {
+     "GUILD": 0.386,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 3.638,
+     "BNET": 5.442
+    },
+    "E-R": {
+     "GUILD": 0.274,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 1.723,
+     "BNET": 3.199
+    },
+    "E-V": {
+     "GUILD": 0.523,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 3.097,
+     "BNET": 6.419
+    },
+    "E-D": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "K": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "M": {
+     "GUILD": 0.025,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.285,
+     "BNET": 0.415
+    }
+   }
+  },
+  {
+   "id": "k3_1800s",
+   "label": "entangled-realm K=3 (1800s)",
+   "scenario": "entangled-realm",
+   "k": 3,
+   "players": 20000,
+   "adopters": 20000,
+   "duration": 1800,
+   "wallSec": 157.11,
+   "items": {
+    "posts": 112,
+    "replies": 107,
+    "votes": 356,
+    "trackedCerts": 256,
+    "evicted": 0
+   },
+   "tx": {
+    "payloadBpsTW": 39.407,
+    "chargedBpsTW": 49.873,
+    "payloadBpsMean": 37.425,
+    "chargedBpsMean": 47.56,
+    "p99Bps": 86.58,
+    "max1sInclOverhead": 705
+   },
+   "convergence": {
+    "postsFinal": 0.9064,
+    "votesFinal": 0.7881,
+    "postsSteady": 1,
+    "votesSteady": 0.9999,
+    "digestAgreement": 0.4582,
+    "distinctDigests": 4333,
+    "q90PostsWithinPct": 51.79,
+    "q90PostsP95": 983.6,
+    "q90VotesWithinPct": 17.98,
+    "q90VotesP95": 785.9,
+    "coldJoinP95": 1234.5
+   },
+   "store": {
+    "evicted": 0,
+    "rejectedQuota": 0,
+    "rejectedSchema": 0,
+    "accepted": 6153168
+   },
+   "boundaryGuildPct": 100,
+   "byKind": {
+    "B": {
+     "payloadBpsTW": 2.747,
+     "chargedBpsTW": 4.067,
+     "payloadBpsMean": 3.28
+    },
+    "S": {
+     "payloadBpsTW": 6.48,
+     "chargedBpsTW": 8.078,
+     "payloadBpsMean": 7.347
+    },
+    "W": {
+     "payloadBpsTW": 0.008,
+     "chargedBpsTW": 0.018,
+     "payloadBpsMean": 0.013
+    },
+    "E-P": {
+     "payloadBpsTW": 12.656,
+     "chargedBpsTW": 15.513,
+     "payloadBpsMean": 11.537
+    },
+    "E-R": {
+     "payloadBpsTW": 5.768,
+     "chargedBpsTW": 7.148,
+     "payloadBpsMean": 5.013
+    },
+    "E-V": {
+     "payloadBpsTW": 10.925,
+     "chargedBpsTW": 13.994,
+     "payloadBpsMean": 9.503
+    },
+    "E-D": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "K": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "M": {
+     "payloadBpsTW": 0.822,
+     "chargedBpsTW": 1.056,
+     "payloadBpsMean": 0.731
+    }
+   },
+   "byChannel": {
+    "GUILD": {
+     "payloadBpsTW": 1.561,
+     "chargedBpsTW": 2.049
+    },
+    "PARTY": {
+     "payloadBpsTW": 0.256,
+     "chargedBpsTW": 0.387
+    },
+    "RAID": {
+     "payloadBpsTW": 0.024,
+     "chargedBpsTW": 0.037
+    },
+    "WHISPER": {
+     "payloadBpsTW": 13.628,
+     "chargedBpsTW": 17.011
+    },
+    "BNET": {
+     "payloadBpsTW": 23.938,
+     "chargedBpsTW": 30.388
+    }
+   },
+   "byKindChannelTW": {
+    "B": {
+     "GUILD": 0.201,
+     "PARTY": 0.255,
+     "RAID": 0.024,
+     "WHISPER": 0.792,
+     "BNET": 1.475
+    },
+    "S": {
+     "GUILD": 0.016,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 2.675,
+     "BNET": 3.79
+    },
+    "W": {
+     "GUILD": 0.007,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0.001
+    },
+    "E-P": {
+     "GUILD": 0.496,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 4.748,
+     "BNET": 7.412
+    },
+    "E-R": {
+     "GUILD": 0.261,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 1.88,
+     "BNET": 3.627
+    },
+    "E-V": {
+     "GUILD": 0.553,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 3.215,
+     "BNET": 7.157
+    },
+    "E-D": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "K": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "M": {
+     "GUILD": 0.027,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.318,
+     "BNET": 0.478
+    }
+   }
+  },
+  {
+   "id": "k4_1800s",
+   "label": "entangled-realm K=4 (1800s)",
+   "scenario": "entangled-realm",
+   "k": 4,
+   "players": 20000,
+   "adopters": 20000,
+   "duration": 1800,
+   "wallSec": 176.65,
+   "items": {
+    "posts": 151,
+    "replies": 148,
+    "votes": 434,
+    "trackedCerts": 256,
+    "evicted": 0
+   },
+   "tx": {
+    "payloadBpsTW": 44.381,
+    "chargedBpsTW": 56.021,
+    "payloadBpsMean": 41.812,
+    "chargedBpsMean": 52.96,
+    "p99Bps": 92.86,
+    "max1sInclOverhead": 705
+   },
+   "convergence": {
+    "postsFinal": 0.8311,
+    "votesFinal": 0.7011,
+    "postsSteady": 0.9887,
+    "votesSteady": 0.9902,
+    "digestAgreement": 0.0137,
+    "distinctDigests": 8101,
+    "q90PostsWithinPct": 37.41,
+    "q90PostsP95": 1050.2,
+    "q90VotesWithinPct": 6.45,
+    "q90VotesP95": 900.2,
+    "coldJoinP95": 1493.7
+   },
+   "store": {
+    "evicted": 0,
+    "rejectedQuota": 21723,
+    "rejectedSchema": 0,
+    "accepted": 7031805
+   },
+   "boundaryGuildPct": 100,
+   "byKind": {
+    "B": {
+     "payloadBpsTW": 2.639,
+     "chargedBpsTW": 3.904,
+     "payloadBpsMean": 3.143
+    },
+    "S": {
+     "payloadBpsTW": 7.577,
+     "chargedBpsTW": 9.449,
+     "payloadBpsMean": 8.187
+    },
+    "W": {
+     "payloadBpsTW": 0.033,
+     "chargedBpsTW": 0.07,
+     "payloadBpsMean": 0.031
+    },
+    "E-P": {
+     "payloadBpsTW": 16.162,
+     "chargedBpsTW": 19.732,
+     "payloadBpsMean": 14.673
+    },
+    "E-R": {
+     "payloadBpsTW": 6.4,
+     "chargedBpsTW": 7.932,
+     "payloadBpsMean": 5.638
+    },
+    "E-V": {
+     "payloadBpsTW": 10.7,
+     "chargedBpsTW": 13.825,
+     "payloadBpsMean": 9.362
+    },
+    "E-D": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "K": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "M": {
+     "payloadBpsTW": 0.87,
+     "chargedBpsTW": 1.11,
+     "payloadBpsMean": 0.777
+    }
+   },
+   "byChannel": {
+    "GUILD": {
+     "payloadBpsTW": 1.723,
+     "chargedBpsTW": 2.273
+    },
+    "PARTY": {
+     "payloadBpsTW": 0.238,
+     "chargedBpsTW": 0.36
+    },
+    "RAID": {
+     "payloadBpsTW": 0.023,
+     "chargedBpsTW": 0.035
+    },
+    "WHISPER": {
+     "payloadBpsTW": 15.37,
+     "chargedBpsTW": 19.141
+    },
+    "BNET": {
+     "payloadBpsTW": 27.027,
+     "chargedBpsTW": 34.212
+    }
+   },
+   "byKindChannelTW": {
+    "B": {
+     "GUILD": 0.239,
+     "PARTY": 0.237,
+     "RAID": 0.023,
+     "WHISPER": 0.722,
+     "BNET": 1.418
+    },
+    "S": {
+     "GUILD": 0.021,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 3.286,
+     "BNET": 4.27
+    },
+    "W": {
+     "GUILD": 0.03,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.001,
+     "BNET": 0.003
+    },
+    "E-P": {
+     "GUILD": 0.58,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 6.047,
+     "BNET": 9.535
+    },
+    "E-R": {
+     "GUILD": 0.283,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 2.008,
+     "BNET": 4.11
+    },
+    "E-V": {
+     "GUILD": 0.541,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 2.979,
+     "BNET": 7.18
+    },
+    "E-D": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "K": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "M": {
+     "GUILD": 0.029,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.328,
+     "BNET": 0.513
+    }
+   }
+  },
+  {
+   "id": "k5_1800s",
+   "label": "entangled-realm K=5 (1800s)",
+   "scenario": "entangled-realm",
+   "k": 5,
+   "players": 20000,
+   "adopters": 20000,
+   "duration": 1800,
+   "wallSec": 229.51,
+   "items": {
+    "posts": 190,
+    "replies": 166,
+    "votes": 433,
+    "trackedCerts": 256,
+    "evicted": 0
+   },
+   "tx": {
+    "payloadBpsTW": 45.979,
+    "chargedBpsTW": 57.941,
+    "payloadBpsMean": 43.281,
+    "chargedBpsMean": 54.728,
+    "p99Bps": 94.09,
+    "max1sInclOverhead": 714
+   },
+   "convergence": {
+    "postsFinal": 0.7625,
+    "votesFinal": 0.6645,
+    "postsSteady": 0.9739,
+    "votesSteady": 0.9257,
+    "digestAgreement": 0.0028,
+    "distinctDigests": 9193,
+    "q90PostsWithinPct": 29.78,
+    "q90PostsP95": 1101.6,
+    "q90VotesWithinPct": 1.15,
+    "q90VotesP95": 1004.2,
+    "coldJoinP95": 1498.1
+   },
+   "store": {
+    "evicted": 0,
+    "rejectedQuota": 9852,
+    "rejectedSchema": 0,
+    "accepted": 7142810
+   },
+   "boundaryGuildPct": 100,
+   "byKind": {
+    "B": {
+     "payloadBpsTW": 2.579,
+     "chargedBpsTW": 3.816,
+     "payloadBpsMean": 3.085
+    },
+    "S": {
+     "payloadBpsTW": 7.699,
+     "chargedBpsTW": 9.603,
+     "payloadBpsMean": 8.274
+    },
+    "W": {
+     "payloadBpsTW": 0.029,
+     "chargedBpsTW": 0.062,
+     "payloadBpsMean": 0.03
+    },
+    "E-P": {
+     "payloadBpsTW": 18.072,
+     "chargedBpsTW": 22.038,
+     "payloadBpsMean": 16.356
+    },
+    "E-R": {
+     "payloadBpsTW": 6.715,
+     "chargedBpsTW": 8.339,
+     "payloadBpsMean": 5.948
+    },
+    "E-V": {
+     "payloadBpsTW": 9.981,
+     "chargedBpsTW": 12.931,
+     "payloadBpsMean": 8.778
+    },
+    "E-D": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "K": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "M": {
+     "payloadBpsTW": 0.903,
+     "chargedBpsTW": 1.153,
+     "payloadBpsMean": 0.808
+    }
+   },
+   "byChannel": {
+    "GUILD": {
+     "payloadBpsTW": 1.671,
+     "chargedBpsTW": 2.201
+    },
+    "PARTY": {
+     "payloadBpsTW": 0.226,
+     "chargedBpsTW": 0.343
+    },
+    "RAID": {
+     "payloadBpsTW": 0.022,
+     "chargedBpsTW": 0.033
+    },
+    "WHISPER": {
+     "payloadBpsTW": 15.9,
+     "chargedBpsTW": 19.778
+    },
+    "BNET": {
+     "payloadBpsTW": 28.16,
+     "chargedBpsTW": 35.586
+    }
+   },
+   "byKindChannelTW": {
+    "B": {
+     "GUILD": 0.246,
+     "PARTY": 0.225,
+     "RAID": 0.022,
+     "WHISPER": 0.71,
+     "BNET": 1.376
+    },
+    "S": {
+     "GUILD": 0.024,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 3.399,
+     "BNET": 4.277
+    },
+    "W": {
+     "GUILD": 0.025,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.001,
+     "BNET": 0.003
+    },
+    "E-P": {
+     "GUILD": 0.607,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 6.713,
+     "BNET": 10.753
+    },
+    "E-R": {
+     "GUILD": 0.27,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 2.031,
+     "BNET": 4.414
+    },
+    "E-V": {
+     "GUILD": 0.471,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 2.71,
+     "BNET": 6.8
+    },
+    "E-D": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "K": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "M": {
+     "GUILD": 0.028,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.336,
+     "BNET": 0.539
+    }
+   }
+  },
+  {
+   "id": "k10_1800s",
+   "label": "entangled-realm K=10 (1800s)",
+   "scenario": "entangled-realm",
+   "k": 10,
+   "players": 20000,
+   "adopters": 20000,
+   "duration": 1800,
+   "wallSec": 276.42,
+   "items": {
+    "posts": 387,
+    "replies": 259,
+    "votes": 618,
+    "trackedCerts": 256,
+    "evicted": 0
+   },
+   "tx": {
+    "payloadBpsTW": 49.462,
+    "chargedBpsTW": 62.245,
+    "payloadBpsMean": 46.67,
+    "chargedBpsMean": 58.91,
+    "p99Bps": 98.16,
+    "max1sInclOverhead": 719
+   },
+   "convergence": {
+    "postsFinal": 0.527,
+    "votesFinal": 0.4747,
+    "postsSteady": 0.8445,
+    "votesSteady": 0.726,
+    "digestAgreement": 0.0033,
+    "distinctDigests": 10127,
+    "q90PostsWithinPct": 9.94,
+    "q90PostsP95": 1025.5,
+    "q90VotesWithinPct": 0.81,
+    "q90VotesP95": 971.8,
+    "coldJoinP95": 523.5
+   },
+   "store": {
+    "evicted": 0,
+    "rejectedQuota": 4502,
+    "rejectedSchema": 0,
+    "accepted": 8092190
+   },
+   "boundaryGuildPct": 90.2,
+   "byKind": {
+    "B": {
+     "payloadBpsTW": 2.488,
+     "chargedBpsTW": 3.681,
+     "payloadBpsMean": 2.992
+    },
+    "S": {
+     "payloadBpsTW": 8.187,
+     "chargedBpsTW": 10.214,
+     "payloadBpsMean": 8.654
+    },
+    "W": {
+     "payloadBpsTW": 0.036,
+     "chargedBpsTW": 0.077,
+     "payloadBpsMean": 0.037
+    },
+    "E-P": {
+     "payloadBpsTW": 21.573,
+     "chargedBpsTW": 26.313,
+     "payloadBpsMean": 19.442
+    },
+    "E-R": {
+     "payloadBpsTW": 6.923,
+     "chargedBpsTW": 8.569,
+     "payloadBpsMean": 6.303
+    },
+    "E-V": {
+     "payloadBpsTW": 9.336,
+     "chargedBpsTW": 12.194,
+     "payloadBpsMean": 8.416
+    },
+    "E-D": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "K": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "M": {
+     "payloadBpsTW": 0.919,
+     "chargedBpsTW": 1.197,
+     "payloadBpsMean": 0.826
+    }
+   },
+   "byChannel": {
+    "GUILD": {
+     "payloadBpsTW": 1.758,
+     "chargedBpsTW": 2.31
+    },
+    "PARTY": {
+     "payloadBpsTW": 0.205,
+     "chargedBpsTW": 0.31
+    },
+    "RAID": {
+     "payloadBpsTW": 0.021,
+     "chargedBpsTW": 0.031
+    },
+    "WHISPER": {
+     "payloadBpsTW": 16.987,
+     "chargedBpsTW": 21.132
+    },
+    "BNET": {
+     "payloadBpsTW": 30.49,
+     "chargedBpsTW": 38.46
+    }
+   },
+   "byKindChannelTW": {
+    "B": {
+     "GUILD": 0.265,
+     "PARTY": 0.203,
+     "RAID": 0.021,
+     "WHISPER": 0.682,
+     "BNET": 1.317
+    },
+    "S": {
+     "GUILD": 0.03,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 3.778,
+     "BNET": 4.378
+    },
+    "W": {
+     "GUILD": 0.029,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.002,
+     "BNET": 0.005
+    },
+    "E-P": {
+     "GUILD": 0.714,
+     "PARTY": 0.001,
+     "RAID": 0,
+     "WHISPER": 7.587,
+     "BNET": 13.272
+    },
+    "E-R": {
+     "GUILD": 0.265,
+     "PARTY": 0.001,
+     "RAID": 0,
+     "WHISPER": 1.963,
+     "BNET": 4.694
+    },
+    "E-V": {
+     "GUILD": 0.426,
+     "PARTY": 0.001,
+     "RAID": 0,
+     "WHISPER": 2.644,
+     "BNET": 6.266
+    },
+    "E-D": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "K": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "M": {
+     "GUILD": 0.029,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.331,
+     "BNET": 0.559
+    }
+   }
+  }
+ ]
+}

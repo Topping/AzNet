@@ -1,0 +1,18 @@
+{
+  "extends": "entangled-realm",
+  "name": "multiapp-store-full",
+  "description": "Multi-app full store stress (>MAX_ENVS=1500): 4 apps (~1,440 preseeded + live traffic) to exercise GC fair-share eviction and resurrection churn at 140 B/s.",
+  "engine": "abstract",
+  "players": 2000,
+  "duration": 1200,
+  "adoption": { "rate": 1.0 },
+  "activity": {
+    "activeWindow": [0.02, 0.5],
+    "apps": [
+      { "id": "scrolls", "installedShare": 1.0, "posts": 200, "repliesPerPost": 2, "votesPerPost": 4, "preseed": { "posts": 100, "repliesPerPost": 1, "votesPerPost": 2 } },
+      { "id": "quest-board", "installedShare": 1.0, "posts": 150, "repliesPerPost": 2, "votesPerPost": 4, "preseed": { "posts": 90, "repliesPerPost": 1, "votesPerPost": 2 } },
+      { "id": "trade-post", "installedShare": 1.0, "posts": 150, "repliesPerPost": 2, "votesPerPost": 4, "preseed": { "posts": 90, "repliesPerPost": 1, "votesPerPost": 2 } },
+      { "id": "guild-news", "installedShare": 1.0, "posts": 100, "repliesPerPost": 2, "votesPerPost": 4, "preseed": { "posts": 80, "repliesPerPost": 1, "votesPerPost": 2 } }
+    ]
+  }
+}

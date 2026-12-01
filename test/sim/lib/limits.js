@@ -31,6 +31,10 @@ function resolveProfile(client) {
     lockdownResult: (src.lockdown && src.lockdown.result) || 11,
     restrictedResult: (src.restrictedAccounts && src.restrictedAccounts.result) || 9,
     maxFrame: (src.maxFrameBytes && src.maxFrameBytes.value) || 255,
+    bnetBucket: (src.bnetThrottle && src.bnetThrottle.burst) ? {
+      burst: src.bnetThrottle.burst, perSec: src.bnetThrottle.perSec, result: src.bnetThrottle.result || 3,
+    } : null,
+    bnetNumericResult: !!src.bnetNumericResult,
   };
   // Everything the data file does not mark as verified, plus this simulator's own assumptions.
   const unverified = [];
@@ -54,7 +58,10 @@ class ClientLimits {
     const b = this.p.prefixBucket;
     this.tok = b ? new Float32Array(n).fill(b.burst) : null;
     this.tokAt = b ? new Float64Array(n) : null;
-    this.counts = { throttled: 0, invalidChatType: 0, lockdownBlocked: 0, receiveOnlyBlocked: 0 };
+    const bb = this.p.bnetBucket;
+    this.bnetTok = bb ? new Float32Array(n).fill(bb.burst) : null;
+    this.bnetTokAt = bb ? new Float64Array(n) : null;
+    this.counts = { throttled: 0, bnetThrottled: 0, invalidChatType: 0, lockdownBlocked: 0, receiveOnlyBlocked: 0 };
     // Trial / veteran accounts can receive addon messages but not send them.
     this.receiveOnly = new Uint8Array(n);
     const share = (sc.adoption && sc.adoption.receiveOnlyShare) || 0;
@@ -72,6 +79,17 @@ class ClientLimits {
     if (this.receiveOnly[s]) { this.counts.receiveOnlyBlocked++; return p.restrictedResult; }
     if (chan === CH.YELL && !p.yell) { this.counts.invalidChatType++; return p.yellResult; }
     if (p.lockdownBlocksSends && w.combat[player] && w.instance[player]) { this.counts.lockdownBlocked++; return p.lockdownResult; }
+    if (chan === CH.BNET && this.bnetTok) {
+      const bb = p.bnetBucket;
+      const tok = Math.min(bb.burst, this.bnetTok[s] + (t - this.bnetTokAt[s]) * bb.perSec);
+      this.bnetTokAt[s] = t;
+      if (tok < 1) {
+        this.bnetTok[s] = tok;
+        this.counts.throttled++;
+        this.counts.bnetThrottled++;
+        if (p.enforce) return bb.result;
+      } else this.bnetTok[s] = tok - 1;
+    }
     const b = p.prefixBucket;
     if (b) {
       const exempt = (chan === CH.BNET && b.bnetExempt) ||

@@ -55,6 +55,7 @@ function steps(out, quick) {
     ladder('degree-low', '5 friends online', 'entangled-realm-low', '0.05,0.15,0.5,1', 2, [], { cores: scale(4), memMB: 2000, jobFlag: '--jobs', priority: 1 }),
     ladder('degree-high', '25 friends online', 'entangled-realm-high', '0.05,0.15,0.5,1', 2, [], { cores: scale(6), memMB: 5500, jobFlag: '--jobs', priority: 1 }),
     { name: 'standard profile', id: 'standard', args: [SIM, '--profile', 'standard', '--check', TARGETS, '--out', o('standard')], kind: 'budget', cores: Math.min(cores, scale(8)), memMB: 3800, jobFlag: '--jobs', priority: 1 },
+    { name: 'exploratory (Step 0)', id: 'exploratory', args: [SIM, '--profile', 'exploratory', '--out', o('exploratory')], kind: 'info', cores: Math.min(cores, scale(8)), memMB: 6000, jobFlag: '--jobs', priority: 1 },
     // The guard is generated from the full profile (10 seeds, micro-scenarios); checking it with fewer seeds
     // moves the tier means by a few percent and fails rows that did not regress, so use the same profile.
     { name: 'load-sim guard', id: 'loadsim-guard', args: ['test/run-sims.js', '--profile', 'full', '--check', GUARD], kind: 'budget', cores, memMB: 16000, jobFlag: '--concurrency', priority: 4 },
@@ -87,6 +88,10 @@ function stepResult(r) {
     const out = [...t.matchAll(/^\s+(\S+)\s+Gate FAIL:.*out: (.*)$/gm)].map(x => `${x[1]}: ${x[2]}`);
     return m ? `${m[2]}/${m[3]} metrics within tolerance${out.length ? ' | out: ' + out.join('; ') : ''}` : 'no gate line';
   }
+  if (r.kind === 'info') {
+    const m = t.match(/(\d+)\s+run\(s\)/);
+    return `${m ? m[1] + ' exploratory runs' : 'info'} (non-gating)`;
+  }
   const lines = [...t.matchAll(/Budget check: .*? - (\d+) pass, (\d+) FAIL(?: \((\d+) hard\))?, (\d+) not measured/g)];
   if (!lines.length) return r.code === 0 ? 'ok' : 'no budget line (see log)';
   return lines.map(m => `${m[1]} pass, ${m[2]} FAIL${m[3] ? ` (${m[3]} hard)` : ''}, ${m[4]} n/m`).join(' | ');
@@ -111,6 +116,9 @@ function plateau(sweep, label) {
     ['TX B/s per client, mean (R4)', get(s, 'avgClientTxBps'), '50', 1],
     ['TX B/s per client, p99 (R3)', get(s, 'perClient.txBytesPerSec.avg.p99'), '200', 0],
     ['posts / votes converged % (H5)', [get(s, 'convergence.postsPct'), get(s, 'convergence.votesPct')], '99', 1],
+    ['posts / votes q90 <= T % (Q1/Q2)', [get(s, 'convergence.timely.posts.withinTSecPct'), get(s, 'convergence.timely.votes.withinTSecPct')], '90 (info)', 1],
+    ['posts / votes q90 p95 (Q3/Q4)', [get(s, 'convergence.timely.posts.to90pct.p95'), get(s, 'convergence.timely.votes.to90pct.p95')], '180s (info)', 1],
+    ['cold-join p95 (Q5)', get(s, 'coldJoin.p95'), '720s (info)', 1],
     ['one digest, largest group % (H6)', get(s, 'convergence.digest.largestGroupPct'), '100', 1],
   ];
   const out = [`  ${label} (adoption ${top.params['adoption.rate']}, mean of seeds)`.padEnd(48) + 'value'.padStart(14) + '  limit'];
@@ -126,10 +134,10 @@ function scaling(sweep) {
 
 function ladderTable(sweep, label) {
   if (!sweep || !sweep.results) return [];
-  const out = [`  ${label}: adoption  posts conv.  TX B/s mean  whispers/s p99  C1 reach %`];
+  const out = [`  ${label}: adoption  posts conv.  q90<=T%  cold.p95  TX B/s mean  whispers/s p99  C1 reach %`];
   for (const r of sweep.results) {
     const s = r.summary.shared || {};
-    out.push(`    ${String(r.params['adoption.rate']).padStart(13)}${num(get(s, 'convergence.postsPct'), 1).padStart(13)}${num(get(s, 'avgClientTxBps'), 1).padStart(13)}${num(get(s, 'clientLimits.whisperMsgsPerSecOver60s.p99'), 2).padStart(16)}${num(get(s, 'boundary.guildReachedOfConnectedPct'), 1).padStart(12)}`);
+    out.push(`    ${String(r.params['adoption.rate']).padStart(13)}${num(get(s, 'convergence.postsPct'), 1).padStart(13)}${num(get(s, 'convergence.timely.posts.withinTSecPct'), 1).padStart(9)}${num(get(s, 'coldJoin.p95'), 1).padStart(10)}${num(get(s, 'avgClientTxBps'), 1).padStart(13)}${num(get(s, 'clientLimits.whisperMsgsPerSecOver60s.p99'), 2).padStart(16)}${num(get(s, 'boundary.guildReachedOfConnectedPct'), 1).padStart(12)}`);
   }
   return out;
 }
@@ -199,6 +207,22 @@ async function main() {
     L.push(...scaling(readJson(path.join(args.out, 'ladder-abstract', 'entangled-realm.sweep.adoption_rate.json'))));
     L.push('');
     L.push(...ladderTable(readJson(path.join(args.out, 'ladder-lua', 'entangled-realm.sweep.adoption_rate.json')), 'Real Lua'));
+    const exp = readJson(path.join(args.out, 'exploratory', 'profile-exploratory.json'));
+    if (exp && exp.results) {
+      L.push('');
+      L.push('  Exploratory (Step 0, pre-Step-1, non-gating):');
+      const s8 = (exp.scaling || []).find(x => x.name === 'adoption: avg TX B/s per client');
+      if (s8) L.push(`    scaled-ladder S8 exponent (target <= 0.15): ${num(s8.exponent, 3)}`);
+      for (const r of exp.results) {
+        if (!r.summary) continue;
+        if (/^entangled-realm-scaled/.test(r.label)) continue;
+        const s = r.summary;
+        const dg = num((s.convergence && s.convergence.digestAgreement) * 100, 1);
+        const tx = num(s.client && s.client.txBytesPerSec && s.client.txBytesPerSec.avg, 1);
+        const ev = (s.items && s.items.evicted) || 0;
+        L.push(`    ${r.label.padEnd(40)} TX=${tx} B/s  dg=${dg}%  evicted=${ev}`);
+      }
+    }
   }
   L.push('');
   const failed = results.filter(r => r.code !== 0);

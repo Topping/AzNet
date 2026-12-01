@@ -83,6 +83,7 @@ const DEFAULTS = {
     titleLen: [20, 70], bodyLenMean: 140, bodyLenSigma: 0.9, replyLenMean: 60,
     preseed: { posts: 0, votesPerPost: 0 },      // content already converged before t=0
     script: null,                                // [{ t, kind: 'P'|'R'|'V'|'VC'|'cold-login'|'logout'|'login'|'party' }] single events
+    apps: null,                                  // optional array of per-app specs for multiapp-* scenarios
   },
 
   // Protocol constants. Applied to the real Lua where the addon exposes them
@@ -90,12 +91,19 @@ const DEFAULTS = {
   protocol: {
     beaconGuildSec: null, beaconYellSec: null, beaconFriendsSec: null, syncPeerCooldown: null,
     rateBytesPerSec: null, burstBytes: null,
+    maxEnvs: null, gcTarget: null, ttlSeconds: null,
   },
+
+  // Relay policy for multi-app: 'all' (D3, default) or 'installers' (D2, only store/relay installed apps).
+  relayPolicy: 'all',
+
+  // Optional mixed-version cohorts: { cohorts: [{ id, share, strict, emitExt, extBeacon, extPostShare }] }
+  versionMix: null,
 
   // The server only forwards addon frames to clients that registered the prefix.
   server: { deliverToNonAdopters: false },
 
-  metrics: { sampleSec: 5, trackedPosts: 64, coldConvergeShare: 0.95 },
+  metrics: { sampleSec: 5, trackedPosts: 64, coldConvergeShare: 0.95, timelySec: 240 },
 
   trace: { enabled: true, maxNodes: 6000, maxClusters: 1500, maxMessages: 60000, featured: 6 },
 };
@@ -141,8 +149,9 @@ function setPath(obj, dotted, value) {
   const parts = dotted.split('.');
   let o = obj;
   for (let i = 0; i < parts.length - 1; i++) {
-    if (!isObj(o[parts[i]])) o[parts[i]] = {};
-    o = o[parts[i]];
+    const k = parts[i];
+    if (!o[k] || typeof o[k] !== 'object') o[k] = {};
+    o = o[k];
   }
   o[parts[parts.length - 1]] = value;
 }
@@ -155,7 +164,7 @@ function getPath(obj, dotted) {
 
 // overrides: { 'a.b': value, ... } applied last.
 function loadScenario(nameOrFile, overrides = {}) {
-  const sc = merge(DEFAULTS, nameOrFile ? readScenarioFile(nameOrFile) : {});
+  const sc = merge(structuredClone(DEFAULTS), nameOrFile ? readScenarioFile(nameOrFile) : {});
   for (const [k, v] of Object.entries(overrides)) setPath(sc, k, v);
   validate(sc);
   return sc;
@@ -169,6 +178,7 @@ function validate(sc) {
   if (!(sc.realms.count >= 1)) bad('realms.count must be >= 1');
   if (!(sc.step > 0 && sc.step <= 1)) bad('step must be in (0, 1]');
   if (!['auto', 'lua', 'abstract'].includes(sc.engine)) bad('engine must be auto | lua | abstract');
+  if (!['all', 'installers'].includes(sc.relayPolicy)) bad('relayPolicy must be all | installers');
 }
 
 module.exports = { DEFAULTS, loadScenario, listPresets, merge, setPath, getPath, parseValue, SCENARIO_DIR };

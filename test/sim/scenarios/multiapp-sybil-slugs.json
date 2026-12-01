@@ -1,0 +1,16 @@
+{
+  "extends": "entangled-realm",
+  "name": "multiapp-sybil-slugs",
+  "description": "Multi-app Sybil slug proliferation: 6 authors spreading 240 posts across 12 slugs (20/slug) alongside heavy scrolls traffic past MAX_ENVS=1500.",
+  "engine": "abstract",
+  "players": 2000,
+  "duration": 900,
+  "adoption": { "rate": 1.0 },
+  "activity": {
+    "activeWindow": [0.02, 0.6],
+    "apps": [
+      { "id": "scrolls", "installedShare": 1.0, "posts": 260, "repliesPerPost": 2, "votesPerPost": 3 },
+      { "id": "sybil", "installedShare": 1.0, "slugs": 12, "authors": { "count": 6 }, "postsPerSlug": 20, "repliesPerPost": 0, "votesPerPost": 0 }
+    ]
+  }
+}

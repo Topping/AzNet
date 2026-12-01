@@ -349,3 +349,140 @@ test('Rulesets: a Battle.net friend on another ruleset is learned as foreign fro
   const cert = nina.exec('return AzNet.Wire.EncodeCert(AzNet.Store.MyCert())');
   assert.equal(pete.exec(`return tostring((AzNet.Store.IngestCert(AzNet.Wire.DecodeCert(${luaStr(cert)}))))`), 'false', 'cert refused across rulesets');
 });
+
+test('Step 1A BNET throttle (numeric 3/8), non-throttle error codes, and conservative BNET message bucket', () => {
+  const world = createWorld();
+  const alice = world.addPlayer('Alice', { faction: 'Alliance', guild: 'G1', zone: 'Stormwind' });
+  const bob = world.addPlayer('Bob', { faction: 'Horde', guild: 'G2', zone: 'Orgrimmar' });
+  world.linkBNet('Alice', 'Bob');
+
+  // Restore real Wire defaults on Alice so conservative BNET bucket & rate limits are exercised
+  const res = alice.json(`(function()
+    local W = AzNet.Wire
+    W.RATE_BYTES_PER_SEC = 140
+    W.BURST_BYTES = 600
+    W.MSG_BURST = 3
+    W.MSG_PER_SEC = 0.19
+    W.PACK = false
+
+    local queue = { 3, 8, 0, 4, false }
+    local sentLog = {}
+    C_BattleNet.SendGameData = function(gid, prefix, text)
+      local r = table.remove(queue, 1)
+      if r == nil then r = 0 end
+      if r == 0 then sentLog[#sentLog + 1] = text end
+      return r
+    end
+
+    W.Enqueue("B\\t1N1\\ta", "BNET", ${bob.gameAccountID}, W.PRI_NORMAL, "bn_1")
+    W.Enqueue("B\\t1N1\\tb", "BNET", ${bob.gameAccountID}, W.PRI_NORMAL, "bn_2")
+    W.Enqueue("B\\t1N1\\tc", "BNET", ${bob.gameAccountID}, W.PRI_NORMAL, "bn_3")
+    W.Enqueue("X\\tguild", "GUILD", nil, W.PRI_NORMAL, "g_1")
+
+    -- Flush 1: hits numeric 3 -> throttledOut=1, GUILD not yet sent in same Flush, bn_1 retained
+    W.Flush(AzNet.MonoTime() + 1)
+    local thr1 = W.stats.throttledOut
+    local err1 = W.stats.sendErrors
+
+    -- Flush 2 (+3s so bnet bucket refills >= 1): hits numeric 8 -> throttledOut=2, err=0
+    W.Flush(AzNet.MonoTime() + 4)
+    local thr2 = W.stats.throttledOut
+    local err2 = W.stats.sendErrors
+
+    -- GUILD must remain unblocked even while BNET was throttled
+    W.Flush(AzNet.MonoTime() + 4.1)
+    local qAfterGuild = W.QueueDepth()
+
+    -- Flush 3..5 (+3s each so conservative 0.45/s BNET bucket refills): bn_1 succeeds (0), bn_2 drops on 4, bn_3 drops on false
+    W.Flush(AzNet.MonoTime() + 7.5)
+    W.Flush(AzNet.MonoTime() + 10.5)
+    W.Flush(AzNet.MonoTime() + 13.5)
+    local qAfterAll = W.QueueDepth()
+
+    -- Conservative BNET bucket burst <= 6 over 2s
+    for i = 1, 15 do
+      W.Enqueue("B\\t1N1\\ts_" .. i, "BNET", ${bob.gameAccountID}, W.PRI_LOW, "b_" .. i)
+    end
+    local beforeBurst = #sentLog
+    for s = 0, 4 do
+      W.Flush(AzNet.MonoTime() + 30 + s * 0.5)
+    end
+    local burstSent = #sentLog - beforeBurst
+
+    return {
+      thr1 = thr1, err1 = err1,
+      thr2 = thr2, err2 = err2,
+      qAfterGuild = qAfterGuild,
+      qAfterAll = qAfterAll,
+      finalErr = W.stats.sendErrors,
+      finalThr = W.stats.throttledOut,
+      burstSent = burstSent,
+      bn1Sent = sentLog[1] == "B\\t1N1\\ta",
+    }
+  end)()`);
+
+  assert.equal(res.thr1, 1);
+  assert.equal(res.err1, 0);
+  assert.equal(res.thr2, 2);
+  assert.equal(res.err2, 0);
+  assert.ok(res.qAfterGuild <= 3, 'GUILD frame not wedged by BNET throttle');
+  assert.equal(res.qAfterAll, 0);
+  assert.equal(res.finalErr, 2);
+  assert.equal(res.finalThr, 2);
+  assert.equal(res.bn1Sent, true);
+  assert.ok(res.burstSent >= 1 && res.burstSent <= 6, `Expected conservative BNET burst <= 6, got ${res.burstSent}`);
+});
+
+test('Step 1B BNET DRR fairness across CONTROL, noisy, and scrolls with numeric throttle 3/8', () => {
+  const world = createWorld();
+  const alice = world.addPlayer('Alice', { faction: 'Alliance', guild: 'G1', zone: 'Stormwind' });
+  const bob = world.addPlayer('Bob', { faction: 'Horde', guild: 'G2', zone: 'Orgrimmar' });
+  world.linkBNet('Alice', 'Bob');
+
+  const res = alice.json(`(function()
+    local W = AzNet.Wire
+    W.RATE_BYTES_PER_SEC = 140
+    W.BURST_BYTES = 600
+    W.MSG_BURST = 3
+    W.MSG_PER_SEC = 0.19
+    W.BNET_MSG_BURST = 5
+    W.BNET_MSG_PER_SEC = 0.50
+
+    assert(AzNet.RegisterApp({ id = "noisy" }))
+    assert(AzNet.RegisterApp({ id = "scrolls" }))
+
+    local thrSeq = { 3, 0, 8 }
+    local sentLog = {}
+    C_BattleNet.SendGameData = function(gid, prefix, text)
+      local code = table.remove(thrSeq, 1)
+      if code == nil then code = 0 end
+      if code == 0 then sentLog[#sentLog + 1] = text end
+      return code
+    end
+
+    for i = 1, 20 do
+      W.Enqueue("E\\tP\\tnoisy_" .. i .. "_" .. string.rep("n", 110), "BNET", ${bob.gameAccountID}, W.PRI_LOW, "bn_n_" .. i, true, { app = "noisy", from = "P1" })
+    end
+    for i = 1, 6 do
+      W.Enqueue("E\\tP\\tscrolls_" .. i .. "_" .. string.rep("s", 110), "BNET", ${bob.gameAccountID}, W.PRI_LOW, "bn_s_" .. i, true, { app = "scrolls", from = "P2" })
+    end
+    W.Enqueue(AzNet.Sync.MakeBeacon(), "BNET", ${bob.gameAccountID}, W.PRI_NORMAL, "bn_ctl")
+
+    for s = 1, 40 do
+      W.Flush(AzNet.MonoTime() + s * 0.5)
+    end
+
+    local ctlCount, scCount, noCount = 0, 0, 0
+    for _, line in ipairs(sentLog) do
+      if line:sub(1, 2) == "B\\t" then ctlCount = ctlCount + 1
+      elseif line:find("scrolls_", 1, true) then scCount = scCount + 1
+      elseif line:find("noisy_", 1, true) then noCount = noCount + 1 end
+    end
+    return { ctlCount = ctlCount, scCount = scCount, noCount = noCount, thr = W.stats.throttledOut }
+  end)()`);
+
+  assert.equal(res.thr, 2);
+  assert.ok(res.ctlCount >= 1, `CONTROL must send over BNET (got ${res.ctlCount})`);
+  assert.ok(res.scCount >= 2, `scrolls must share BNET fairly (got ${res.scCount})`);
+  assert.ok(res.noCount >= 2, `noisy must also make progress (got ${res.noCount})`);
+});

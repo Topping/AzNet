@@ -161,10 +161,18 @@ class MetricsTap {
     return true;
   }
 
-  newItem(kind, author, t) {
+  _clear(s, item) {
+    const wi = s * this.W + (item >>> 5), bit = 1 << (item & 31);
+    if (!(this.hold[wi] & bit)) return false;
+    this.hold[wi] &= ~bit;
+    return true;
+  }
+
+  newItem(kind, author, t, extra) {
     const cls = CLS[kind], idx = this._addItem(cls);
-    const a = this._rec(5); let n = this.log.n;
-    a[n++] = O.NEW_ITEM; a[n++] = cls; a[n++] = author; a[n++] = t; a[n++] = idx; this.log.n = n;
+    const appId = this.world.appId ? this.world.appId((extra && extra.app) || 'scrolls') : 0;
+    const a = this._rec(6); let n = this.log.n;
+    a[n++] = O.NEW_ITEM; a[n++] = cls; a[n++] = author; a[n++] = t; a[n++] = idx; a[n++] = appId; this.log.n = n;
     return idx;
   }
   has(player, item) {
@@ -175,6 +183,12 @@ class MetricsTap {
     if (!this._set(this.world.slot[player], item)) return false;
     const a = this._rec(4); let n = this.log.n;
     a[n++] = O.GAIN; a[n++] = player; a[n++] = item; a[n++] = t; this.log.n = n;
+    return true;
+  }
+  lose(player, item) {
+    if (!this._clear(this.world.slot[player], item)) return false;
+    const a = this._rec(3); let n = this.log.n;
+    a[n++] = O.LOSE; a[n++] = player; a[n++] = item; this.log.n = n;
     return true;
   }
   gainCert(player, author, t) {

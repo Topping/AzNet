@@ -1,0 +1,30 @@
+{
+  "extends": "entangled-realm",
+  "name": "multiapp-raidnight",
+  "description": "Multi-app raid night: 100 concurrent 40-player raids running a high-rate raid-dkp app (~2.78 items/s) with realm scope vs --set activity.apps.1.scope=group.",
+  "engine": "abstract",
+  "players": 20000,
+  "duration": 900,
+  "adoption": { "rate": 1.0 },
+  "sessions": {
+    "initialOnline": 0.5,
+    "meanSessionMin": 60,
+    "coldJoin": { "share": 0.02, "window": [0.05, 0.95] }
+  },
+  "groups": {
+    "partyRatePerPlayerHour": 0.4,
+    "raidRatePerPlayerHour": 0,
+    "scheduled": [
+      { "at": [20, 90], "kind": "raid", "size": 40, "count": 100, "durationMin": 30, "fill": true }
+    ]
+  },
+  "behaviour": {
+    "combat": { "groupDuty": 0.6, "raidBurstSec": 180 }
+  },
+  "activity": {
+    "apps": [
+      { "id": "scrolls", "installedShare": 1.0, "scope": "realm", "posts": 40, "repliesPerPost": 2, "votesPerPost": 8 },
+      { "id": "raid-dkp", "installedShare": 0.4, "scope": "realm", "posts": 833, "repliesPerPost": 1, "votesPerPost": 1 }
+    ]
+  }
+}

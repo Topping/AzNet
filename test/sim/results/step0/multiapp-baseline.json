@@ -1,0 +1,3510 @@
+{
+ "generatedAt": "2026-11-30T16:14:06.455Z",
+ "results": [
+  {
+   "id": "mixed-version",
+   "label": "mixed-version",
+   "scenario": "mixed-version",
+   "k": null,
+   "players": 4000,
+   "adopters": 2000,
+   "duration": 900,
+   "wallSec": 1.73,
+   "items": {
+    "posts": 27,
+    "replies": 43,
+    "votes": 119,
+    "trackedCerts": 155,
+    "evicted": 0
+   },
+   "tx": {
+    "payloadBpsTW": 26.723,
+    "chargedBpsTW": 33.854,
+    "payloadBpsMean": 26.528,
+    "chargedBpsMean": 33.769,
+    "p99Bps": 71.62,
+    "max1sInclOverhead": 735
+   },
+   "convergence": {
+    "postsFinal": 0.7204,
+    "votesFinal": 0.8899,
+    "postsSteady": 0.758,
+    "votesSteady": 0.998,
+    "digestAgreement": 0.1766,
+    "distinctDigests": 271,
+    "q90PostsWithinPct": 51.85,
+    "q90PostsP95": 213.1,
+    "q90VotesWithinPct": 41.07,
+    "q90VotesP95": 325,
+    "coldJoinP95": 391.9
+   },
+   "store": {
+    "evicted": 0,
+    "rejectedQuota": 0,
+    "rejectedSchema": 5339,
+    "accepted": 186481
+   },
+   "boundaryGuildPct": 95.2,
+   "byKind": {
+    "B": {
+     "payloadBpsTW": 4.264,
+     "chargedBpsTW": 6.208,
+     "payloadBpsMean": 4.737
+    },
+    "S": {
+     "payloadBpsTW": 4.163,
+     "chargedBpsTW": 5.204,
+     "payloadBpsMean": 4.605
+    },
+    "W": {
+     "payloadBpsTW": 0.106,
+     "chargedBpsTW": 0.223,
+     "payloadBpsMean": 0.108
+    },
+    "E-P": {
+     "payloadBpsTW": 5.09,
+     "chargedBpsTW": 6.167,
+     "payloadBpsMean": 4.876
+    },
+    "E-R": {
+     "payloadBpsTW": 4.457,
+     "chargedBpsTW": 5.449,
+     "payloadBpsMean": 4.175
+    },
+    "E-V": {
+     "payloadBpsTW": 8.067,
+     "chargedBpsTW": 9.899,
+     "payloadBpsMean": 7.489
+    },
+    "E-D": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "K": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "M": {
+     "payloadBpsTW": 0.575,
+     "chargedBpsTW": 0.705,
+     "payloadBpsMean": 0.538
+    }
+   },
+   "byChannel": {
+    "GUILD": {
+     "payloadBpsTW": 2.058,
+     "chargedBpsTW": 2.735
+    },
+    "PARTY": {
+     "payloadBpsTW": 0.429,
+     "chargedBpsTW": 0.633
+    },
+    "RAID": {
+     "payloadBpsTW": 0.048,
+     "chargedBpsTW": 0.07
+    },
+    "WHISPER": {
+     "payloadBpsTW": 10.206,
+     "chargedBpsTW": 12.774
+    },
+    "BNET": {
+     "payloadBpsTW": 13.982,
+     "chargedBpsTW": 17.642
+    }
+   },
+   "byKindChannelTW": {
+    "B": {
+     "GUILD": 0.279,
+     "PARTY": 0.423,
+     "RAID": 0.047,
+     "WHISPER": 1.381,
+     "BNET": 2.135
+    },
+    "S": {
+     "GUILD": 0.006,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 1.73,
+     "BNET": 2.428
+    },
+    "W": {
+     "GUILD": 0.084,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.007,
+     "BNET": 0.015
+    },
+    "E-P": {
+     "GUILD": 0.382,
+     "PARTY": 0.002,
+     "RAID": 0,
+     "WHISPER": 2.194,
+     "BNET": 2.511
+    },
+    "E-R": {
+     "GUILD": 0.486,
+     "PARTY": 0.002,
+     "RAID": 0,
+     "WHISPER": 1.685,
+     "BNET": 2.284
+    },
+    "E-V": {
+     "GUILD": 0.788,
+     "PARTY": 0.002,
+     "RAID": 0.001,
+     "WHISPER": 2.974,
+     "BNET": 4.302
+    },
+    "E-D": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "K": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "M": {
+     "GUILD": 0.032,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.235,
+     "BNET": 0.307
+    }
+   }
+  },
+  {
+   "id": "multiapp-noisy",
+   "label": "multiapp-noisy",
+   "scenario": "multiapp-noisy",
+   "k": null,
+   "players": 4000,
+   "adopters": 4000,
+   "duration": 900,
+   "wallSec": 9.35,
+   "items": {
+    "posts": 42,
+    "replies": 68,
+    "votes": 494,
+    "trackedCerts": 256,
+    "evicted": 0
+   },
+   "tx": {
+    "payloadBpsTW": 41.747,
+    "chargedBpsTW": 52.22,
+    "payloadBpsMean": 41.302,
+    "chargedBpsMean": 51.839,
+    "p99Bps": 91.9,
+    "max1sInclOverhead": 705
+   },
+   "convergence": {
+    "postsFinal": 0.9554,
+    "votesFinal": 0.5298,
+    "postsSteady": 1,
+    "votesSteady": 1,
+    "digestAgreement": 0.0672,
+    "distinctDigests": 875,
+    "q90PostsWithinPct": 97.62,
+    "q90PostsP95": 187.4,
+    "q90VotesWithinPct": 83.69,
+    "q90VotesP95": 191.7,
+    "coldJoinP95": 320.6
+   },
+   "store": {
+    "evicted": 0,
+    "rejectedQuota": 0,
+    "rejectedSchema": 0,
+    "accepted": 839077
+   },
+   "boundaryGuildPct": 100,
+   "byKind": {
+    "B": {
+     "payloadBpsTW": 4.018,
+     "chargedBpsTW": 5.838,
+     "payloadBpsMean": 4.465
+    },
+    "S": {
+     "payloadBpsTW": 6.809,
+     "chargedBpsTW": 8.51,
+     "payloadBpsMean": 7.367
+    },
+    "W": {
+     "payloadBpsTW": 0.015,
+     "chargedBpsTW": 0.031,
+     "payloadBpsMean": 0.03
+    },
+    "E-P": {
+     "payloadBpsTW": 8.304,
+     "chargedBpsTW": 10.166,
+     "payloadBpsMean": 7.887
+    },
+    "E-R": {
+     "payloadBpsTW": 5.99,
+     "chargedBpsTW": 7.327,
+     "payloadBpsMean": 5.841
+    },
+    "E-V": {
+     "payloadBpsTW": 15.437,
+     "chargedBpsTW": 18.888,
+     "payloadBpsMean": 14.605
+    },
+    "E-D": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "K": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "M": {
+     "payloadBpsTW": 1.173,
+     "chargedBpsTW": 1.46,
+     "payloadBpsMean": 1.107
+    }
+   },
+   "byChannel": {
+    "GUILD": {
+     "payloadBpsTW": 2.442,
+     "chargedBpsTW": 3.171
+    },
+    "PARTY": {
+     "payloadBpsTW": 0.307,
+     "chargedBpsTW": 0.457
+    },
+    "RAID": {
+     "payloadBpsTW": 0.014,
+     "chargedBpsTW": 0.021
+    },
+    "WHISPER": {
+     "payloadBpsTW": 13.264,
+     "chargedBpsTW": 16.494
+    },
+    "BNET": {
+     "payloadBpsTW": 25.72,
+     "chargedBpsTW": 32.078
+    }
+   },
+   "byKindChannelTW": {
+    "B": {
+     "GUILD": 0.183,
+     "PARTY": 0.303,
+     "RAID": 0.014,
+     "WHISPER": 1.159,
+     "BNET": 2.36
+    },
+    "S": {
+     "GUILD": 0.011,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 2.35,
+     "BNET": 4.447
+    },
+    "W": {
+     "GUILD": 0.014,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0.001
+    },
+    "E-P": {
+     "GUILD": 0.495,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 3.102,
+     "BNET": 4.706
+    },
+    "E-R": {
+     "GUILD": 0.453,
+     "PARTY": 0.001,
+     "RAID": 0,
+     "WHISPER": 1.934,
+     "BNET": 3.603
+    },
+    "E-V": {
+     "GUILD": 1.234,
+     "PARTY": 0.003,
+     "RAID": 0,
+     "WHISPER": 4.341,
+     "BNET": 9.861
+    },
+    "E-D": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "K": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "M": {
+     "GUILD": 0.053,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.379,
+     "BNET": 0.741
+    }
+   },
+   "byApp": {
+    "scrolls": {
+     "items": {
+      "P": 40,
+      "R": 68,
+      "V": 266
+     },
+     "retainedItems": 374,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.9564,
+       "R": 0.8259,
+       "V": 0.875
+      },
+      "installedFinal": {
+       "P": 0.9564,
+       "R": 0.8259,
+       "V": 0.875
+      },
+      "steady": {
+       "P": 1,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 40,
+        "withinTSec": 39,
+        "withinTSecPct": 97.5,
+        "to90pct": {
+         "reached": 1,
+         "p50": 79.4,
+         "p95": 214
+        }
+       },
+       "R": {
+        "items": 42,
+        "withinTSec": 35,
+        "withinTSecPct": 83.33,
+        "to90pct": {
+         "reached": 0.833,
+         "p50": 57.9,
+         "p95": 168.5
+        }
+       },
+       "V": {
+        "items": 228,
+        "withinTSec": 192,
+        "withinTSecPct": 84.21,
+        "to90pct": {
+         "reached": 0.86,
+         "p50": 58.7,
+         "p95": 185.5
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 2509,
+       "reached": 1,
+       "p50": 32.6,
+       "p95": 90.1,
+       "max": 186,
+       "connectedPairs": 2349,
+       "reachedOfConnected": 1
+      }
+     }
+    },
+    "noisy-voter": {
+     "items": {
+      "P": 2,
+      "R": 0,
+      "V": 228
+     },
+     "retainedItems": 175,
+     "retainedPct": 76.09,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.9364,
+       "R": null,
+       "V": 0.1272
+      },
+      "installedFinal": {
+       "P": 0.9364,
+       "R": null,
+       "V": 0.1272
+      },
+      "steady": {
+       "P": 1,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 2,
+        "withinTSec": 2,
+        "withinTSecPct": 100,
+        "to90pct": {
+         "reached": 1,
+         "p50": 187.4,
+         "p95": 187.4
+        }
+       },
+       "R": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 5,
+        "withinTSec": 3,
+        "withinTSecPct": 60,
+        "to90pct": {
+         "reached": 0.6,
+         "p50": 176.4,
+         "p95": 191.7
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 157,
+       "reached": 1,
+       "p50": 25.1,
+       "p95": 118.9,
+       "max": 158.1,
+       "connectedPairs": 129,
+       "reachedOfConnected": 1
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "multiapp-niche-d3",
+   "label": "multiapp-niche (D3 relay-all)",
+   "scenario": "multiapp-niche",
+   "k": null,
+   "players": 4000,
+   "adopters": 4000,
+   "duration": 900,
+   "wallSec": 6.72,
+   "items": {
+    "posts": 59,
+    "replies": 67,
+    "votes": 168,
+    "trackedCerts": 233,
+    "evicted": 0
+   },
+   "tx": {
+    "payloadBpsTW": 38.18,
+    "chargedBpsTW": 47.96,
+    "payloadBpsMean": 37.824,
+    "chargedBpsMean": 47.689,
+    "p99Bps": 88.26,
+    "max1sInclOverhead": 705
+   },
+   "convergence": {
+    "postsFinal": 0.9581,
+    "votesFinal": 0.9126,
+    "postsSteady": 1,
+    "votesSteady": 1,
+    "digestAgreement": 0.3311,
+    "distinctDigests": 490,
+    "q90PostsWithinPct": 100,
+    "q90PostsP95": 113.8,
+    "q90VotesWithinPct": 90.73,
+    "q90VotesP95": 151.1,
+    "coldJoinP95": 537.6
+   },
+   "store": {
+    "evicted": 0,
+    "rejectedQuota": 0,
+    "rejectedSchema": 0,
+    "accepted": 635468
+   },
+   "boundaryGuildPct": 100,
+   "byKind": {
+    "B": {
+     "payloadBpsTW": 4.205,
+     "chargedBpsTW": 6.121,
+     "payloadBpsMean": 4.661
+    },
+    "S": {
+     "payloadBpsTW": 5.756,
+     "chargedBpsTW": 7.195,
+     "payloadBpsMean": 6.515
+    },
+    "W": {
+     "payloadBpsTW": 0.014,
+     "chargedBpsTW": 0.029,
+     "payloadBpsMean": 0.024
+    },
+    "E-P": {
+     "payloadBpsTW": 11.276,
+     "chargedBpsTW": 13.825,
+     "payloadBpsMean": 10.725
+    },
+    "E-R": {
+     "payloadBpsTW": 6.228,
+     "chargedBpsTW": 7.608,
+     "payloadBpsMean": 5.921
+    },
+    "E-V": {
+     "payloadBpsTW": 9.817,
+     "chargedBpsTW": 12.084,
+     "payloadBpsMean": 9.153
+    },
+    "E-D": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "K": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "M": {
+     "payloadBpsTW": 0.883,
+     "chargedBpsTW": 1.098,
+     "payloadBpsMean": 0.825
+    }
+   },
+   "byChannel": {
+    "GUILD": {
+     "payloadBpsTW": 2.049,
+     "chargedBpsTW": 2.654
+    },
+    "PARTY": {
+     "payloadBpsTW": 0.316,
+     "chargedBpsTW": 0.47
+    },
+    "RAID": {
+     "payloadBpsTW": 0.015,
+     "chargedBpsTW": 0.022
+    },
+    "WHISPER": {
+     "payloadBpsTW": 12.811,
+     "chargedBpsTW": 15.997
+    },
+    "BNET": {
+     "payloadBpsTW": 22.988,
+     "chargedBpsTW": 28.816
+    }
+   },
+   "byKindChannelTW": {
+    "B": {
+     "GUILD": 0.18,
+     "PARTY": 0.313,
+     "RAID": 0.015,
+     "WHISPER": 1.268,
+     "BNET": 2.429
+    },
+    "S": {
+     "GUILD": 0.019,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 2.141,
+     "BNET": 3.596
+    },
+    "W": {
+     "GUILD": 0.013,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0.001
+    },
+    "E-P": {
+     "GUILD": 0.61,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 4.199,
+     "BNET": 6.466
+    },
+    "E-R": {
+     "GUILD": 0.484,
+     "PARTY": 0.001,
+     "RAID": 0,
+     "WHISPER": 1.969,
+     "BNET": 3.773
+    },
+    "E-V": {
+     "GUILD": 0.708,
+     "PARTY": 0.002,
+     "RAID": 0,
+     "WHISPER": 2.926,
+     "BNET": 6.181
+    },
+    "E-D": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "K": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "M": {
+     "GUILD": 0.034,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.307,
+     "BNET": 0.542
+    }
+   },
+   "byApp": {
+    "scrolls": {
+     "items": {
+      "P": 30,
+      "R": 52,
+      "V": 118
+     },
+     "retainedItems": 200,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.9583,
+       "R": 0.8951,
+       "V": 0.9113
+      },
+      "installedFinal": {
+       "P": 0.9583,
+       "R": 0.8951,
+       "V": 0.9113
+      },
+      "steady": {
+       "P": 1,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 30,
+        "withinTSec": 30,
+        "withinTSecPct": 100,
+        "to90pct": {
+         "reached": 1,
+         "p50": 62.3,
+         "p95": 106.3
+        }
+       },
+       "R": {
+        "items": 42,
+        "withinTSec": 39,
+        "withinTSecPct": 92.86,
+        "to90pct": {
+         "reached": 0.952,
+         "p50": 74.3,
+         "p95": 142.1
+        }
+       },
+       "V": {
+        "items": 113,
+        "withinTSec": 104,
+        "withinTSecPct": 92.04,
+        "to90pct": {
+         "reached": 0.92,
+         "p50": 70,
+         "p95": 143.6
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 1647,
+       "reached": 1,
+       "p50": 24.2,
+       "p95": 52.4,
+       "max": 124.5,
+       "connectedPairs": 1647,
+       "reachedOfConnected": 1
+      }
+     }
+    },
+    "niche-3pct": {
+     "items": {
+      "P": 14,
+      "R": 13,
+      "V": 37
+     },
+     "retainedItems": 64,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.9561,
+       "R": 0.9119,
+       "V": 0.916
+      },
+      "installedFinal": {
+       "P": 0.9539,
+       "R": 0.9194,
+       "V": 0.9272
+      },
+      "steady": {
+       "P": 1,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 14,
+        "withinTSec": 14,
+        "withinTSecPct": 100,
+        "to90pct": {
+         "reached": 1,
+         "p50": 58.1,
+         "p95": 113.8
+        }
+       },
+       "R": {
+        "items": 10,
+        "withinTSec": 9,
+        "withinTSecPct": 90,
+        "to90pct": {
+         "reached": 1,
+         "p50": 60.2,
+         "p95": 245.5
+        }
+       },
+       "V": {
+        "items": 28,
+        "withinTSec": 23,
+        "withinTSecPct": 82.14,
+        "to90pct": {
+         "reached": 0.821,
+         "p50": 58,
+         "p95": 147
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 1096,
+       "reached": 1,
+       "p50": 27,
+       "p95": 70.6,
+       "max": 116.8,
+       "connectedPairs": 933,
+       "reachedOfConnected": 1
+      }
+     }
+    },
+    "niche-10pct": {
+     "items": {
+      "P": 15,
+      "R": 2,
+      "V": 13
+     },
+     "retainedItems": 30,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.9595,
+       "R": 0.9147,
+       "V": 0.915
+      },
+      "installedFinal": {
+       "P": 0.9662,
+       "R": 0.9271,
+       "V": 0.9242
+      },
+      "steady": {
+       "P": 1,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 15,
+        "withinTSec": 15,
+        "withinTSecPct": 100,
+        "to90pct": {
+         "reached": 1,
+         "p50": 48.1,
+         "p95": 116
+        }
+       },
+       "R": {
+        "items": 2,
+        "withinTSec": 2,
+        "withinTSecPct": 100,
+        "to90pct": {
+         "reached": 1,
+         "p50": 185.2,
+         "p95": 185.2
+        }
+       },
+       "V": {
+        "items": 10,
+        "withinTSec": 10,
+        "withinTSecPct": 100,
+        "to90pct": {
+         "reached": 1,
+         "p50": 56.9,
+         "p95": 191.7
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 1175,
+       "reached": 1,
+       "p50": 24.3,
+       "p95": 73.8,
+       "max": 112.2,
+       "connectedPairs": 961,
+       "reachedOfConnected": 1
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "multiapp-niche-d2",
+   "label": "multiapp-niche (D2 installers)",
+   "scenario": "multiapp-niche",
+   "k": null,
+   "players": 4000,
+   "adopters": 4000,
+   "duration": 900,
+   "wallSec": 5.37,
+   "items": {
+    "posts": 59,
+    "replies": 58,
+    "votes": 133,
+    "trackedCerts": 213,
+    "evicted": 0
+   },
+   "tx": {
+    "payloadBpsTW": 29.725,
+    "chargedBpsTW": 37.585,
+    "payloadBpsMean": 29.729,
+    "chargedBpsMean": 37.762,
+    "p99Bps": 73.27,
+    "max1sInclOverhead": 705
+   },
+   "convergence": {
+    "postsFinal": 0.499,
+    "votesFinal": 0.8965,
+    "postsSteady": 0.4178,
+    "votesSteady": 0.948,
+    "digestAgreement": 0.69,
+    "distinctDigests": 307,
+    "q90PostsWithinPct": 50.85,
+    "q90PostsP95": 82.5,
+    "q90VotesWithinPct": 94.53,
+    "q90VotesP95": 76.5,
+    "coldJoinP95": null
+   },
+   "store": {
+    "evicted": 0,
+    "rejectedQuota": 0,
+    "rejectedSchema": 0,
+    "accepted": 470580
+   },
+   "boundaryGuildPct": 55.3,
+   "byKind": {
+    "B": {
+     "payloadBpsTW": 4.142,
+     "chargedBpsTW": 6.069,
+     "payloadBpsMean": 4.616
+    },
+    "S": {
+     "payloadBpsTW": 4.655,
+     "chargedBpsTW": 5.818,
+     "payloadBpsMean": 5.524
+    },
+    "W": {
+     "payloadBpsTW": 0.029,
+     "chargedBpsTW": 0.06,
+     "payloadBpsMean": 0.039
+    },
+    "E-P": {
+     "payloadBpsTW": 6.261,
+     "chargedBpsTW": 7.657,
+     "payloadBpsMean": 5.932
+    },
+    "E-R": {
+     "payloadBpsTW": 5.515,
+     "chargedBpsTW": 6.727,
+     "payloadBpsMean": 5.193
+    },
+    "E-V": {
+     "payloadBpsTW": 8.488,
+     "chargedBpsTW": 10.478,
+     "payloadBpsMean": 7.837
+    },
+    "E-D": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "K": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "M": {
+     "payloadBpsTW": 0.635,
+     "chargedBpsTW": 0.777,
+     "payloadBpsMean": 0.587
+    }
+   },
+   "byChannel": {
+    "GUILD": {
+     "payloadBpsTW": 1.45,
+     "chargedBpsTW": 1.909
+    },
+    "PARTY": {
+     "payloadBpsTW": 0.314,
+     "chargedBpsTW": 0.467
+    },
+    "RAID": {
+     "payloadBpsTW": 0.014,
+     "chargedBpsTW": 0.021
+    },
+    "WHISPER": {
+     "payloadBpsTW": 10.493,
+     "chargedBpsTW": 13.182
+    },
+    "BNET": {
+     "payloadBpsTW": 17.453,
+     "chargedBpsTW": 22.005
+    }
+   },
+   "byKindChannelTW": {
+    "B": {
+     "GUILD": 0.142,
+     "PARTY": 0.311,
+     "RAID": 0.014,
+     "WHISPER": 1.319,
+     "BNET": 2.356
+    },
+    "S": {
+     "GUILD": 0.012,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 1.862,
+     "BNET": 2.781
+    },
+    "W": {
+     "GUILD": 0.025,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.001,
+     "BNET": 0.003
+    },
+    "E-P": {
+     "GUILD": 0.321,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 2.417,
+     "BNET": 3.524
+    },
+    "E-R": {
+     "GUILD": 0.392,
+     "PARTY": 0.001,
+     "RAID": 0,
+     "WHISPER": 1.891,
+     "BNET": 3.231
+    },
+    "E-V": {
+     "GUILD": 0.541,
+     "PARTY": 0.002,
+     "RAID": 0,
+     "WHISPER": 2.771,
+     "BNET": 5.174
+    },
+    "E-D": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "K": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "M": {
+     "GUILD": 0.018,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.233,
+     "BNET": 0.384
+    }
+   },
+   "byApp": {
+    "scrolls": {
+     "items": {
+      "P": 30,
+      "R": 55,
+      "V": 126
+     },
+     "retainedItems": 211,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.9767,
+       "R": 0.9284,
+       "V": 0.9462
+      },
+      "installedFinal": {
+       "P": 0.9767,
+       "R": 0.9284,
+       "V": 0.9462
+      },
+      "steady": {
+       "P": 1,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 30,
+        "withinTSec": 30,
+        "withinTSecPct": 100,
+        "to90pct": {
+         "reached": 1,
+         "p50": 49.3,
+         "p95": 82.5
+        }
+       },
+       "R": {
+        "items": 45,
+        "withinTSec": 45,
+        "withinTSecPct": 100,
+        "to90pct": {
+         "reached": 1,
+         "p50": 49.7,
+         "p95": 68
+        }
+       },
+       "V": {
+        "items": 121,
+        "withinTSec": 121,
+        "withinTSecPct": 100,
+        "to90pct": {
+         "reached": 1,
+         "p50": 51.2,
+         "p95": 76.5
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 1647,
+       "reached": 1,
+       "p50": 20.8,
+       "p95": 40.2,
+       "max": 70.9,
+       "connectedPairs": 1647,
+       "reachedOfConnected": 1
+      }
+     }
+    },
+    "niche-3pct": {
+     "items": {
+      "P": 14,
+      "R": 2,
+      "V": 5
+     },
+     "retainedItems": 20,
+     "retainedPct": 95.24,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.0008,
+       "R": 0.0009,
+       "V": 0.0012
+      },
+      "installedFinal": {
+       "P": 0.0288,
+       "R": 0.0323,
+       "V": 0.0419
+      },
+      "steady": {
+       "P": 0.0017,
+       "R": 0,
+       "V": 0.0025
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 14,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "R": {
+        "items": 2,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 5,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 1096,
+       "reached": 0.002,
+       "p50": 321.3,
+       "p95": 321.3,
+       "max": 321.3,
+       "connectedPairs": 498,
+       "reachedOfConnected": 0.004
+      }
+     }
+    },
+    "niche-10pct": {
+     "items": {
+      "P": 15,
+      "R": 1,
+      "V": 2
+     },
+     "retainedItems": 18,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.0085,
+       "R": 0.0089,
+       "V": 0.0035
+      },
+      "installedFinal": {
+       "P": 0.0905,
+       "R": 0.0955,
+       "V": 0.0377
+      },
+      "steady": {
+       "P": 0.0048,
+       "R": 0.002,
+       "V": 0.0125
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 15,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "R": {
+        "items": 1,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 2,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 1175,
+       "reached": 0.055,
+       "p50": 282,
+       "p95": 659.5,
+       "max": 758.1,
+       "connectedPairs": 952,
+       "reachedOfConnected": 0.068
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "multiapp-raidnight-realm",
+   "label": "multiapp-raidnight (realm)",
+   "scenario": "multiapp-raidnight",
+   "k": null,
+   "players": 20000,
+   "adopters": 20000,
+   "duration": 900,
+   "wallSec": 94.61,
+   "items": {
+    "posts": 835,
+    "replies": 290,
+    "votes": 232,
+    "trackedCerts": 256,
+    "evicted": 0
+   },
+   "tx": {
+    "payloadBpsTW": 50.931,
+    "chargedBpsTW": 62.943,
+    "payloadBpsMean": 49.874,
+    "chargedBpsMean": 61.852,
+    "p99Bps": 105.73,
+    "max1sInclOverhead": 723
+   },
+   "convergence": {
+    "postsFinal": 0.3931,
+    "votesFinal": 0.474,
+    "postsSteady": 0.9493,
+    "votesSteady": 0.9547,
+    "digestAgreement": 0.006,
+    "distinctDigests": 8824,
+    "q90PostsWithinPct": 0,
+    "q90PostsP95": null,
+    "q90VotesWithinPct": 0.46,
+    "q90VotesP95": 102.7,
+    "coldJoinP95": 783.4
+   },
+   "store": {
+    "evicted": 0,
+    "rejectedQuota": 0,
+    "rejectedSchema": 0,
+    "accepted": 5969760
+   },
+   "boundaryGuildPct": 76.5,
+   "byKind": {
+    "B": {
+     "payloadBpsTW": 2.92,
+     "chargedBpsTW": 4.203,
+     "payloadBpsMean": 3.477
+    },
+    "S": {
+     "payloadBpsTW": 6.494,
+     "chargedBpsTW": 8.117,
+     "payloadBpsMean": 6.95
+    },
+    "W": {
+     "payloadBpsTW": 0.081,
+     "chargedBpsTW": 0.16,
+     "payloadBpsMean": 0.084
+    },
+    "E-P": {
+     "payloadBpsTW": 28.959,
+     "chargedBpsTW": 35.211,
+     "payloadBpsMean": 27.667
+    },
+    "E-R": {
+     "payloadBpsTW": 5.677,
+     "chargedBpsTW": 6.957,
+     "payloadBpsMean": 5.352
+    },
+    "E-V": {
+     "payloadBpsTW": 5.719,
+     "chargedBpsTW": 6.929,
+     "payloadBpsMean": 5.324
+    },
+    "E-D": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "K": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "M": {
+     "payloadBpsTW": 1.081,
+     "chargedBpsTW": 1.367,
+     "payloadBpsMean": 1.019
+    }
+   },
+   "byChannel": {
+    "GUILD": {
+     "payloadBpsTW": 3.471,
+     "chargedBpsTW": 4.375
+    },
+    "PARTY": {
+     "payloadBpsTW": 0.124,
+     "chargedBpsTW": 0.184
+    },
+    "RAID": {
+     "payloadBpsTW": 0.086,
+     "chargedBpsTW": 0.127
+    },
+    "WHISPER": {
+     "payloadBpsTW": 15.935,
+     "chargedBpsTW": 19.696
+    },
+    "BNET": {
+     "payloadBpsTW": 31.315,
+     "chargedBpsTW": 38.561
+    }
+   },
+   "byKindChannelTW": {
+    "B": {
+     "GUILD": 0.289,
+     "PARTY": 0.121,
+     "RAID": 0.08,
+     "WHISPER": 0.88,
+     "BNET": 1.55
+    },
+    "S": {
+     "GUILD": 0.033,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 2.983,
+     "BNET": 3.478
+    },
+    "W": {
+     "GUILD": 0.065,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.004,
+     "BNET": 0.012
+    },
+    "E-P": {
+     "GUILD": 2.337,
+     "PARTY": 0.002,
+     "RAID": 0.005,
+     "WHISPER": 8.785,
+     "BNET": 17.831
+    },
+    "E-R": {
+     "GUILD": 0.374,
+     "PARTY": 0.001,
+     "RAID": 0.001,
+     "WHISPER": 1.517,
+     "BNET": 3.785
+    },
+    "E-V": {
+     "GUILD": 0.295,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 1.468,
+     "BNET": 3.956
+    },
+    "E-D": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "K": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "M": {
+     "GUILD": 0.078,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.299,
+     "BNET": 0.703
+    }
+   },
+   "byApp": {
+    "scrolls": {
+     "items": {
+      "P": 36,
+      "R": 17,
+      "V": 58
+     },
+     "retainedItems": 111,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.3308,
+       "R": 0.2321,
+       "V": 0.4701
+      },
+      "installedFinal": {
+       "P": 0.3308,
+       "R": 0.2321,
+       "V": 0.4701
+      },
+      "steady": {
+       "P": 0.928,
+       "R": 0.9032,
+       "V": 0.9527
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 36,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "R": {
+        "items": 12,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 53,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 12772,
+       "reached": 0.557,
+       "p50": 122.1,
+       "p95": 351.8,
+       "max": 837,
+       "connectedPairs": 10700,
+       "reachedOfConnected": 0.584
+      }
+     }
+    },
+    "raid-dkp": {
+     "items": {
+      "P": 799,
+      "R": 273,
+      "V": 174
+     },
+     "retainedItems": 1246,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.3959,
+       "R": 0.3147,
+       "V": 0.4753
+      },
+      "installedFinal": {
+       "P": 0.4,
+       "R": 0.3185,
+       "V": 0.4781
+      },
+      "steady": {
+       "P": 0.9501,
+       "R": 0.9116,
+       "V": 0.9554
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 799,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "R": {
+        "items": 232,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 166,
+        "withinTSec": 1,
+        "withinTSecPct": 0.6,
+        "to90pct": {
+         "reached": 0.006,
+         "p50": 102.7,
+         "p95": 102.7
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 12773,
+       "reached": 0.921,
+       "p50": 29.6,
+       "p95": 97.5,
+       "max": 829,
+       "connectedPairs": 12374,
+       "reachedOfConnected": 0.921
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "multiapp-raidnight-group",
+   "label": "multiapp-raidnight (group)",
+   "scenario": "multiapp-raidnight",
+   "k": null,
+   "players": 20000,
+   "adopters": 20000,
+   "duration": 900,
+   "wallSec": 44.02,
+   "items": {
+    "posts": 835,
+    "replies": 217,
+    "votes": 350,
+    "trackedCerts": 256,
+    "evicted": 0
+   },
+   "tx": {
+    "payloadBpsTW": 31.561,
+    "chargedBpsTW": 39.7,
+    "payloadBpsMean": 31.659,
+    "chargedBpsMean": 39.995,
+    "p99Bps": 82.12,
+    "max1sInclOverhead": 705
+   },
+   "convergence": {
+    "postsFinal": 0.0421,
+    "votesFinal": 0.4788,
+    "postsSteady": 0.0603,
+    "votesSteady": 0.4253,
+    "digestAgreement": 0.2869,
+    "distinctDigests": 3223,
+    "q90PostsWithinPct": 4.31,
+    "q90PostsP95": 155.4,
+    "q90VotesWithinPct": 45.25,
+    "q90VotesP95": 197.7,
+    "coldJoinP95": null
+   },
+   "store": {
+    "evicted": 0,
+    "rejectedQuota": 0,
+    "rejectedSchema": 0,
+    "accepted": 2659273
+   },
+   "boundaryGuildPct": 77.3,
+   "byKind": {
+    "B": {
+     "payloadBpsTW": 3.751,
+     "chargedBpsTW": 5.485,
+     "payloadBpsMean": 4.265
+    },
+    "S": {
+     "payloadBpsTW": 5.599,
+     "chargedBpsTW": 6.999,
+     "payloadBpsMean": 6.292
+    },
+    "W": {
+     "payloadBpsTW": 0.005,
+     "chargedBpsTW": 0.011,
+     "payloadBpsMean": 0.013
+    },
+    "E-P": {
+     "payloadBpsTW": 7.29,
+     "chargedBpsTW": 8.928,
+     "payloadBpsMean": 6.941
+    },
+    "E-R": {
+     "payloadBpsTW": 3.618,
+     "chargedBpsTW": 4.422,
+     "payloadBpsMean": 3.493
+    },
+    "E-V": {
+     "payloadBpsTW": 10.475,
+     "chargedBpsTW": 12.827,
+     "payloadBpsMean": 9.879
+    },
+    "E-D": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "K": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "M": {
+     "payloadBpsTW": 0.823,
+     "chargedBpsTW": 1.028,
+     "payloadBpsMean": 0.775
+    }
+   },
+   "byChannel": {
+    "GUILD": {
+     "payloadBpsTW": 1.731,
+     "chargedBpsTW": 2.249
+    },
+    "PARTY": {
+     "payloadBpsTW": 0.201,
+     "chargedBpsTW": 0.298
+    },
+    "RAID": {
+     "payloadBpsTW": 0.135,
+     "chargedBpsTW": 0.2
+    },
+    "WHISPER": {
+     "payloadBpsTW": 11.605,
+     "chargedBpsTW": 14.503
+    },
+    "BNET": {
+     "payloadBpsTW": 17.889,
+     "chargedBpsTW": 22.449
+    }
+   },
+   "byKindChannelTW": {
+    "B": {
+     "GUILD": 0.17,
+     "PARTY": 0.197,
+     "RAID": 0.127,
+     "WHISPER": 1.179,
+     "BNET": 2.078
+    },
+    "S": {
+     "GUILD": 0.016,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 2.323,
+     "BNET": 3.26
+    },
+    "W": {
+     "GUILD": 0.003,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.001,
+     "BNET": 0
+    },
+    "E-P": {
+     "GUILD": 0.442,
+     "PARTY": 0.002,
+     "RAID": 0.005,
+     "WHISPER": 3.013,
+     "BNET": 3.828
+    },
+    "E-R": {
+     "GUILD": 0.266,
+     "PARTY": 0.002,
+     "RAID": 0.002,
+     "WHISPER": 1.333,
+     "BNET": 2.015
+    },
+    "E-V": {
+     "GUILD": 0.798,
+     "PARTY": 0.001,
+     "RAID": 0.002,
+     "WHISPER": 3.448,
+     "BNET": 6.227
+    },
+    "E-D": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "K": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "M": {
+     "GUILD": 0.035,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.308,
+     "BNET": 0.48
+    }
+   },
+   "byApp": {
+    "scrolls": {
+     "items": {
+      "P": 36,
+      "R": 39,
+      "V": 187
+     },
+     "retainedItems": 262,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.9621,
+       "R": 0.8675,
+       "V": 0.8944
+      },
+      "installedFinal": {
+       "P": 0.9621,
+       "R": 0.8675,
+       "V": 0.8944
+      },
+      "steady": {
+       "P": 0.9996,
+       "R": 0.9992,
+       "V": 0.9994
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 36,
+        "withinTSec": 36,
+        "withinTSecPct": 100,
+        "to90pct": {
+         "reached": 1,
+         "p50": 107.3,
+         "p95": 155.4
+        }
+       },
+       "R": {
+        "items": 28,
+        "withinTSec": 28,
+        "withinTSecPct": 100,
+        "to90pct": {
+         "reached": 1,
+         "p50": 97.5,
+         "p95": 146
+        }
+       },
+       "V": {
+        "items": 164,
+        "withinTSec": 143,
+        "withinTSecPct": 87.2,
+        "to90pct": {
+         "reached": 0.878,
+         "p50": 95.7,
+         "p95": 197.7
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 12772,
+       "reached": 1,
+       "p50": 46.6,
+       "p95": 86.2,
+       "max": 345.3,
+       "connectedPairs": 10703,
+       "reachedOfConnected": 1
+      }
+     }
+    },
+    "raid-dkp": {
+     "items": {
+      "P": 799,
+      "R": 178,
+      "V": 163
+     },
+     "retainedItems": 1051,
+     "retainedPct": 92.19,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.0006,
+       "R": 0.0015,
+       "V": 0.0019
+      },
+      "installedFinal": {
+       "P": 0.0008,
+       "R": 0.0016,
+       "V": 0.002
+      },
+      "steady": {
+       "P": 0.0019,
+       "R": 0.0013,
+       "V": 0.0028
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 799,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "R": {
+        "items": 155,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 152,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 12773,
+       "reached": 0.003,
+       "p50": 0.2,
+       "p95": 188.2,
+       "max": 296.3,
+       "connectedPairs": 3192,
+       "reachedOfConnected": 0.011
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "multiapp-sybil-slugs",
+   "label": "multiapp-sybil-slugs",
+   "scenario": "multiapp-sybil-slugs",
+   "k": null,
+   "players": 2000,
+   "adopters": 2000,
+   "duration": 900,
+   "wallSec": 5.21,
+   "items": {
+    "posts": 481,
+    "replies": 265,
+    "votes": 356,
+    "trackedCerts": 256,
+    "evicted": 0
+   },
+   "tx": {
+    "payloadBpsTW": 54.526,
+    "chargedBpsTW": 67.376,
+    "payloadBpsMean": 52.885,
+    "chargedBpsMean": 65.614,
+    "p99Bps": 107.76,
+    "max1sInclOverhead": 705
+   },
+   "convergence": {
+    "postsFinal": 0.5137,
+    "votesFinal": 0.5008,
+    "postsSteady": 0.9037,
+    "votesSteady": 0.9371,
+    "digestAgreement": 0.0374,
+    "distinctDigests": 888,
+    "q90PostsWithinPct": 0.44,
+    "q90PostsP95": 368.2,
+    "q90VotesWithinPct": 0.3,
+    "q90VotesP95": 90.9,
+    "coldJoinP95": 716.7
+   },
+   "store": {
+    "evicted": 0,
+    "rejectedQuota": 2277,
+    "rejectedSchema": 0,
+    "accepted": 629558
+   },
+   "boundaryGuildPct": 79.4,
+   "byKind": {
+    "B": {
+     "payloadBpsTW": 3.14,
+     "chargedBpsTW": 4.5,
+     "payloadBpsMean": 3.776
+    },
+    "S": {
+     "payloadBpsTW": 7.018,
+     "chargedBpsTW": 8.771,
+     "payloadBpsMean": 7.517
+    },
+    "W": {
+     "payloadBpsTW": 0.151,
+     "chargedBpsTW": 0.303,
+     "payloadBpsMean": 0.156
+    },
+    "E-P": {
+     "payloadBpsTW": 27.984,
+     "chargedBpsTW": 33.974,
+     "payloadBpsMean": 26.242
+    },
+    "E-R": {
+     "payloadBpsTW": 7.168,
+     "chargedBpsTW": 8.724,
+     "payloadBpsMean": 6.734
+    },
+    "E-V": {
+     "payloadBpsTW": 7.794,
+     "chargedBpsTW": 9.474,
+     "payloadBpsMean": 7.267
+    },
+    "E-D": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "K": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "M": {
+     "payloadBpsTW": 1.273,
+     "chargedBpsTW": 1.631,
+     "payloadBpsMean": 1.191
+    }
+   },
+   "byChannel": {
+    "GUILD": {
+     "payloadBpsTW": 3.345,
+     "chargedBpsTW": 4.295
+    },
+    "PARTY": {
+     "payloadBpsTW": 0.248,
+     "chargedBpsTW": 0.362
+    },
+    "RAID": {
+     "payloadBpsTW": 0.081,
+     "chargedBpsTW": 0.113
+    },
+    "WHISPER": {
+     "payloadBpsTW": 16.499,
+     "chargedBpsTW": 20.375
+    },
+    "BNET": {
+     "payloadBpsTW": 34.351,
+     "chargedBpsTW": 42.232
+    }
+   },
+   "byKindChannelTW": {
+    "B": {
+     "GUILD": 0.296,
+     "PARTY": 0.22,
+     "RAID": 0.05,
+     "WHISPER": 0.927,
+     "BNET": 1.647
+    },
+    "S": {
+     "GUILD": 0.036,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 3.028,
+     "BNET": 3.955
+    },
+    "W": {
+     "GUILD": 0.13,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.004,
+     "BNET": 0.017
+    },
+    "E-P": {
+     "GUILD": 1.83,
+     "PARTY": 0.012,
+     "RAID": 0.022,
+     "WHISPER": 8.546,
+     "BNET": 17.574
+    },
+    "E-R": {
+     "GUILD": 0.489,
+     "PARTY": 0.008,
+     "RAID": 0.006,
+     "WHISPER": 1.808,
+     "BNET": 4.858
+    },
+    "E-V": {
+     "GUILD": 0.496,
+     "PARTY": 0.008,
+     "RAID": 0.003,
+     "WHISPER": 1.832,
+     "BNET": 5.455
+    },
+    "E-D": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "K": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "M": {
+     "GUILD": 0.07,
+     "PARTY": 0.001,
+     "RAID": 0.001,
+     "WHISPER": 0.354,
+     "BNET": 0.846
+    }
+   },
+   "byApp": {
+    "scrolls": {
+     "items": {
+      "P": 241,
+      "R": 265,
+      "V": 356
+     },
+     "retainedItems": 862,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.594,
+       "R": 0.42,
+       "V": 0.5008
+      },
+      "installedFinal": {
+       "P": 0.594,
+       "R": 0.42,
+       "V": 0.5008
+      },
+      "steady": {
+       "P": 0.9281,
+       "R": 0.9235,
+       "V": 0.9371
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 241,
+        "withinTSec": 1,
+        "withinTSecPct": 0.41,
+        "to90pct": {
+         "reached": 0.021,
+         "p50": 365.5,
+         "p95": 368.2
+        }
+       },
+       "R": {
+        "items": 220,
+        "withinTSec": 1,
+        "withinTSecPct": 0.45,
+        "to90pct": {
+         "reached": 0.005,
+         "p50": 95,
+         "p95": 95
+        }
+       },
+       "V": {
+        "items": 337,
+        "withinTSec": 1,
+        "withinTSecPct": 0.3,
+        "to90pct": {
+         "reached": 0.003,
+         "p50": 90.9,
+         "p95": 90.9
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 322,
+       "reached": 0.925,
+       "p50": 20.2,
+       "p95": 87.7,
+       "max": 762.2,
+       "connectedPairs": 322,
+       "reachedOfConnected": 0.925
+      }
+     }
+    },
+    "sybil-1": {
+     "items": {
+      "P": 20,
+      "R": 0,
+      "V": 0
+     },
+     "retainedItems": 20,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.4928,
+       "R": null,
+       "V": null
+      },
+      "installedFinal": {
+       "P": 0.4928,
+       "R": null,
+       "V": null
+      },
+      "steady": {
+       "P": 0.8952,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 17,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "R": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 320,
+       "reached": 0.813,
+       "p50": 48.2,
+       "p95": 285.8,
+       "max": 733.7,
+       "connectedPairs": 320,
+       "reachedOfConnected": 0.813
+      }
+     }
+    },
+    "sybil-2": {
+     "items": {
+      "P": 20,
+      "R": 0,
+      "V": 0
+     },
+     "retainedItems": 20,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.437,
+       "R": null,
+       "V": null
+      },
+      "installedFinal": {
+       "P": 0.437,
+       "R": null,
+       "V": null
+      },
+      "steady": {
+       "P": 0.8446,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 18,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "R": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 320,
+       "reached": 0.669,
+       "p50": 54.2,
+       "p95": 367.7,
+       "max": 741.9,
+       "connectedPairs": 320,
+       "reachedOfConnected": 0.669
+      }
+     }
+    },
+    "sybil-3": {
+     "items": {
+      "P": 20,
+      "R": 0,
+      "V": 0
+     },
+     "retainedItems": 20,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.3779,
+       "R": null,
+       "V": null
+      },
+      "installedFinal": {
+       "P": 0.3779,
+       "R": null,
+       "V": null
+      },
+      "steady": {
+       "P": 0.9221,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 16,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "R": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 320,
+       "reached": 0.806,
+       "p50": 42.1,
+       "p95": 284.2,
+       "max": 532.6,
+       "connectedPairs": 320,
+       "reachedOfConnected": 0.806
+      }
+     }
+    },
+    "sybil-4": {
+     "items": {
+      "P": 20,
+      "R": 0,
+      "V": 0
+     },
+     "retainedItems": 20,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.4606,
+       "R": null,
+       "V": null
+      },
+      "installedFinal": {
+       "P": 0.4606,
+       "R": null,
+       "V": null
+      },
+      "steady": {
+       "P": 0.9007,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 17,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "R": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 320,
+       "reached": 0.816,
+       "p50": 32.9,
+       "p95": 277.3,
+       "max": 618.1,
+       "connectedPairs": 320,
+       "reachedOfConnected": 0.816
+      }
+     }
+    },
+    "sybil-5": {
+     "items": {
+      "P": 20,
+      "R": 0,
+      "V": 0
+     },
+     "retainedItems": 20,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.4224,
+       "R": null,
+       "V": null
+      },
+      "installedFinal": {
+       "P": 0.4224,
+       "R": null,
+       "V": null
+      },
+      "steady": {
+       "P": 0.9091,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 17,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "R": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 320,
+       "reached": 0.766,
+       "p50": 44.9,
+       "p95": 263.3,
+       "max": 689.5,
+       "connectedPairs": 320,
+       "reachedOfConnected": 0.766
+      }
+     }
+    },
+    "sybil-6": {
+     "items": {
+      "P": 20,
+      "R": 0,
+      "V": 0
+     },
+     "retainedItems": 20,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.4796,
+       "R": null,
+       "V": null
+      },
+      "installedFinal": {
+       "P": 0.4796,
+       "R": null,
+       "V": null
+      },
+      "steady": {
+       "P": 0.9288,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 18,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "R": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 320,
+       "reached": 0.891,
+       "p50": 44,
+       "p95": 208.3,
+       "max": 822,
+       "connectedPairs": 320,
+       "reachedOfConnected": 0.891
+      }
+     }
+    },
+    "sybil-7": {
+     "items": {
+      "P": 20,
+      "R": 0,
+      "V": 0
+     },
+     "retainedItems": 20,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.4231,
+       "R": null,
+       "V": null
+      },
+      "installedFinal": {
+       "P": 0.4231,
+       "R": null,
+       "V": null
+      },
+      "steady": {
+       "P": 0.8598,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 18,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "R": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 320,
+       "reached": 0.775,
+       "p50": 35.5,
+       "p95": 206.2,
+       "max": 828.5,
+       "connectedPairs": 320,
+       "reachedOfConnected": 0.775
+      }
+     }
+    },
+    "sybil-8": {
+     "items": {
+      "P": 20,
+      "R": 0,
+      "V": 0
+     },
+     "retainedItems": 20,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.3918,
+       "R": null,
+       "V": null
+      },
+      "installedFinal": {
+       "P": 0.3918,
+       "R": null,
+       "V": null
+      },
+      "steady": {
+       "P": 0.7802,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 19,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "R": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 320,
+       "reached": 0.738,
+       "p50": 38.6,
+       "p95": 346.9,
+       "max": 731.4,
+       "connectedPairs": 320,
+       "reachedOfConnected": 0.738
+      }
+     }
+    },
+    "sybil-9": {
+     "items": {
+      "P": 20,
+      "R": 0,
+      "V": 0
+     },
+     "retainedItems": 20,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.5177,
+       "R": null,
+       "V": null
+      },
+      "installedFinal": {
+       "P": 0.5177,
+       "R": null,
+       "V": null
+      },
+      "steady": {
+       "P": 0.8932,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 18,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "R": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 320,
+       "reached": 0.853,
+       "p50": 43.9,
+       "p95": 185.2,
+       "max": 654,
+       "connectedPairs": 320,
+       "reachedOfConnected": 0.853
+      }
+     }
+    },
+    "sybil-10": {
+     "items": {
+      "P": 20,
+      "R": 0,
+      "V": 0
+     },
+     "retainedItems": 20,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.4414,
+       "R": null,
+       "V": null
+      },
+      "installedFinal": {
+       "P": 0.4414,
+       "R": null,
+       "V": null
+      },
+      "steady": {
+       "P": 0.8984,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 17,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "R": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 320,
+       "reached": 0.756,
+       "p50": 36.6,
+       "p95": 209,
+       "max": 718.8,
+       "connectedPairs": 320,
+       "reachedOfConnected": 0.756
+      }
+     }
+    },
+    "sybil-11": {
+     "items": {
+      "P": 20,
+      "R": 0,
+      "V": 0
+     },
+     "retainedItems": 20,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.3582,
+       "R": null,
+       "V": null
+      },
+      "installedFinal": {
+       "P": 0.3582,
+       "R": null,
+       "V": null
+      },
+      "steady": {
+       "P": 0.8745,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 16,
+        "withinTSec": 1,
+        "withinTSecPct": 6.25,
+        "to90pct": {
+         "reached": 0.063,
+         "p50": 78.6,
+         "p95": 78.6
+        }
+       },
+       "R": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 320,
+       "reached": 0.753,
+       "p50": 44.7,
+       "p95": 350.5,
+       "max": 599.3,
+       "connectedPairs": 320,
+       "reachedOfConnected": 0.753
+      }
+     }
+    },
+    "sybil-12": {
+     "items": {
+      "P": 20,
+      "R": 0,
+      "V": 0
+     },
+     "retainedItems": 20,
+     "retainedPct": 100,
+     "evicted": 0,
+     "convergence": {
+      "final": {
+       "P": 0.3946,
+       "R": null,
+       "V": null
+      },
+      "installedFinal": {
+       "P": 0.3946,
+       "R": null,
+       "V": null
+      },
+      "steady": {
+       "P": 0.8872,
+       "R": 1,
+       "V": 1
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 18,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "R": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 0,
+        "withinTSec": 0,
+        "withinTSecPct": null,
+        "to90pct": {
+         "reached": null,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 320,
+       "reached": 0.756,
+       "p50": 40.3,
+       "p95": 381.2,
+       "max": 782.4,
+       "connectedPairs": 320,
+       "reachedOfConnected": 0.756
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "multiapp-store-full",
+   "label": "multiapp-store-full",
+   "scenario": "multiapp-store-full",
+   "k": null,
+   "players": 2000,
+   "adopters": 2000,
+   "duration": 1200,
+   "wallSec": 171.62,
+   "items": {
+    "posts": 898,
+    "replies": 825,
+    "votes": 1433,
+    "trackedCerts": 256,
+    "evicted": 1636317
+   },
+   "tx": {
+    "payloadBpsTW": 60.013,
+    "chargedBpsTW": 74.491,
+    "payloadBpsMean": 57.225,
+    "chargedBpsMean": 71.307,
+    "p99Bps": 105.63,
+    "max1sInclOverhead": 705
+   },
+   "convergence": {
+    "postsFinal": 0.7298,
+    "votesFinal": 0.2421,
+    "postsSteady": 0.8936,
+    "votesSteady": 0.2446,
+    "digestAgreement": 0.0029,
+    "distinctDigests": 1037,
+    "q90PostsWithinPct": 2.04,
+    "q90PostsP95": 181.9,
+    "q90VotesWithinPct": 0.55,
+    "q90VotesP95": 186.9,
+    "coldJoinP95": null
+   },
+   "store": {
+    "evicted": 1636317,
+    "rejectedQuota": 0,
+    "rejectedSchema": 0,
+    "accepted": 1795298
+   },
+   "boundaryGuildPct": 95.2,
+   "byKind": {
+    "B": {
+     "payloadBpsTW": 3.27,
+     "chargedBpsTW": 4.65,
+     "payloadBpsMean": 3.787
+    },
+    "S": {
+     "payloadBpsTW": 11.699,
+     "chargedBpsTW": 14.617,
+     "payloadBpsMean": 11.579
+    },
+    "W": {
+     "payloadBpsTW": 0.516,
+     "chargedBpsTW": 0.988,
+     "payloadBpsMean": 0.588
+    },
+    "E-P": {
+     "payloadBpsTW": 22.124,
+     "chargedBpsTW": 26.932,
+     "payloadBpsMean": 20.142
+    },
+    "E-R": {
+     "payloadBpsTW": 7.157,
+     "chargedBpsTW": 8.725,
+     "payloadBpsMean": 6.592
+    },
+    "E-V": {
+     "payloadBpsTW": 13.772,
+     "chargedBpsTW": 16.73,
+     "payloadBpsMean": 13.166
+    },
+    "E-D": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "K": {
+     "payloadBpsTW": 0,
+     "chargedBpsTW": 0,
+     "payloadBpsMean": 0
+    },
+    "M": {
+     "payloadBpsTW": 1.475,
+     "chargedBpsTW": 1.849,
+     "payloadBpsMean": 1.372
+    }
+   },
+   "byChannel": {
+    "GUILD": {
+     "payloadBpsTW": 7.061,
+     "chargedBpsTW": 9.149
+    },
+    "PARTY": {
+     "payloadBpsTW": 0.384,
+     "chargedBpsTW": 0.556
+    },
+    "RAID": {
+     "payloadBpsTW": 0.066,
+     "chargedBpsTW": 0.094
+    },
+    "WHISPER": {
+     "payloadBpsTW": 17.98,
+     "chargedBpsTW": 22.238
+    },
+    "BNET": {
+     "payloadBpsTW": 34.522,
+     "chargedBpsTW": 42.454
+    }
+   },
+   "byKindChannelTW": {
+    "B": {
+     "GUILD": 0.504,
+     "PARTY": 0.331,
+     "RAID": 0.051,
+     "WHISPER": 0.763,
+     "BNET": 1.62
+    },
+    "S": {
+     "GUILD": 0.252,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 5.692,
+     "BNET": 5.755
+    },
+    "W": {
+     "GUILD": 0.422,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0.016,
+     "BNET": 0.078
+    },
+    "E-P": {
+     "GUILD": 2.574,
+     "PARTY": 0.02,
+     "RAID": 0.005,
+     "WHISPER": 6.842,
+     "BNET": 12.683
+    },
+    "E-R": {
+     "GUILD": 1.017,
+     "PARTY": 0.017,
+     "RAID": 0.005,
+     "WHISPER": 1.668,
+     "BNET": 4.449
+    },
+    "E-V": {
+     "GUILD": 2.112,
+     "PARTY": 0.014,
+     "RAID": 0.004,
+     "WHISPER": 2.648,
+     "BNET": 8.993
+    },
+    "E-D": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "K": {
+     "GUILD": 0,
+     "PARTY": 0,
+     "RAID": 0,
+     "WHISPER": 0,
+     "BNET": 0
+    },
+    "M": {
+     "GUILD": 0.18,
+     "PARTY": 0.002,
+     "RAID": 0,
+     "WHISPER": 0.349,
+     "BNET": 0.944
+    }
+   },
+   "byApp": {
+    "scrolls": {
+     "items": {
+      "P": 277,
+      "R": 291,
+      "V": 484
+     },
+     "retainedItems": 1052,
+     "retainedPct": 100,
+     "evicted": 936186,
+     "convergence": {
+      "final": {
+       "P": 0.7165,
+       "R": 0.3607,
+       "V": 0.1373
+      },
+      "installedFinal": {
+       "P": 0.7165,
+       "R": 0.3607,
+       "V": 0.1373
+      },
+      "steady": {
+       "P": 0.8923,
+       "R": 0.4001,
+       "V": 0.126
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 177,
+        "withinTSec": 2,
+        "withinTSecPct": 1.13,
+        "to90pct": {
+         "reached": 0.011,
+         "p50": 179.5,
+         "p95": 179.5
+        }
+       },
+       "R": {
+        "items": 196,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 275,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 645,
+       "reached": 0.943,
+       "p50": 41.7,
+       "p95": 310.3,
+       "max": 1083.3,
+       "connectedPairs": 605,
+       "reachedOfConnected": 0.939
+      }
+     }
+    },
+    "quest-board": {
+     "items": {
+      "P": 223,
+      "R": 193,
+      "V": 331
+     },
+     "retainedItems": 746,
+     "retainedPct": 99.87,
+     "evicted": 291082,
+     "convergence": {
+      "final": {
+       "P": 0.7352,
+       "R": 0.5869,
+       "V": 0.2468
+      },
+      "installedFinal": {
+       "P": 0.7352,
+       "R": 0.5869,
+       "V": 0.2468
+      },
+      "steady": {
+       "P": 0.8875,
+       "R": 0.7949,
+       "V": 0.2386
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 133,
+        "withinTSec": 5,
+        "withinTSecPct": 3.76,
+        "to90pct": {
+         "reached": 0.038,
+         "p50": 53.4,
+         "p95": 181.9
+        }
+       },
+       "R": {
+        "items": 111,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 174,
+        "withinTSec": 1,
+        "withinTSecPct": 0.57,
+        "to90pct": {
+         "reached": 0.006,
+         "p50": 165.6,
+         "p95": 165.6
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 641,
+       "reached": 0.961,
+       "p50": 26,
+       "p95": 239.4,
+       "max": 868.9,
+       "connectedPairs": 641,
+       "reachedOfConnected": 0.961
+      }
+     }
+    },
+    "trade-post": {
+     "items": {
+      "P": 227,
+      "R": 193,
+      "V": 347
+     },
+     "retainedItems": 767,
+     "retainedPct": 100,
+     "evicted": 287819,
+     "convergence": {
+      "final": {
+       "P": 0.7242,
+       "R": 0.6188,
+       "V": 0.2242
+      },
+      "installedFinal": {
+       "P": 0.7242,
+       "R": 0.6188,
+       "V": 0.2242
+      },
+      "steady": {
+       "P": 0.8885,
+       "R": 0.7921,
+       "V": 0.2226
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 137,
+        "withinTSec": 1,
+        "withinTSecPct": 0.73,
+        "to90pct": {
+         "reached": 0.007,
+         "p50": 54.4,
+         "p95": 54.4
+        }
+       },
+       "R": {
+        "items": 88,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 177,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 642,
+       "reached": 0.95,
+       "p50": 61.4,
+       "p95": 375,
+       "max": 1079.1,
+       "connectedPairs": 642,
+       "reachedOfConnected": 0.95
+      }
+     }
+    },
+    "guild-news": {
+     "items": {
+      "P": 171,
+      "R": 148,
+      "V": 271
+     },
+     "retainedItems": 590,
+     "retainedPct": 100,
+     "evicted": 121230,
+     "convergence": {
+      "final": {
+       "P": 0.7516,
+       "R": 0.6821,
+       "V": 0.4467
+      },
+      "installedFinal": {
+       "P": 0.7516,
+       "R": 0.6821,
+       "V": 0.4467
+      },
+      "steady": {
+       "P": 0.9107,
+       "R": 0.8846,
+       "V": 0.498
+      },
+      "timely": {
+       "windowSec": 240,
+       "P": {
+        "items": 91,
+        "withinTSec": 3,
+        "withinTSecPct": 3.3,
+        "to90pct": {
+         "reached": 0.033,
+         "p50": 50.2,
+         "p95": 153.4
+        }
+       },
+       "R": {
+        "items": 66,
+        "withinTSec": 0,
+        "withinTSecPct": 0,
+        "to90pct": {
+         "reached": 0,
+         "p50": null,
+         "p95": null
+        }
+       },
+       "V": {
+        "items": 97,
+        "withinTSec": 3,
+        "withinTSecPct": 3.09,
+        "to90pct": {
+         "reached": 0.031,
+         "p50": 185.8,
+         "p95": 186.9
+        }
+       }
+      }
+     },
+     "boundary": {
+      "guild": {
+       "pairs": 645,
+       "reached": 0.957,
+       "p50": 49.4,
+       "p95": 297.3,
+       "max": 1114.5,
+       "connectedPairs": 645,
+       "reachedOfConnected": 0.957
+      }
+     }
+    }
+   }
+  }
+ ]
+}

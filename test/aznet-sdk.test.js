@@ -1409,7 +1409,8 @@ describe('Tier 1 — Happy Path: E4 Mesh Events & E8 Security/Sync/Lockdown (T1-
     end)()`);
     assert.ok(fairRes.totalCount <= 1500);
     assert.equal(fairRes.appBCount, 100);
-    assert.equal(fairRes.appACount, 1400);
+    assert.equal(fairRes.totalCount, 1444);
+    assert.equal(fairRes.appACount, 1344);
   });
 });
 
@@ -3162,9 +3163,8 @@ describe('Tier 4 — Real-World Workload Scenarios (T4-01..T4-06)', () => {
     assert.equal(res.sentDuring, 0);
     assert.equal(res.uiDuring, 0);
     assert.equal(res.droppedDuring, 11);
-    assert.equal(res.uiPostsAfterEnd, 1);
+    assert.equal(res.uiPostsAfterEnd, 11);
     assert.equal(res.uiCustomAfterEnd, 63);
-    assert.equal(res.uiPostsAfterEnd + res.uiCustomAfterEnd, 64);
     assert.equal(res.uiPostsAfterDrain, 11);
     assert.equal(res.postsCount, 11); // 1 local + 10 distinct remote posts
   });
@@ -3709,11 +3709,11 @@ describe('Tier 5 — Adversarial Hardening Regressions (T5-01..T5-04)', () => {
       AzNet.Wire.ReceiveFrame("AzNet1", ${luaStr(frames.f1)}, "GUILD", "Alice Forever")
       local countWhileCombat = #AzNet.QueryPosts({ app = "t5_03" })
 
-      -- Combat lasts 30s, then exits; live frame f2 arrives BEFORE DrainDeferred() runs (sets peerLastInboundAt = t0 + 30)
+      -- Combat lasts 30s, then exits; live frame f2 arrives BEFORE ENCOUNTER/REGEN drain runs (sets peerLastInboundAt = t0 + 30)
       __tick(30.0)
       __node.combat = false
-      __fire("PLAYER_REGEN_ENABLED")
       AzNet.Wire.ReceiveFrame("AzNet1", ${luaStr(frames.f2)}, "GUILD", "Alice Forever")
+      __fire("PLAYER_REGEN_ENABLED")
       -- DrainDeferred now processes older deferred f1 (arrivedAt = t0): peerLastInboundAt must NOT regress to t0!
       AzNet.Wire.DrainDeferred()
 
@@ -3823,5 +3823,834 @@ describe('Tier 5 — Adversarial Hardening Regressions (T5-01..T5-04)', () => {
     ]) {
       assert.equal(res.tags[tag], true, `Expected IsSecret check for ${tag}`);
     }
+  });
+});
+
+// ============================================================================
+// STEP 1A REGRESSION TESTS (S1-1 .. S1-11a)
+// ============================================================================
+
+describe('Step 1A Regression Tests (S1-1..S1-11a)', () => {
+  test('S1-1: C1 trailing tab fields across B/S/W/P/R/V/D accepted, env.wire preserved verbatim, and never neg-cached', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice', { guild: 'G1', fastSig: true });
+    const bob = w.addNode('Bob', { guild: 'G1', fastSig: true, online: false });
+    const p1 = alice.json('assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "Base", body = "Body" }))');
+    bob.online = true;
+    w.wireLog.length = 0;
+
+    // Extended B, S\tQ, S\tA, W on wire
+    const extB = alice.exec('return AzNet.Sync.MakeBeacon()') + '\textB1\textB2';
+    bob.deliverAddon('AzNet1', extB, 'GUILD', 'Alice Forever');
+    assert.equal(bob.json('#AzNet.Peers()'), 1);
+
+    const extSQ = bob.exec('return AzNet.Sync.MakeSummary("Q", 0, 0, "Alice Forever")') + '\textS1\textS2';
+    alice.deliverAddon('AzNet1', extSQ, 'GUILD', 'Bob Forever');
+    alice.tick(0.25, 6);
+    assert.ok(bob.json(`AzNet.GetPost(${JSON.stringify(p1.id)})`), 'Extended S\\tQ triggered sync of p1');
+
+    const extSA = alice.exec('return AzNet.Sync.MakeSummary("A", 0, 0, "Bob Forever")') + '\textSA';
+    bob.deliverAddon('AzNet1', extSA, 'GUILD', 'Alice Forever');
+
+    // Extended W pull for a new post
+    bob.online = false;
+    const p2 = alice.json('assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "PullMe", body = "PullBody" }))');
+    bob.online = true;
+    alice.deliverAddon('AzNet1', `W\t${p2.id}\tAlice Forever\textW1`, 'GUILD', 'Bob Forever');
+    alice.tick(0.25, 6);
+    assert.ok(bob.json(`AzNet.GetPost(${JSON.stringify(p2.id)})`), 'Extended W served p2');
+
+    // Extended P, R, V, D signed with trailing fields preserve env.wire verbatim & clean R.body & IsRejected == false
+    const extRes = bob.json(`(function()
+      local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
+      local me = S.EnsureIdentity()
+      local ts = AzNet.Now()
+      local function mk(kind, wire, itemTs)
+        itemTs = itemTs or ts
+        local pow = (kind == "P" or kind == "R") and C.MintPoW(S.EnvStem(kind, me.author, me.kid, itemTs, wire), S.POW_POST_BITS) or "A"
+        local sig = C.Sign(me.priv, me.pub, S.EnvSignString(kind, me.author, me.kid, itemTs, pow, wire))
+        local env = { kind = kind, author = me.author, kid = me.kid, pub = me.pub, ts = itemTs, pow = pow, sig = sig, wire = wire }
+        return W.EncodeEnvelope(env), S.MakeEnvId(kind, me.author, me.kid, itemTs, wire), wire
+      end
+      local pF, pId, pW = mk("P", "scrolls\\ttavern\\tExtT\\tExtB\\ttag1\\textP1\\textP2", ts)
+      local rF, rId, rW = mk("R", "scrolls\\t" .. pId .. "\\t" .. pId .. "\\tReplyText\\textR1", ts + 1)
+      local vOldF, vId = mk("V", pId .. "\\t1\\textVold", ts + 1)
+      local vNewF = mk("V", pId .. "\\t-1\\textVnew", ts + 2)
+      local dF, dId, dW = mk("D", pId .. "\\textD1", ts + 3)
+
+      assert(S.IngestEnvelope(W.DecodeEnvelope(pF), me.author))
+      local pWireOk = S.RawEnvelope(pId).wire == pW
+      assert(S.IngestEnvelope(W.DecodeEnvelope(rF), me.author))
+      assert(S.IngestEnvelope(W.DecodeEnvelope(vNewF), me.author))
+      local vOldOk, vOldWhy = S.IngestEnvelope(W.DecodeEnvelope(vOldF), me.author)
+      assert(S.IngestEnvelope(W.DecodeEnvelope(dF), me.author))
+
+      -- Malformed extended P (empty title+body) must not be negative-cached
+      local badW = "scrolls\\ttavern\\t\\t\\t\\textBad"
+      local badF, badId = mk("P", badW, ts + 4)
+      local badOk = S.IngestEnvelope(W.DecodeEnvelope(badF), me.author)
+
+      return {
+        pWireOk = pWireOk,
+        rBody = AzNet.GetReply(rId).body,
+        rWireOk = S.RawEnvelope(rId).wire == rW,
+        vOldOk = vOldOk,
+        vOldWhy = vOldWhy,
+        vOldRej = S.IsRejected(vId, ts + 1),
+        dWireOk = S.RawEnvelope(dId).wire == dW,
+        pRej = S.IsRejected(pId, ts),
+        badOk = badOk,
+        badRej = S.IsRejected(badId, ts + 4),
+      }
+    end)()`);
+
+    assert.equal(extRes.pWireOk, true);
+    assert.equal(extRes.rBody, 'ReplyText');
+    assert.equal(extRes.rWireOk, true);
+    assert.equal(extRes.vOldOk, false);
+    assert.equal(extRes.vOldWhy, 'duplicate');
+    assert.equal(extRes.vOldRej, false, 'Stale extended V must not be negative-cached');
+    assert.equal(extRes.dWireOk, true);
+    assert.equal(extRes.pRej, false);
+    assert.equal(extRes.badOk, false);
+    assert.equal(extRes.badRej, false, 'Unparsed extended item must not be negative-cached');
+  });
+
+  test('S1-3 & S1-4: Vote in-place replace, PRI_HIGH CancelEcho with tiebreak, pendingGuildRelay, and deterministic same-second V tiebreak', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice', { guild: 'G1', fastSig: true });
+    const bob = w.addNode('Bob', { guild: 'G1', fastSig: true });
+    const carol = w.addNode('Carol', { guild: 'G2', fastSig: true });
+    const p1 = bob.json('assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "VTest", body = "B" }))');
+    w.tickAll(6, 0.25);
+
+    const res = alice.json(`(function()
+      local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
+      local me = S.EnsureIdentity()
+      local t0 = AzNet.Now()
+      local function mkV(val, ts)
+        local wire = ${JSON.stringify(p1.id)} .. "\\t" .. tostring(val)
+        local sig = C.Sign(me.priv, me.pub, S.EnvSignString("V", me.author, me.kid, ts, "A", wire))
+        local env = { kind = "V", author = me.author, kid = me.kid, pub = me.pub, ts = ts, pow = "A", sig = sig, wire = wire }
+        local id = S.MakeEnvId("V", me.author, me.kid, ts, wire)
+        return W.EncodeEnvelope(env), id, env
+      end
+
+      local fOld, id, eOld = mkV(1, t0)
+      local fNew, _, eNew = mkV(-1, t0 + 5)
+      local fTiePlus, _, eTP = mkV(1, t0 + 10)
+      local fTieMinus, _, eTM = mkV(-1, t0 + 10)
+
+      __node.combat = true
+      local ok1, r1 = W.Enqueue(fOld, "GUILD", nil, W.PRI_HIGH, id, nil, { ts = t0 })
+      local ok2, r2 = W.Enqueue(fNew, "GUILD", nil, W.PRI_HIGH, id, nil, { ts = t0 + 5 })
+      local ok3, r3 = W.Enqueue(fOld, "GUILD", nil, W.PRI_HIGH, id, nil, { ts = t0 })
+
+      -- Stale CancelEcho must NOT cancel newer queued V in PRI_HIGH
+      local echo0 = W.stats.suppressedEcho
+      W.CancelEcho(id, "GUILD", t0, eOld.sig, eOld.wire)
+      local echoAfterStale = W.stats.suppressedEcho
+      -- Newer CancelEcho MUST cancel PRI_HIGH queued V
+      W.CancelEcho(id, "GUILD", t0 + 6, eNew.sig, eNew.wire)
+      local echoAfterNew = W.stats.suppressedEcho
+
+      -- Same-second tiebreak in CancelEcho when Wire.Enqueue omitted sig/wire
+      local winF = (eTP.wire > eTM.wire) and fTiePlus or fTieMinus
+      local loseE = (eTP.wire > eTM.wire) and eTM or eTP
+      local winE = (eTP.wire > eTM.wire) and eTP or eTM
+      W.Enqueue(winF, "GUILD", nil, W.PRI_NORMAL, id, nil, { ts = t0 + 10 })
+      local echoBeforeTie = W.stats.suppressedEcho
+      W.CancelEcho(id, "GUILD", t0 + 10, loseE.sig, loseE.wire)
+      local echoAfterLose = W.stats.suppressedEcho
+      W.CancelEcho(id, "GUILD", t0 + 10, winE.sig, winE.wire)
+      local echoAfterWin = W.stats.suppressedEcho
+      __node.combat = false
+
+      return {
+        ok1 = ok1, r1 = r1, r2 = r2, r3 = r3,
+        echoAfterStale = echoAfterStale - echo0,
+        echoAfterNew = echoAfterNew - echo0,
+        echoAfterLose = echoAfterLose - echoBeforeTie,
+        echoAfterWin = echoAfterWin - echoBeforeTie,
+        keyFmt = S.ItemKey("V_abc", 1234),
+      }
+    end)()`);
+
+    assert.equal(res.ok1, true);
+    assert.equal(res.r2, 'replaced');
+    assert.equal(res.r3, 'already queued');
+    assert.equal(res.echoAfterStale, 0);
+    assert.equal(res.echoAfterNew, 1);
+    assert.equal(res.echoAfterLose, 0);
+    assert.equal(res.echoAfterWin, 1);
+    assert.equal(res.keyFmt, 'V_abc:1234');
+
+    // Same-second V convergence on Bob vs Carol in opposite arrival orders (+1/-1 and 0/+1)
+    const conv = carol.json(`(function()
+      local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
+      local me = S.EnsureIdentity()
+      local ts = AzNet.Now() + 2
+      local function mk(val)
+        local w = ${JSON.stringify(p1.id)} .. "\\t" .. tostring(val)
+        return W.EncodeEnvelope({ kind = "V", author = me.author, kid = me.kid, pub = me.pub, ts = ts, pow = "A",
+          sig = C.Sign(me.priv, me.pub, S.EnvSignString("V", me.author, me.kid, ts, "A", w)), wire = w })
+      end
+      return { vp = mk(1), vm = mk(-1), vz = mk(0), ts = ts }
+    end)()`);
+
+    alice.deliverAddon('AzNet1', conv.vp, 'WHISPER', 'Carol Forever');
+    alice.deliverAddon('AzNet1', conv.vm, 'WHISPER', 'Carol Forever');
+    bob.deliverAddon('AzNet1', conv.vm, 'WHISPER', 'Carol Forever');
+    bob.deliverAddon('AzNet1', conv.vp, 'WHISPER', 'Carol Forever');
+    assert.equal(alice.json(`AzNet.GetScore(${JSON.stringify(p1.id)}).score`), bob.json(`AzNet.GetScore(${JSON.stringify(p1.id)}).score`));
+    assert.equal(alice.json('AzNet.Store.Digest()'), bob.json('AzNet.Store.Digest()'));
+    assert.equal(bob.json(`AzNet.Store.IsRejected(${JSON.stringify(carol.exec(`return AzNet.Store.MakeEnvId("V", AzNet.Identity().author, AzNet.Identity().kid, ${conv.ts}, ${JSON.stringify(p1.id)} .. "\\t-1")`))}, ${conv.ts})`), false);
+  });
+
+  test('S1-5 & S1-6: Bounded S\\tQ 0.0 cooldown, 6-tuple MissingForBloom, and GarbageCollect 95% hysteresis + indexRemove', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice', { fastSha: true, fastSig: true });
+    const bob = w.addNode('Bob', { fastSha: true, fastSig: true });
+    const gcRes = alice.json(`(function()
+      local C, S = AzNet.Crypto, AzNet.Store
+      local now = AzNet.Now()
+      local function mkAuthor(i, trust)
+        local a = "U" .. i .. " Forever"
+        local priv, pub, kid = C.GenerateKeyPair("gc_" .. i)
+        assert(S.IngestCert({ author = a, kid = kid, pub = pub, ts = now - 50000, sig = C.Sign(priv, pub, S.CertSignString(a, kid, pub, now - 50000)) }, trust >= 2 and a or nil))
+        return { author = a, priv = priv, pub = pub, kid = kid }
+      end
+      local dAuth = mkAuthor(0, 2)
+      for j = 1, 50 do
+        local wire = S.BuildBodyWire("P", { app = "scrolls", board = "g", title = "D" .. j, body = "b" })
+        local ts = now - 10000 + j
+        assert(S.IngestEnvelope({ kind = "P", author = dAuth.author, kid = dAuth.kid, ts = ts, pow = "A", sig = C.Sign(dAuth.priv, dAuth.pub, S.EnvSignString("P", dAuth.author, dAuth.kid, ts, "A", wire)), wire = wire }, dAuth.author))
+      end
+      -- Add 1,450 unverified items -> 1,500 total (0 evicted)
+      local made = 0
+      for u = 1, 73 do
+        local rec = mkAuthor(u, 0)
+        for j = 1, 20 do
+          made = made + 1
+          if made > 1450 then break end
+          local wire = S.BuildBodyWire("P", { app = "noisy", board = "g", title = "N" .. made, body = "b" })
+          local ts = now - 5000 + made
+          assert(S.IngestEnvelope({ kind = "P", author = rec.author, kid = rec.kid, ts = ts, pow = "A", sig = C.Sign(rec.priv, rec.pub, S.EnvSignString("P", rec.author, rec.kid, ts, "A", wire)), wire = wire }, nil))
+        end
+        if made >= 1450 then break end
+      end
+      local evAt1500 = S.stats.evicted
+      -- 1,501st item triggers GC down to 1,425
+      local extra = mkAuthor(999, 0)
+      local w1501 = S.BuildBodyWire("P", { app = "noisy", board = "g", title = "Trigger", body = "b" })
+      assert(S.IngestEnvelope({ kind = "P", author = extra.author, kid = extra.kid, ts = now + 100, pow = "A", sig = C.Sign(extra.priv, extra.pub, S.EnvSignString("P", extra.author, extra.kid, now + 100, "A", w1501)), wire = w1501 }, nil))
+      local d1, c1, m1 = S.Digest()
+      local evAfter1 = S.stats.evicted
+      S.RebuildIndex()
+      local d2, c2, m2 = S.Digest()
+      return {
+        evAt1500 = evAt1500, c1 = c1, evAfter1 = evAfter1,
+        digMatch = (d1 == d2 and c1 == c2 and m1 == m2),
+        directSurv = #AzNet.QueryPosts({ app = "scrolls", limit = 100 }),
+      }
+    end)()`);
+
+    assert.equal(gcRes.evAt1500, 0);
+    assert.equal(gcRes.c1, 1425);
+    assert.equal(gcRes.evAfter1, 76);
+    assert.equal(gcRes.digMatch, true);
+    assert.equal(gcRes.directSurv, 50);
+
+    // Flood S\tQ 0.0 on > 180 item store is bounded to 1 sync per 25s while honest peer succeeds
+    alice.exec('__syncs = {} AzNet.On("sync", function(s, n) table.insert(__syncs, s) end)');
+    const bf = bob.exec('return AzNet.Wire.BloomToWire(AzNet.Crypto.BloomEncode(AzNet.Store.BuildBloom("s5", 0, 0)))');
+    for (let i = 1; i <= 10; i++) {
+      const dg = `00000000000001${String(i).padStart(2, '0')}`;
+      alice.deliverAddon('AzNet1', `S\tQ\t${Buffer.from(dg, 'hex').toString('latin1').replace(/\x00/g, '\x01\x02')}\t0.0\t${bf}`, 'WHISPER', 'Mallory Forever');
+    }
+    const bfClean = bob.exec('return AzNet.Wire.BloomToWire(AzNet.Crypto.BloomEncode(AzNet.Crypto.BloomNew("clean")))');
+    const badDg = bob.exec('return AzNet.Wire.HexToWire("0000000000000099")');
+    for (let i = 1; i <= 10; i++) {
+      alice.deliverAddon('AzNet1', `S\tQ\t${badDg}\t0.0\t${bfClean}`, 'WHISPER', 'Spammer Forever');
+    }
+    alice.deliverAddon('AzNet1', `S\tQ\t${badDg}\t0.0\t${bfClean}`, 'WHISPER', 'Bob Forever');
+    const syncs = alice.json('__syncs');
+    assert.equal(syncs.filter(s => s === 'Spammer Forever').length, 1);
+    assert.equal(syncs.filter(s => s === 'Bob Forever').length, 1);
+
+    // MissingForBloom returns 6 values
+    const m6 = alice.json(`(function()
+      local bf = AzNet.Crypto.BloomDecode(AzNet.Wire.BloomFromWire(${luaStr(bfClean)}))
+      local out, hasK, cnt, cd, rs, rc = AzNet.Store.MissingForBloom(bf, 5, 0, 2)
+      return { hasOut = type(out) == "table", cnt = cnt, hasCd = type(cd) == "string", hasRs = type(rs) == "number", hasRc = type(rc) == "number" }
+    end)()`);
+    assert.equal(m6.hasOut, true);
+    assert.equal(m6.hasCd, true);
+    assert.equal(m6.hasRs, true);
+    assert.equal(m6.hasRc, true);
+  });
+
+  test('S1-7, S1-8, S1-9, S1-11a: Vote debounce + OnUpdate lockdown exit, maxTs="A", TouchPeer guard, EnvApp & IsAppRegistered', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice', { guild: 'G1', fastSig: true });
+    const bob = w.addNode('Bob', { guild: 'G1', fastSig: true });
+    assert.equal(alice.json('AzNet.IsAppRegistered("scrolls")'), false);
+    assert.equal(alice.json('AzNet.IsAppRegistered(nil)'), false);
+    assert.equal(alice.json('AzNet.IsAppRegistered("")'), false);
+    assert.equal(alice.json('AzNet.IsAppRegistered(__makeSecret("scrolls", "app_reg"))'), false);
+    alice.exec('assert(AzNet.RegisterApp({ id = "scrolls" }))');
+    assert.equal(alice.json('AzNet.IsAppRegistered("scrolls")'), true);
+
+    // Pre-ready Store.EnvApp safety
+    const preNode = w.addNode('PreReady', { skipLogin: true });
+    assert.equal(preNode.json('AzNet.IsAppRegistered("scrolls")'), false);
+    assert.equal(preNode.json('AzNet.Store.EnvApp({ kind = "V", data = { target = "x", val = 1 } })'), '__unscoped__');
+    assert.equal(preNode.json('AzNet.Store.EnvApp({ kind = "P", data = { app = "scrolls" } })'), 'scrolls');
+
+    const p1 = bob.json('assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "Debounce", body = "B" }))');
+    w.tickAll(6, 0.25);
+
+    // Beacon emits "A" while local Store.Digest() keeps real maxTs
+    const beacon = alice.exec('return AzNet.Sync.MakeBeacon()');
+    assert.equal(beacon.split('\t')[5], 'A');
+    assert.ok(alice.json('select(3, AzNet.Store.Digest())') > 0);
+
+    // Forged K and E claiming pinned Bob never overwrite Bob's kid
+    const bobId = bob.json('AzNet.Identity()');
+    alice.deliverAddon('AzNet1', bob.exec('return AzNet.Sync.MakeBeacon()'), 'GUILD', 'Bob Forever');
+    alice.exec(`
+      local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
+      local fp, fpub, fkid = C.GenerateKeyPair("forged_bob")
+      local ts = AzNet.Now()
+      local badK = W.EncodeCert({ author = "Bob Forever", kid = "BADKID01", pub = fpub, ts = ts, sig = C.Sign(fp, fpub, S.CertSignString("Bob Forever", fkid, fpub, ts)) })
+      W.ReceiveFrame(AzNet.PREFIX, badK, "GUILD", "Bob Forever")
+    `);
+    assert.equal(alice.json('AzNet.Peers()').find(p => p.name === 'Bob Forever').kid, bobId.kid);
+
+    // Rapid 8-vote burst coalesces and propagates final value without error
+    w.wireLog.length = 0;
+    const voteRes = alice.json(`(function()
+      local okAll = true
+      for i = 1, 8 do
+        local sc, err = AzNet.Vote(${JSON.stringify(p1.id)}, (i % 2 == 1) and 1 or -1)
+        if not sc or err ~= nil then okAll = false end
+        __tick(0.05)
+      end
+      return okAll
+    end)()`);
+    assert.equal(voteRes, true);
+    w.tickAll(16, 0.25);
+    const vSent = w.wireLog.filter(f => f.from === 'Alice Forever' && f.text.startsWith('E\tV\t')).length;
+    assert.ok(vSent >= 1 && vSent <= 2, `Expected 1-2 coalesced V frames, got ${vSent}`);
+    assert.equal(bob.json(`AzNet.GetScore(${JSON.stringify(p1.id)}).score`), -1);
+
+    // Store.EnvApp on attached V/D vs unattached V/D
+    assert.equal(alice.json(`AzNet.Store.EnvApp({ kind = "V", data = { target = ${JSON.stringify(p1.id)}, val = -1 } })`), 'scrolls');
+    assert.equal(alice.json('AzNet.Store.EnvApp({ kind = "D", data = { target = "missing_id" } })'), '__unscoped__');
+
+    // InLockdown true -> false via OnUpdate (without PLAYER_REGEN_ENABLED) drains deferredIn immediately & sets 0-8s outbound hold
+    const p2 = bob.json('assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "OnUpdateExit", body = "B" }))');
+    const p2Frame = bob.exec(`return AzNet.Wire.EncodeEnvelope(AzNet.Store.RawEnvelope(${JSON.stringify(p2.id)}))`);
+    alice.exec('__node.combat = true');
+    alice.exec('__tick(0.1)');
+    alice.deliverAddon('AzNet1', p2Frame, 'WHISPER', 'Bob Forever');
+    alice.exec('assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "HoldMe", body = "B" }))');
+    assert.equal(alice.json('AzNet.Wire.DeferredCount()'), 1);
+    w.wireLog.length = 0;
+    alice.exec('__node.combat = false');
+    alice.exec('__tick(0.05)'); // OnUpdate detects InLockdown true->false transition before 0.10s flushAcc!
+    assert.equal(alice.json('AzNet.Wire.DeferredCount()'), 0, 'OnUpdate lockdown exit drained deferredIn immediately');
+    assert.ok(alice.json(`AzNet.GetPost(${JSON.stringify(p2.id)})`));
+  });
+
+  test('S1-5: Throttled S\\tQ 0.0 preserves queued serves on <=180 and >180 stores; peerDigest == myDigest drops serves', () => {
+    const w = createSdkWorld();
+    const bob = w.addNode('Bob', { fastSig: true });
+    const sLine = bob.exec('return AzNet.Sync.MakeSummary("Q", 0, 0)');
+
+    // 1. <= 180 store (5 posts, sqCap = 2, sqPeriod = 2.5s): 3rd S\tQ 0.0 within < 2.5s is throttled and must NOT drop serves
+    const alice = w.addNode('Alice', { fastSig: true });
+    alice.exec(`
+      assert(AzNet.RegisterApp({ id = "scrolls" }))
+      for i = 1, 5 do
+        assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "P" .. i, body = "B" .. i }))
+      end
+    `);
+    assert.equal(alice.json('AzNet.Wire.QueueDepth()'), 0);
+
+    alice.deliverAddon('AzNet1', sLine, 'WHISPER', 'Bob Forever');
+    assert.equal(alice.json('AzNet.Wire.QueueDepth()'), 5);
+    assert.equal(alice.json('AzNet.Wire.stats.superseded'), 0);
+
+    alice.deliverAddon('AzNet1', sLine, 'WHISPER', 'Bob Forever');
+    assert.equal(alice.json('AzNet.Wire.QueueDepth()'), 5);
+    assert.equal(alice.json('AzNet.Wire.stats.superseded'), 5);
+
+    // 3rd S\tQ 0.0 within < 2.5s (throttled): QueueDepth stays 5 and stats.superseded stays 5
+    alice.advanceTime(0.5);
+    alice.deliverAddon('AzNet1', sLine, 'WHISPER', 'Bob Forever');
+    assert.equal(alice.json('AzNet.Wire.QueueDepth()'), 5);
+    assert.equal(alice.json('AzNet.Wire.stats.superseded'), 5);
+
+    // Matched peerDigest == myDigest clears serve entries via DropServeTo(uChan, uTarget)
+    const matchSmall = alice.exec('return "S\\tQ\\t" .. AzNet.Wire.HexToWire((AzNet.Store.Digest())) .. "\\t0.0\\t" .. AzNet.Wire.BloomToWire(AzNet.Crypto.BloomEncode(AzNet.Crypto.BloomNew("m1")))');
+    alice.deliverAddon('AzNet1', matchSmall, 'WHISPER', 'Bob Forever');
+    assert.equal(alice.json('AzNet.Wire.QueueDepth()'), 0);
+    assert.equal(alice.json('AzNet.Wire.stats.superseded'), 10);
+
+    // 2. > 180 store (185 posts, sqCap = 1, sqPeriod = 25s): 2nd S\tQ 0.0 within < 25s is throttled and must NOT drop serves
+    const carol = w.addNode('Carol', { fastSig: true });
+    carol.exec(`
+      local C, S = AzNet.Crypto, AzNet.Store
+      local now = AzNet.Now()
+      local made = 0
+      for u = 1, 10 do
+        local a = "Author" .. u .. " Forever"
+        local priv, pub, kid = C.GenerateKeyPair("sq_" .. u)
+        for j = 1, 20 do
+          made = made + 1
+          if made > 185 then break end
+          local wire = S.BuildBodyWire("P", { app = "scrolls", board = "tavern", title = "L" .. made, body = "B" .. made })
+          local ts = now - 500 + made
+          assert(S.IngestEnvelope({ kind = "P", author = a, kid = kid, pub = pub, ts = ts, pow = "A",
+            sig = C.Sign(priv, pub, S.EnvSignString("P", a, kid, ts, "A", wire)), wire = wire }, a))
+        end
+        if made >= 185 then break end
+      end
+    `);
+    assert.equal(carol.json('select(2, AzNet.Store.Digest())'), 185);
+    assert.equal(carol.json('AzNet.Wire.QueueDepth()'), 0);
+
+    carol.deliverAddon('AzNet1', sLine, 'WHISPER', 'Eve Forever');
+    assert.equal(carol.json('AzNet.Wire.QueueDepth()'), 10);
+    assert.equal(carol.json('AzNet.Wire.stats.superseded'), 0);
+
+    // 2nd S\tQ 0.0 within < 25s (throttled): QueueDepth stays 10 and stats.superseded stays 0
+    carol.advanceTime(10.0);
+    carol.deliverAddon('AzNet1', sLine, 'WHISPER', 'Eve Forever');
+    assert.equal(carol.json('AzNet.Wire.QueueDepth()'), 10);
+    assert.equal(carol.json('AzNet.Wire.stats.superseded'), 0);
+
+    // Matched peerDigest == myDigest clears serve entries on >180 store too
+    const matchLarge = carol.exec('return "S\\tQ\\t" .. AzNet.Wire.HexToWire((AzNet.Store.Digest())) .. "\\t0.0\\t" .. AzNet.Wire.BloomToWire(AzNet.Crypto.BloomEncode(AzNet.Crypto.BloomNew("m2")))');
+    carol.deliverAddon('AzNet1', matchLarge, 'WHISPER', 'Eve Forever');
+    assert.equal(carol.json('AzNet.Wire.QueueDepth()'), 0);
+    assert.equal(carol.json('AzNet.Wire.stats.superseded'), 10);
+  });
+
+  test('S1-3: Mid-chunk Wire.Enqueue (old.idx > 1) does not replace or corrupt in-flight multi-chunk E\\tV frames', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice', { guild: 'G1', fastSig: true });
+    const bob = w.addNode('Bob', { guild: 'G1', fastSig: true });
+    const p1 = bob.json('assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "MidChunk", body = "B" }))');
+    w.tickAll(6, 0.25);
+
+    const prep = alice.json(`(function()
+      local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
+      local me = S.EnsureIdentity()
+      local t0 = AzNet.Now()
+      local function mkExtV(val, ts)
+        local wire = ${JSON.stringify(p1.id)} .. "\\t" .. tostring(val) .. "\\t" .. string.rep("x", 220)
+        local sig = C.Sign(me.priv, me.pub, S.EnvSignString("V", me.author, me.kid, ts, "A", wire))
+        local env = { kind = "V", author = me.author, kid = me.kid, pub = me.pub, ts = ts, pow = "A", sig = sig, wire = wire }
+        local id = S.MakeEnvId("V", me.author, me.kid, ts, wire)
+        return W.EncodeEnvelope(env), id, env
+      end
+
+      local fOld, id = mkExtV(1, t0)
+      local fNew = mkExtV(-1, t0 + 5)
+      local frames = W.FrameCount(fOld, "GUILD")
+      assert(frames >= 2, "Expected multi-chunk E\\\\tV frame, got " .. tostring(frames))
+
+      -- Enqueue fOld, send chunk 1 only, and simulate throttle (3) on chunk 2 so old.idx == 2 remains in-flight
+      assert(W.Enqueue(fOld, "GUILD", nil, W.PRI_HIGH, id, nil, { ts = t0 }))
+      local origSend = C_ChatInfo.SendAddonMessage
+      local calls = 0
+      C_ChatInfo.SendAddonMessage = function(p, t, c, tgt)
+        calls = calls + 1
+        if calls == 1 then return origSend(p, t, c, tgt) end
+        return 3
+      end
+      W.Flush(AzNet.MonoTime())
+      C_ChatInfo.SendAddonMessage = origSend
+
+      -- Now old.idx == 2: Enqueue newer V (ts + 5, same dedupKey) MUST return true, "already queued" without replacing
+      local ok2, why2 = W.Enqueue(fNew, "GUILD", nil, W.PRI_HIGH, id, nil, { ts = t0 + 5 })
+      return {
+        frames = frames,
+        calls = calls,
+        ok2 = ok2,
+        why2 = why2,
+        qDepth = W.QueueDepth(),
+        hasQueued = W.HasQueued("GUILD", nil, id),
+        t0 = t0,
+        id = id,
+      }
+    end)()`);
+
+    assert.ok(prep.frames >= 2);
+    assert.equal(prep.calls, 2);
+    assert.equal(prep.ok2, true);
+    assert.equal(prep.why2, 'already queued');
+    assert.equal(prep.qDepth, 1);
+    assert.equal(prep.hasQueued, true);
+
+    // Advance time and flush remaining chunk(s): Bob must reassemble intact fOld (val = 1, ts = t0), not corrupted mix
+    alice.advanceTime(5.0);
+    alice.exec('AzNet.Wire.Flush(AzNet.MonoTime())');
+    assert.equal(alice.json('AzNet.Wire.QueueDepth()'), 0);
+    assert.equal(alice.json(`AzNet.Wire.HasQueued("GUILD", nil, ${JSON.stringify(prep.id)})`), false);
+    assert.equal(bob.json(`AzNet.GetScore(${JSON.stringify(p1.id)}).score`), 1);
+    assert.equal(bob.json(`AzNet.Store.RawEnvelope(${JSON.stringify(prep.id)}).ts`), prep.t0);
+  });
+});
+
+describe('Step 1B Regression Tests (S1-11b M1-M3 DRR)', () => {
+  test('S1-11b (M1): Policed CONTROL lane, installed w=2 vs __foreign__ w=1 + __unscoped__ fallback, and sole-app work conservation', () => {
+    const w = createSdkWorld();
+    // 1. CONTROL strict priority up to 70% cap vs backlogged APPS, plus 100% work conservation when APPS is empty
+    const alice = w.addNode('Alice', { guild: 'G1', fastSig: true, realBudget: true });
+    alice.exec(`
+      assert(AzNet.RegisterApp({ id = "noisy" }))
+      assert(AzNet.RegisterApp({ id = "scrolls" }))
+      for i = 1, 25 do
+        assert(AzNet.PublishPost({ app = "noisy", board = "g", title = "Spam" .. i, body = string.rep("x", 150) }))
+      end
+      AzNet.Wire.Enqueue(AzNet.Sync.MakeBeacon(), "GUILD", nil, AzNet.Wire.PRI_NORMAL, "ctl_b")
+      AzNet.Wire.Enqueue(AzNet.Sync.MakeSummary("A", 0, 0, "Bob Forever"), "GUILD", nil, AzNet.Wire.PRI_LOW, "ctl_s")
+      AzNet.Wire.Enqueue("W\\tmissing_1\\tBob Forever", "GUILD", nil, AzNet.Wire.PRI_LOW, "ctl_w")
+    `);
+    w.wireLog.length = 0;
+    for (let s = 0; s < 60; s++) alice.tick(0.5, 1);
+    let ctlFrames = 0;
+    for (const f of w.wireLog) {
+      if (f.from !== 'Alice Forever') continue;
+      if (f.text.startsWith('M\t')) {
+        if (f.text.includes('\tB\t') || f.text.includes(':B\t')) ctlFrames++;
+        if (f.text.includes('\tS\t') || f.text.includes(':S\t')) ctlFrames++;
+        if (f.text.includes('\tW\t') || f.text.includes(':W\t')) ctlFrames++;
+      } else if (f.text.startsWith('B\t') || f.text.startsWith('S\t') || f.text.startsWith('W\t')) {
+        ctlFrames++;
+      }
+    }
+    assert.ok(ctlFrames >= 2, `CONTROL must not be starved by noisy backlog (got ${ctlFrames})`);
+
+    // CONTROL 100% work-conserving when APPS is idle
+    const ctlOnly = w.addNode('CtlOnly', { guild: 'G1', realBudget: true });
+    ctlOnly.exec(`
+      for i = 1, 8 do
+        AzNet.Wire.Enqueue("X\\tctl_" .. i .. "_" .. string.rep("c", 140), "GUILD", nil, AzNet.Wire.PRI_LOW, "co_" .. i)
+      end
+    `);
+    w.wireLog.length = 0;
+    for (let s = 0; s < 70; s++) ctlOnly.tick(0.5, 1); // 35s >= 8 frames
+    assert.equal(ctlOnly.json('AzNet.Wire.QueueDepth()'), 0, 'CONTROL drains 100% when APPS is idle');
+
+    // 2. Installed w=2 vs __foreign__ (multiple unregistered slugs + __unscoped__) w=1
+    const bob = w.addNode('Bob', { guild: 'G1', realBudget: true });
+    bob.exec(`
+      assert(AzNet.RegisterApp({ id = "scrolls" }))
+      local W = AzNet.Wire
+      for i = 1, 16 do
+        local slug = (i <= 4) and "__unscoped__" or ("fg_" .. ((i - 1) % 6 + 1))
+        W.Enqueue("E\\tP\\tfg_item_" .. i .. "_" .. string.rep("f", 110), "GUILD", nil, W.PRI_LOW, "fg_" .. i, true, { app = slug, from = "PeerF" })
+      end
+      for i = 1, 16 do
+        W.Enqueue("E\\tP\\tsc_item_" .. i .. "_" .. string.rep("s", 110), "GUILD", nil, W.PRI_LOW, "sc_" .. i, true, { app = "scrolls", from = "PeerS" })
+      end
+    `);
+    w.wireLog.length = 0;
+    for (let s = 0; s < 96; s++) bob.tick(0.5, 1); // 48s (~12 frames)
+    const scSent = w.wireLog.filter(f => f.from === 'Bob Forever' && f.text.includes('sc_item_')).length;
+    const fgSent = w.wireLog.filter(f => f.from === 'Bob Forever' && f.text.includes('fg_item_')).length;
+    assert.ok(scSent > 0 && fgSent > 0, `Both installed and __foreign__ must send (sc=${scSent}, fg=${fgSent})`);
+    assert.ok(scSent > fgSent, `Installed scrolls w=2 (${scSent}) must outpace __foreign__ w=1 (${fgSent})`);
+
+    // 3. Sole active app gets 100% of APPS bandwidth even with 5 apps registered
+    const carol = w.addNode('Carol', { guild: 'G1', realBudget: true });
+    carol.exec(`
+      for i = 1, 5 do assert(AzNet.RegisterApp({ id = "app" .. i })) end
+      for i = 1, 10 do
+        AzNet.Wire.Enqueue("E\\tP\\tsole_" .. i .. "_" .. string.rep("a", 120), "GUILD", nil, AzNet.Wire.PRI_LOW, "sole_" .. i, true, { app = "app2", from = "P1" })
+      end
+    `);
+    for (let s = 0; s < 90; s++) carol.tick(0.5, 1); // 45s (< 60s LOW_TTL_BCAST)
+    assert.equal(carol.json('AzNet.Wire.QueueDepth()'), 0, 'Sole active app uses 100% of APPS bandwidth');
+  });
+
+  test('S1-11b (M2): Per-neighbour DRR isolation, state.itemFrom attribution, and peerLastSQ0At oldest-entry eviction', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice', { guild: 'G1', fastSig: true, realBudget: true });
+    const bob = w.addNode('Bob', { guild: 'G1', fastSig: true, realBudget: true });
+    const carol = w.addNode('Carol', { guild: 'G1', fastSig: true, realBudget: true });
+
+    // 1. Per-neighbour M2 DRR fairness
+    alice.exec(`
+      assert(AzNet.RegisterApp({ id = "scrolls" }))
+      local W = AzNet.Wire
+      for i = 1, 20 do
+        W.Enqueue("E\\tP\\tfl_" .. i .. "_" .. string.rep("x", 120), "GUILD", nil, W.PRI_LOW, "fl_" .. i, true, { app = "scrolls", from = "Flooder Forever" })
+      end
+      for i = 1, 6 do
+        W.Enqueue("E\\tP\\thn_" .. i .. "_" .. string.rep("y", 120), "GUILD", nil, W.PRI_LOW, "hn_" .. i, true, { app = "scrolls", from = "Honest Forever" })
+      end
+    `);
+    w.wireLog.length = 0;
+    for (let s = 0; s < 48; s++) alice.tick(0.5, 1);
+    const honestSent = w.wireLog.filter(f => f.from === 'Alice Forever' && f.text.includes('hn_')).length;
+    assert.ok(honestSent >= 3, `Honest neighbour must interleave fairly (got ${honestSent}/6)`);
+
+    // 2. state.itemFrom attribution via real E\t ingest + anti-entropy sendEnvelopeTo
+    const postFromBob = bob.json('assert(AzNet.PublishPost({ app = "scrolls", board = "g", title = "FromBob", body = "Attribution" }))');
+    w.tickAll(6, 0.25); // Carol receives postFromBob from Bob
+    carol.exec('assert(AzNet.GetPost(' + JSON.stringify(postFromBob.id) + ') ~= nil)');
+
+    const dave = w.addNode('Dave', { guild: 'G1', fastSig: true, realBudget: true });
+    w.linkCharFriend(dave, carol);
+    // Trigger Dave -> Carol S\tQ via real wire so Carol serves postFromBob to Dave and check meta.from == "Bob Forever"
+    carol.exec(`
+      __capturedFrom = nil
+      local origEnq = AzNet.Wire.Enqueue
+      AzNet.Wire.Enqueue = function(payload, chatType, target, pri, dk, serve, meta)
+        if type(payload) == "string" and payload:sub(1, 2) == "E\\t" and dk == ${JSON.stringify(postFromBob.id)} then
+          __capturedFrom = meta and meta.from or nil
+        end
+        return origEnq(payload, chatType, target, pri, dk, serve, meta)
+      end
+    `);
+    dave.exec('AzNet.Sync.SendSyncSummary("Carol Forever", nil, { force = true }); AzNet.Wire.Flush()');
+    const seenFrom = carol.json('__capturedFrom');
+    assert.equal(seenFrom, 'Bob Forever', 'Relayed item must attribute meta.from to original sender Bob Forever');
+
+    // 3. peerLastSQ0At oldest-entry eviction at 256 (does not wipe active cooldowns)
+    const sqRes = alice.json(`(function()
+      local b = AzNet.Wire.BloomToWire(AzNet.Crypto.BloomEncode(AzNet.Crypto.BloomNew("z")))
+      local dg = AzNet.Wire.HexToWire("0000000000000001")
+      local sq = "S\\tQ\\t" .. dg .. "\\t0.0\\t" .. b
+      -- Peer1 triggers S\tQ 0.0 early (t=100), then 256 other peers send S\tQ 0.0 at t=101..102, then PeerHot at t=103
+      __mock.t = 100
+      AzNet.Wire.ReceiveFrame("AzNet1", sq, "WHISPER", "Peer001 Forever")
+      for i = 2, 256 do
+        __mock.t = 100 + i * 0.01
+        AzNet.Wire.ReceiveFrame("AzNet1", sq, "WHISPER", "Peer" .. string.format("%03d", i) .. " Forever")
+      end
+      -- Peer256 was just seen at t=102.56; Peer257 at t=102.57 should evict Peer001 (oldest), NOT wipe Peer256!
+      __mock.t = 102.57
+      AzNet.Wire.ReceiveFrame("AzNet1", sq, "WHISPER", "Peer257 Forever")
+      -- Now Peer256 sends 2 more rapid S\tQ 0.0 at t=102.58 (within 2.5s): 3rd hit must still be throttled (not wiped)
+      local pre = AzNet.Wire.QueueDepth()
+      AzNet.Wire.ReceiveFrame("AzNet1", sq, "WHISPER", "Peer256 Forever")
+      local mid = AzNet.Wire.QueueDepth()
+      AzNet.Wire.ReceiveFrame("AzNet1", sq, "WHISPER", "Peer256 Forever")
+      local post = AzNet.Wire.QueueDepth()
+      return { pre = pre, mid = mid, post = post }
+    end)()`);
+    assert.equal(sqRes.post, sqRes.mid, 'Peer256 cooldown preserved after 257th peer evicted oldest Peer001');
+  });
+
+  test('S1-11b (M3 & Invariants): Interactive burst=3 + refill=1/30s, S1-3 replace/CancelEcho/DropServeTo, and expireLow preserves PRI_HIGH bulk', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice', { guild: 'G1', fastSig: true, realBudget: true });
+
+    alice.exec(`
+      assert(AzNet.RegisterApp({ id = "noisy" }))
+      assert(AzNet.RegisterApp({ id = "scrolls" }))
+      for i = 1, 8 do
+        assert(AzNet.PublishPost({ app = "noisy", board = "g", title = "Burst" .. i, body = string.rep("n", 120) }))
+      end
+      assert(AzNet.PublishPost({ app = "scrolls", board = "g", title = "UrgentScrolls", body = string.rep("s", 120) }))
+    `);
+    w.wireLog.length = 0;
+    for (let s = 0; s < 20; s++) alice.tick(0.5, 1);
+    const urgentIdx = w.wireLog.findIndex(f => f.from === 'Alice Forever' && f.text.includes('UrgentScrolls'));
+    assert.ok(urgentIdx >= 0 && urgentIdx <= 4, `M3 interactive scrolls post must jump ahead of noisy bulk (idx=${urgentIdx})`);
+
+    // Drain remaining and verify 65s refill grants >= 2 interactive tokens
+    for (let s = 0; s < 80; s++) alice.tick(0.5, 1);
+    alice.advanceTime(65);
+    alice.tick(0.5, 2);
+    w.wireLog.length = 0;
+    alice.exec(`
+      local W = AzNet.Wire
+      for i = 1, 10 do
+        W.Enqueue("E\\tP\\tsc_bulk_" .. i .. "_" .. string.rep("b", 120), "GUILD", nil, W.PRI_HIGH, "scb_" .. i, true, { app = "scrolls", from = "P1", interactive = false })
+      end
+      assert(AzNet.PublishPost({ app = "noisy", board = "g", title = "NoisyRefilled", body = string.rep("r", 120) }))
+    `);
+    for (let s = 0; s < 10; s++) alice.tick(0.5, 1);
+    const refIdx = w.wireLog.findIndex(f => f.from === 'Alice Forever' && f.text.includes('NoisyRefilled'));
+    assert.ok(refIdx >= 0 && refIdx <= 3, `Refilled M3 interactive token must preempt bulk (idx=${refIdx})`);
+
+    // S1-3 replace, CancelEcho, DropServeTo, and expireLow preserving PRI_HIGH bulk-demoted items across 75s
+    const inv = alice.json(`(function()
+      local W = AzNet.Wire
+      for s = 1, 80 do W.Flush(AzNet.MonoTime() + s * 0.5) end
+      __mock.t = __mock.t + 100
+      -- Enqueue 5 PRI_HIGH noisy items (4th and 5th demote to bulk) + 1 PRI_LOW item + 1 serve item + 1 V item
+      for i = 1, 5 do
+        W.Enqueue("E\\tP\\thigh_" .. i .. "_" .. string.rep("h", 110), "GUILD", nil, W.PRI_HIGH, "hk_" .. i, nil, { app = "noisy" })
+      end
+      W.Enqueue("E\\tP\\tlow_exp_" .. string.rep("l", 110), "GUILD", nil, W.PRI_LOW, "low_k", nil, { app = "scrolls", from = "P2" })
+      W.Enqueue("E\\tP\\tsrv_1_" .. string.rep("v", 110), "WHISPER", "Bob Forever", W.PRI_LOW, "srv_k", "0.0", { app = "scrolls", from = "self" })
+      W.Enqueue("E\\tV\\taaa", "GUILD", nil, W.PRI_HIGH, "vk_1", nil, { app = "scrolls", ts = 100, sig = "s1", wire = "p\\t1" })
+      local rRep, whyRep = W.Enqueue("E\\tV\\tbbb", "GUILD", nil, W.PRI_HIGH, "vk_1", nil, { app = "scrolls", ts = 200, sig = "s2", wire = "p\\t-1" })
+      W.CancelEcho("vk_1", "GUILD", 150, "s0", "p\\t1") -- stale, must NOT cancel
+      local hasAfterStale = W.HasQueued("GUILD", nil, "vk_1")
+      W.CancelEcho("vk_1", "GUILD", 200, "s2", "p\\t-1") -- exact match, MUST cancel
+      local hasAfterWin = W.HasQueued("GUILD", nil, "vk_1")
+      W.DropServeTo("WHISPER", "Bob Forever", "0.0")
+      local hasSrv = W.HasQueued("WHISPER", "Bob Forever", "srv_k")
+      -- Advance 75s inside lockdown so expireLow runs without flushing: PRI_LOW expires, PRI_HIGH bulk-demoted survives!
+      __node.combat = true
+      local expBefore = W.stats.expired
+      W.Flush(__mock.t + 75)
+      __node.combat = false
+      local expAfter = W.stats.expired
+      return {
+        rRep = rRep, whyRep = whyRep,
+        hasAfterStale = hasAfterStale, hasAfterWin = hasAfterWin,
+        hasSrv = hasSrv,
+        expDelta = expAfter - expBefore,
+        hasLow = W.HasQueued("GUILD", nil, "low_k"),
+        hasHigh5 = W.HasQueued("GUILD", nil, "hk_5"),
+      }
+    end)()`);
+    assert.equal(inv.rRep, true);
+    assert.equal(inv.whyRep, 'replaced');
+    assert.equal(inv.hasAfterStale, true);
+    assert.equal(inv.hasAfterWin, false);
+    assert.equal(inv.hasSrv, false);
+    assert.equal(inv.expDelta, 1, 'Only PRI_LOW expired');
+    assert.equal(inv.hasLow, false);
+    assert.equal(inv.hasHigh5, true, 'PRI_HIGH bulk-demoted item must NOT expire in expireLow');
+  });
+
+  test('S1-11b regressions: ctlFloor.starving preserved across throttle/token-rollback, multi-app intQ ordering, and token-bounded W.PACK', () => {
+    const w = createSdkWorld();
+
+    // (a1) ctlFloor.starving preserved across SendAddonMessage throttle (3)
+    const nThrottle = w.addNode('ThrottleCtl', { guild: 'G1', realBudget: true });
+    nThrottle.exec(`
+      assert(AzNet.RegisterApp({ id = "noisy" }))
+      local W = AzNet.Wire
+      W.PACK = false
+      __mock.inst = nil
+      for i = 1, 40 do
+        W.Enqueue("E\\tP\\tflood_" .. i .. "_" .. string.rep("x", 155), "GUILD", nil, W.PRI_HIGH, "fl_" .. i, nil, { app = "noisy", from = "P1", interactive = false })
+      end
+      W.Enqueue("S\\tQ\\tctl_thr_" .. string.rep("s", 148), "GUILD", nil, W.PRI_LOW, "ctl_thr")
+      local origSend = C_ChatInfo.SendAddonMessage
+      __thrOnce = false
+      __thrAt = nil
+      __ctlSentAt = nil
+      C_ChatInfo.SendAddonMessage = function(prefix, text, chatType, target)
+        if text:sub(1, 11) == "S\\tQ\\tctl_thr" then
+          if not __thrOnce then
+            __thrOnce = true
+            __thrAt = __mock.t
+            return 3
+          end
+          __ctlSentAt = __mock.t
+        end
+        return origSend(prefix, text, chatType, target)
+      end
+      for s = 1, 80 do
+        __mock.t = __mock.t + 0.5
+        W.Flush(__mock.t)
+      end
+    `);
+    const thrRes = nThrottle.json('({ thrOnce = __thrOnce, thrAt = __thrAt, ctlSentAt = __ctlSentAt, throttled = AzNet.Wire.stats.throttledOut })');
+    assert.equal(thrRes.thrOnce, true, 'CONTROL item hit initial throttle');
+    assert.equal(thrRes.throttled, 1, 'Throttle counter incremented once');
+    assert.ok(thrRes.ctlSentAt !== null, 'CONTROL item must send promptly after throttle without wiping ctlFloor');
+    assert.ok(thrRes.ctlSentAt - thrRes.thrAt <= 6.0, `ctlFloor starvation credit must survive throttle (dt=${thrRes.ctlSentAt - thrRes.thrAt}s)`);
+
+    // (a2) ctlFloor.starving preserved across bucket.tokens < cost rollback
+    const nTokens = w.addNode('TokCtl', { guild: 'G1', realBudget: true });
+    const nPeer = w.addNode('PeerTok', { guild: 'G1', realBudget: true });
+    w.linkCharFriend(nTokens, nPeer);
+    nTokens.exec(`
+      assert(AzNet.RegisterApp({ id = "noisy" }))
+      local W = AzNet.Wire
+      W.PACK = false
+      __mock.inst = nil
+      for i = 1, 40 do
+        W.Enqueue("E\\tP\\tflood_" .. i .. "_" .. string.rep("x", 155), "GUILD", nil, W.PRI_HIGH, "tk_fl_" .. i, nil, { app = "noisy", from = "P1", interactive = false })
+      end
+      W.Enqueue("S\\tQ\\tctl_tok_" .. string.rep("s", 168), "GUILD", nil, W.PRI_LOW, "ctl_tok")
+      -- Tick until t = 118.5 (ctlFloor latched at t=106.0; ctlFloor.bcast = 12.5*0.076 = 0.95 < 1, bucket.tokens = 600)
+      for s = 1, 37 do
+        __mock.t = __mock.t + 0.5
+        W.Flush(__mock.t)
+      end
+    `);
+    assert.equal(nTokens.json('AzNet.Wire.HasQueued("GUILD", nil, "ctl_tok")'), true, 'ctl_tok still waiting before 118.5s');
+    // Drain byte bucket to 3B using 3 interactive WHISPER frames (3 * 199B = 597B <= 600B) at t=118.5
+    nTokens.exec(`
+      local W = AzNet.Wire
+      for i = 1, 3 do
+        W.Enqueue("E\\tP\\twh_" .. i .. "_" .. string.rep("w", 150), "WHISPER", "PeerTok Forever", W.PRI_HIGH, "wh_" .. i, nil, { app = "noisy", from = "self", interactive = true })
+      end
+      W.Flush(__mock.t)
+    `);
+    assert.equal(nTokens.json('AzNet.Wire.HasQueued("WHISPER", "PeerTok Forever", "wh_3")'), false, 'All 3 drain whispers sent immediately');
+    w.wireLog.length = 0;
+    // Tick 0.5s steps up to t = 124.5: ctlFloor triggers at t=119.5 while bucket.tokens (~143) < cost (220), rolling back;
+    // by t=120.5..122.0 bucket.tokens >= 220 and ctlFloor must still be intact to send ctl_tok immediately.
+    nTokens.exec(`
+      local W = AzNet.Wire
+      for s = 1, 12 do
+        __mock.t = __mock.t + 0.5
+        W.Flush(__mock.t)
+      end
+    `);
+    const tokSent = w.wireLog.some(f => f.from === 'TokCtl Forever' && f.text.includes('ctl_tok_'));
+    assert.equal(tokSent, true, 'ctlFloor starvation credit must survive bucket.tokens < cost rollback');
+
+    // (b) Multi-app intQ (priority, seq) comparison: appb PRI_HIGH (seq=2) must not be preempted by CONTROL PRI_HIGH (seq=3)
+    const nPri = w.addNode('MultiInt', { guild: 'G1', realBudget: true });
+    w.linkCharFriend(nPri, nPeer);
+    nPri.exec(`
+      assert(AzNet.RegisterApp({ id = "appa" }))
+      assert(AzNet.RegisterApp({ id = "appb" }))
+      local W = AzNet.Wire
+      W.PACK = false
+      __mock.inst = nil
+      W.Enqueue("E\\tP\\ta_bulk_" .. string.rep("a", 80), "GUILD", nil, W.PRI_LOW, "ab1", nil, { app = "appa", from = "P1", interactive = false })
+      W.Enqueue("E\\tP\\tb_int_" .. string.rep("b", 80), "GUILD", nil, W.PRI_HIGH, "bi2", nil, { app = "appb", from = "self", interactive = true })
+      W.Enqueue("W\\tctl_seq3", "GUILD", nil, W.PRI_HIGH, "c3")
+      W.Enqueue("E\\tP\\ta_int_" .. string.rep("a", 80), "GUILD", nil, W.PRI_LOW, "ai4", nil, { app = "appa", from = "self", interactive = true })
+    `);
+    w.wireLog.length = 0;
+    nPri.exec('AzNet.Wire.Flush(__mock.t)');
+    const priOrder = w.wireLog.filter(f => f.from === 'MultiInt Forever').map(f => f.text);
+    const idxB = priOrder.findIndex(t => t.includes('b_int_'));
+    const idxC = priOrder.findIndex(t => t === 'W\tctl_seq3');
+    assert.ok(idxB >= 0 && idxC >= 0, `Both b_int and ctl_seq3 must send (got ${JSON.stringify(priOrder)})`);
+    assert.ok(idxB < idxC, `appb PRI_HIGH seq=2 (idx=${idxB}) must precede CONTROL PRI_HIGH seq=3 (idx=${idxC}); order=${JSON.stringify(priOrder)}`);
+
+    // (c) W.PACK bounded by bucket.tokens: send head unpacked when head fits bucket.tokens even if head+second exceeds bucket.tokens
+    const nPack = w.addNode('PackBound', { guild: 'G1', realBudget: true });
+    nPack.exec(`
+      assert(AzNet.RegisterApp({ id = "scrolls" }))
+      local W = AzNet.Wire
+      W.PACK = true
+      __mock.inst = nil
+      -- Spend 2 * 240B = 480B out of 600B burst, leaving 120B and 1 bcast msg token
+      W.Enqueue("E\\tP\\tdrain1_" .. string.rep("d", 191), "GUILD", nil, W.PRI_HIGH, "d1", nil, { app = "scrolls", from = "self", interactive = true })
+      W.Enqueue("E\\tP\\tdrain2_" .. string.rep("d", 191), "GUILD", nil, W.PRI_HIGH, "d2", nil, { app = "scrolls", from = "self", interactive = true })
+      W.Flush(__mock.t)
+      -- Advance 0.26s: bucket.tokens = 120 + 0.26 * 140 = 156.4B, bcast = 1.049 >= 1
+      __mock.t = __mock.t + 0.26
+      -- Enqueue two 103B items (single cost = 143B <= 156.4B; packed M cost = 257B > 156.4B)
+      W.Enqueue("E\\tP\\tsmall1_" .. string.rep("s", 92), "GUILD", nil, W.PRI_LOW, "sm1", nil, { app = "scrolls", from = "P1" })
+      W.Enqueue("E\\tP\\tsmall2_" .. string.rep("s", 92), "GUILD", nil, W.PRI_LOW, "sm2", nil, { app = "scrolls", from = "P1" })
+    `);
+    w.wireLog.length = 0;
+    nPack.exec('AzNet.Wire.Flush(__mock.t)');
+    const packSent = w.wireLog.filter(f => f.from === 'PackBound Forever');
+    assert.equal(packSent.length, 1, 'Head item must transmit unpacked instead of stalling when packed M exceeds bucket.tokens');
+    assert.ok(packSent[0].text.includes('small1_'), `Expected small1 unpacked, got ${packSent[0].text}`);
+    assert.equal(nPack.json('AzNet.Wire.QueueDepth()'), 1, 'Second item stays queued until tokens refill');
   });
 });

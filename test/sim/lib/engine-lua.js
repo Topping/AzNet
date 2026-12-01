@@ -86,7 +86,7 @@ C_ChatInfo = {
   RegisterAddonMessagePrefix = function() return true end,
   SendAddonMessage = function(pr, tx, ch, tg) return __hostSendAddon(pr, tx, ch or "GUILD", tg or "") end,
 }
-function BNSendGameData(gid, prefix, text) return __hostSendBNet(gid, text) end
+function BNSendGameData(gid, prefix, text) return __hostSendBNet(gid, text, 0) end
 function BNGetNumFriends() local n = __hostNumBNet(); return n, n end
 C_BattleNet = {
   GetFriendAccountInfo = function(i)
@@ -100,7 +100,7 @@ C_BattleNet = {
     if not gid then return nil end
     return { gameAccountID = gid, characterName = name, realmName = realm, clientProgram = "WoW", isOnline = on }
   end,
-  SendGameData = BNSendGameData,
+  SendGameData = function(gid, prefix, text) return __hostSendBNet(gid, text, 1) end,
 }
 C_FriendList = {
   ShowFriends = function() end,
@@ -140,6 +140,22 @@ function __tick(dt)
 end
 `;
 
+const WIRE_HANDLER_SHIM = `
+do
+  local W = AzNet.Wire
+  local origSetHandler = W.SetHandler
+  W.SetHandler = function(fn)
+    return origSetHandler(function(payload, chan, sender, arrivedAt)
+      if __cohortFilterPayload then
+        payload = __cohortFilterPayload(payload, chan, sender, arrivedAt)
+        if not payload then return end
+      end
+      return fn(payload, chan, sender, arrivedAt)
+    end)
+  end
+end
+`;
+
 // Glue loaded after the addon: event taps, seeding helpers, probes.
 const GLUE = `
 local A = AzNet
@@ -151,16 +167,132 @@ A.On("cert", function(c) __hostGot("K", c.author) end)
 -- Classify every received envelope / cert as needed (1), duplicate (0) or rejected/parked (2).
 __rxChan = nil
 do
-  local S, W = A.Store, A.Wire
+  local S, W, Y, Crypto = A.Store, A.Wire, A.Sync, A.Crypto
   local origEnv, origCert, origRecv = S.IngestEnvelope, S.IngestCert, W.ReceiveFrame
+  local origGC, origRebuild = S.GarbageCollect, S.RebuildIndex
+  local function trackEvictions(fn)
+    return function(...)
+      local envs = A.RealmDB().envs
+      local before = {}
+      for id in pairs(envs) do before[id] = true end
+      local r = table.pack(fn(...))
+      for id in pairs(before) do
+        if not envs[id] then __hostLose(id) end
+      end
+      return table.unpack(r, 1, r.n)
+    end
+  end
+  S.GarbageCollect = trackEvictions(origGC)
+  S.RebuildIndex = trackEvictions(origRebuild)
+
+  local function countTabs(s)
+    local n = 0
+    for _ in string.gmatch(s, "\\t") do n = n + 1 end
+    return n
+  end
+  local v1Rej, v1RejByte = {}, {}
+  if __COHORT_STRICT ~= nil then
+    __cohortFilterPayload = function(payload)
+      if type(payload) == "string" and payload:sub(1, 2) == "B\\t" and countTabs(payload) >= 8 then
+        if __COHORT_STRICT then return nil end
+        local base = payload:match("^([^\\t]*\\t[^\\t]*\\t[^\\t]*\\t[^\\t]*\\t[^\\t]*\\t[^\\t]*\\t[^\\t]*\\t[^\\t]*)\\t")
+        if base then return base end
+      end
+      return payload
+    end
+    if __COHORT_EXT_BEACON then
+      local origMakeBeacon = Y.MakeBeacon
+      Y.MakeBeacon = function(...)
+        local b = origMakeBeacon(...)
+        if type(b) == "string" then return b .. "\\tv2" end
+        return b
+      end
+    end
+    if __COHORT_STRICT then
+      local origBuildBloom = S.BuildBloom
+      S.BuildBloom = function(salt, shardIdx, shardBits)
+        local bf = origBuildBloom(salt, shardIdx, shardBits)
+        local mod = 2 ^ (tonumber(shardBits) or 0)
+        local si = (tonumber(shardIdx) or 0) % mod
+        local mNow = A.MonoTime()
+        for key, exp in pairs(v1Rej) do
+          if exp > mNow then
+            if mod == 1 then
+              Crypto.BloomAdd(bf, key)
+            else
+              local b9 = v1RejByte[key]
+              if not b9 then b9 = string.byte(Crypto.SHA256Raw(key), 9); v1RejByte[key] = b9 end
+              if b9 % mod == si then Crypto.BloomAdd(bf, key) end
+            end
+          end
+        end
+        return bf
+      end
+    end
+  end
+
   W.ReceiveFrame = function(prefix, text, chan, sender)
     local prev = __rxChan
     __rxChan = chan
     origRecv(prefix, text, chan, sender)
     __rxChan = prev
   end
+  local EXT_TABS = { P = 5, R = 4, V = 2, D = 1 }
+  local EXT_PAT = {
+    P = "^([^\\t]*\\t[^\\t]*\\t[^\\t]*\\t[^\\t]*\\t[^\\t]*)\\t",
+    R = "^([^\\t]*\\t[^\\t]*\\t[^\\t]*\\t[^\\t]*)\\t",
+    V = "^([^\\t]*\\t[^\\t]*)\\t",
+    D = "^([^\\t]*)\\t",
+  }
   S.IngestEnvelope = function(env, sender)
-    local r1, r2, r3, r4 = origEnv(env, sender)
+    local r1, r2, r3, r4
+    local kind = type(env) == "table" and env.kind or nil
+    local needTabs = kind and EXT_TABS[kind]
+    if __COHORT_STRICT ~= nil and needTabs and type(env.wire) == "string" and countTabs(env.wire) >= needTabs then
+      if __COHORT_STRICT then
+        local author = A.NormalizeAuthor(env.author)
+        local kid = type(env.kid) == "string" and env.kid or nil
+        local ts = A.Num(env.ts) and math.floor(env.ts) or nil
+        local eid = env.id or (author and kid and ts and S.MakeEnvId(kind, author, kid, ts, env.wire))
+        if not eid then
+          S.stats.rejectedSchema = S.stats.rejectedSchema + 1
+          r1, r2 = false, "invalid fields"
+        else
+          local rk = S.ItemKey(eid, ts)
+          if v1Rej[rk] and v1Rej[rk] > A.MonoTime() then
+            S.stats.rejectedCached = S.stats.rejectedCached + 1
+            r1, r2 = false, "rejected before"
+          else
+            if kind ~= "V" then v1Rej[rk] = A.MonoTime() + (S.REJECT_TTL or 3600) end
+            S.stats.rejectedSchema = S.stats.rejectedSchema + 1
+            r1, r2 = false, "malformed payload"
+          end
+        end
+      else
+        local baseWire = env.wire:match(EXT_PAT[kind])
+        if baseWire then
+          local rawWire = env.wire
+          local oId, oStem, oSig = S.MakeEnvId, S.EnvStem, S.EnvSignString
+          S.MakeEnvId = function(k, a, kid, ts, w) return oId(k, a, kid, ts, w == baseWire and rawWire or w) end
+          S.EnvStem = function(k, a, kid, ts, w) return oStem(k, a, kid, ts, w == baseWire and rawWire or w) end
+          S.EnvSignString = function(k, a, kid, ts, pow, w) return oSig(k, a, kid, ts, pow, w == baseWire and rawWire or w) end
+          local copy = {}
+          for k, v in pairs(env) do copy[k] = v end
+          copy.wire = baseWire
+          r1, r2, r3, r4 = origEnv(copy, sender)
+          S.MakeEnvId, S.EnvStem, S.EnvSignString = oId, oStem, oSig
+          if r1 and type(r2) == "table" then
+            r2.wire = rawWire
+            local stored = A.RealmDB().envs[r2.id]
+            if stored then stored.wire = rawWire end
+          end
+        else
+          r1, r2, r3, r4 = origEnv(env, sender)
+        end
+      end
+    else
+      r1, r2, r3, r4 = origEnv(env, sender)
+    end
     if __rxChan and type(env) == "table" then
       local code = 2
       if r1 then code = 1 elseif r2 == "duplicate" then code = 0 end
@@ -236,7 +368,7 @@ end
 function __stats()
   local w, s = A.Wire.stats, A.Store.stats
   return table.concat({ w.framesSent, w.suppressedEcho, w.throttledOut, w.sendErrors, w.droppedInFlood,
-    s.accepted, s.duplicate, s.rejectedSig, s.rejectedQuota, A.Wire.QueueDepth(),
+    s.accepted, s.duplicate, s.rejectedSig, s.rejectedQuota, s.rejectedSchema or 0, A.Wire.QueueDepth(),
     __ans[1], __ans[2], __ans[3], __sq.QG, __sq.QU, __sq.AG, __sq.AU }, ",") .. "," .. __scStats()
 end
 function __scStats()
@@ -303,6 +435,7 @@ class LuaEngine {
     if (this.rt.compile) {
       this.compiled = {
         shim: this.rt.compile(SHIM, '@sim/shim.lua'),
+        wireHandlerShim: this.rt.compile(WIRE_HANDLER_SHIM, '@sim/wire-handler-shim.lua'),
         scLines: this.rt.compile(this.scLines, '@sim/sc-lines.lua'),
         glue: this.rt.compile(GLUE, '@sim/glue.lua'),
         sources: this.sources.map(src => this.rt.compile(src.file === 'Crypto.lua' ? FAST_CRYPTO : src.code, src.file === 'Crypto.lua' ? '@sim/FastSimCrypto.lua' : src.name)),
@@ -373,7 +506,9 @@ class LuaEngine {
       __hostSendBNet(p, a) {
         const tb = a.bytes(2);
         const text = Buffer.from(tb.buffer, tb.byteOffset, tb.byteLength).toString('latin1');
-        a.retBool(self._sendBNet(i, a.int(1) - 1000, text, tb));
+        const res = self._sendBNet(i, a.int(1) - 1000, text, tb, a.int(3) === 1);
+        if (typeof res === 'number') a.retInt(res);
+        else a.retBool(!!res);
       },
       __hostNumBNet(p, a) {
         const b = w.bnetFriends[i];
@@ -421,6 +556,7 @@ class LuaEngine {
         a.retStr(self.fullNames[f]); a.retBool(w.online[f] === 1);
       },
       __hostGot(p, a) { self._got(i, a.str(1), a.str(2)); },
+      __hostLose(p, a) { self._lose(i, a.str(1)); },
       __hostRx(p, a) {
         const cls = CLS[a.str(1)], chan = CHAN_BY_NAME[a.str(4)];
         if (cls !== undefined && chan !== undefined) self.m.itemRx(cls, a.int(2), a.int(3), chan);
@@ -440,12 +576,15 @@ class LuaEngine {
     };
     this.vms[i] = vm;
 
-    vm.exec(`__NAME = ${JSON.stringify('P' + i)}; __SURNAME = ${JSON.stringify('Realm' + w.realm[i])}; __RULESET = "${LuaEngine.rulesetOf(w.realm[i])}"; __REGION = ${LuaEngine.regionOf(w.realm[i])}`);
+    const coh = w.versionCohort ? w.versionCohort[w.slot[i]] : null;
+    const cohVars = coh ? `; __COHORT_STRICT = ${!!coh.strict}; __COHORT_EXT_BEACON = ${!!coh.extBeacon}` : '';
+    vm.exec(`__NAME = ${JSON.stringify('P' + i)}; __SURNAME = ${JSON.stringify('Realm' + w.realm[i])}; __RULESET = "${LuaEngine.rulesetOf(w.realm[i])}"; __REGION = ${LuaEngine.regionOf(w.realm[i])}${cohVars}`);
     if (this.compiled && h.execBytecode) {
       h.execBytecode(this.compiled.shim, '@sim/shim.lua');
       for (let k = 0; k < this.sources.length; k++) {
         const src = this.sources[k];
         h.execBytecode(this.compiled.sources[k], src.file === 'Crypto.lua' ? '@sim/FastSimCrypto.lua' : src.name);
+        if (coh && src.file === 'Wire.lua') h.execBytecode(this.compiled.wireHandlerShim, '@sim/wire-handler-shim.lua');
       }
       h.execBytecode(this.compiled.scLines, '@sim/sc-lines.lua');
       h.execBytecode(this.compiled.glue, '@sim/glue.lua');
@@ -454,6 +593,7 @@ class LuaEngine {
       for (const src of this.sources) {
         if (src.file === 'Crypto.lua') vm.exec(FAST_CRYPTO, '@sim/FastSimCrypto.lua');
         else vm.exec(src.code, src.name);
+        if (coh && src.file === 'Wire.lua') vm.exec(WIRE_HANDLER_SHIM, '@sim/wire-handler-shim.lua');
       }
       vm.exec(this.scLines, '@sim/sc-lines.lua');
       vm.exec(GLUE, '@sim/glue.lua');
@@ -466,8 +606,15 @@ class LuaEngine {
     if (P.syncPeerCooldown != null) set.push(`Y.SYNC_PEER_COOLDOWN = ${P.syncPeerCooldown}`);
     if (P.rateBytesPerSec != null) set.push(`W.RATE_BYTES_PER_SEC = ${P.rateBytesPerSec}`);
     if (P.burstBytes != null) set.push(`W.BURST_BYTES = ${P.burstBytes}`);
+    if (P.maxEnvs != null) set.push(`AzNet.Store.MAX_ENVS = ${P.maxEnvs}`);
+    if (P.ttlSeconds != null) set.push(`AzNet.Store.TTL_SECONDS = ${P.ttlSeconds}`);
     if (set.length) vm.exec(`local Y, W = AzNet.Sync, AzNet.Wire\n${set.join('\n')}`);
     return vm;
+  }
+
+  _lose(i, id) {
+    const item = this.idToItem.get(id);
+    if (item !== undefined) this.m.lose(i, item);
   }
 
   _got(i, kind, id) {
@@ -479,7 +626,7 @@ class LuaEngine {
     let item = this.idToItem.get(id);
     if (item === undefined) {
       // First time anyone stores this id: node i is the author, mid-publish.
-      item = this.m.newItem(kind, i, this.seeding ? -1 : this.t);
+      item = this.m.newItem(kind, i, this.seeding ? -1 : this.t, { app: this.currentPublishApp || 'scrolls' });
       this.idToItem.set(id, item);
       this.itemId[item] = id;
       this.lastPublished = item;
@@ -566,18 +713,20 @@ class LuaEngine {
   _pushNotFound(i, target) { this.pending.push({ dest: i, notFound: target }); }
   _pushBNet(dest, tb, from) { this.pending.push({ dest, bnet: true, tb, gid: 1000 + from }); }
 
-  _sendBNet(i, dest, text, tb) {
+  _sendBNet(i, dest, text, tb, isCBNet = false) {
     const w = this.world;
     if (!w.online[i] || !(dest >= 0 && dest < w.N) || !w.bnetFriends[i].includes(dest)) return false;
     const bytes = tb.length;
     const tag = LuaEngine.tagOf(text);
     if (!w.online[dest]) { this.m.bnetRefused(); return false; }
-    if (this.limits.check(i, CH.BNET, this.t)) return false;
+    const code = this.limits.check(i, CH.BNET, this.t);
+    const wantNum = isCBNet && (this.limits.p.bnetNumericResult || this.limits.p.bnetBucket != null);
+    if (code) return wantNum ? code : false;
     const status = w.adopter[dest] ? 0 : 2;
     this.m.unicast(this.t, i, CH.BNET, tag, bytes, dest, status);
     this._noteTx(text, status === 0 ? 1 : 0);
     if (status === 0) this._pushBNet(dest, tb, i);
-    return true;
+    return wantNum ? 0 : true;
   }
 
   // --------------------------------------------------------- world callbacks
@@ -596,7 +745,9 @@ class LuaEngine {
       vm.exec('__net(false)');
       this.lastPublished = -1;
       const publishes = it.kind === 'P' || it.seedPost.item >= 0;
+      this.currentPublishApp = it.app || 'scrolls';
       if (publishes) this._luaPublish(vm, it, it.kind === 'P' ? -1 : it.seedPost.item);
+      this.currentPublishApp = null;
       const item = this.lastPublished;
       vm.exec('__net(true)');
       if (publishes && item < 0) throw new Error(`preseed failed for ${it.kind} by P${author}`);
@@ -615,24 +766,29 @@ class LuaEngine {
   // The Lua call that publishes action `a`. Draws the filler text from textRng, so every partition
   // of a multi-threaded run calls it for every publish to keep the stream in step.
   _publishCode(a, targetItem) {
+    const app = JSON.stringify(a.app || 'scrolls');
     if (this.seeding) {
       if (a.kind === 'P') {
         const title = filler(this.textRng, a.titleLen), body = filler(this.textRng, a.bodyLen);
-        return `assert(AzNet.Store.CreateSigned("P", { app = "scrolls", board = "tavern", title = ${JSON.stringify(title)}, body = ${JSON.stringify(body)} }))`;
+        return `assert(AzNet.Store.CreateSigned("P", { app = ${app}, board = "tavern", title = ${JSON.stringify(title)}, body = ${JSON.stringify(body)} }))`;
       }
       if (a.kind === 'R') {
         const root = JSON.stringify(this.itemId[targetItem]);
-        return `assert(AzNet.Store.CreateSigned("R", { app = "scrolls", root = ${root}, parent = ${root}, body = ${JSON.stringify(filler(this.textRng, a.bodyLen))} }))`;
+        return `assert(AzNet.Store.CreateSigned("R", { app = ${app}, root = ${root}, parent = ${root}, body = ${JSON.stringify(filler(this.textRng, a.bodyLen))} }))`;
       }
       return `assert(AzNet.Store.CreateSigned("V", { target = ${JSON.stringify(this.itemId[targetItem])}, val = ${a.val} }))`;
     }
     if (a.kind === 'P') {
       const title = filler(this.textRng, a.titleLen), body = filler(this.textRng, a.bodyLen);
-      return `AzNet.PublishPost({ app = "scrolls", board = "tavern", title = ${JSON.stringify(title)}, body = ${JSON.stringify(body)} })`;
+      const call = `AzNet.PublishPost({ app = ${app}, board = "tavern", title = ${JSON.stringify(title)}, body = ${JSON.stringify(body)} })`;
+      if (a.ext) {
+        return `do local S = AzNet.Store; local ob = S.BuildBodyWire; S.BuildBodyWire = function(k, d) local w, err = ob(k, d); if w then return w .. "\\text1" end return w, err end; local ok, r1, r2 = pcall(function() return ${call} end); S.BuildBodyWire = ob; if not ok then error(r1) end end`;
+      }
+      return call;
     }
     if (a.kind === 'R') {
       const root = JSON.stringify(this.itemId[targetItem]);
-      return `AzNet.PublishReply({ app = "scrolls", root = ${root}, parent = ${root}, body = ${JSON.stringify(filler(this.textRng, a.bodyLen))} })`;
+      return `AzNet.PublishReply({ app = ${app}, root = ${root}, parent = ${root}, body = ${JSON.stringify(filler(this.textRng, a.bodyLen))} })`;
     }
     return `AzNet.Vote(${JSON.stringify(this.itemId[targetItem])}, ${a.val})`;
   }
@@ -640,7 +796,9 @@ class LuaEngine {
   publish(a, actor, targetItem, t) {
     this.t = t;
     this.lastPublished = -1;
+    this.currentPublishApp = a.app || 'scrolls';
     this._luaPublish(this.vms[actor], a, targetItem);
+    this.currentPublishApp = null;
     if (a.change) return targetItem;          // LWW vote slot replaced in place: no new item
     const item = this.lastPublished;
     if (item >= 0) {
@@ -694,7 +852,7 @@ class LuaEngine {
   }
 
   stats() {
-    const keys = ['framesSent', 'suppressedEcho', 'throttledOut', 'sendErrors', 'droppedInFlood', 'accepted', 'duplicate', 'rejectedSig', 'rejectedQuota', 'queueDepthAtEnd',
+    const keys = ['framesSent', 'suppressedEcho', 'throttledOut', 'sendErrors', 'droppedInFlood', 'accepted', 'duplicate', 'rejectedSig', 'rejectedQuota', 'rejectedSchema', 'queueDepthAtEnd',
       'sAnswered', 'sAnswerEnvs', 'sAnswerCerts', 'sQueuedQG', 'sQueuedQU', 'sQueuedAG', 'sQueuedAU',
       ...SC_CATS.flatMap(c => ['s' + c + 'Tried', 's' + c + 'Sent'])];
     const out = Object.fromEntries(keys.map(k => [k, 0]));

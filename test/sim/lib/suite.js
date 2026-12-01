@@ -59,6 +59,37 @@ const PROFILES = {
         ...[0.1, 0.3].flatMap(r => [0.1, 0.3].map(f => [E, { 'bnet.crossRealmShare': r, 'bnet.crossFactionShare': f }]))],
       probe: { set: { players: 4000, 'adoption.rate': 0.2 }, seeds: 16 }, lua: [{ 'adoption.rate': 0.01 }, { 'adoption.rate': 0.05 }] }),
   ],
+  exploratory: () => {
+    const big = (a, p) => (a * p > 8000 ? { memMB: Math.round(120 + a * p * 0.06), heapMB: Math.round(1.6 * (120 + a * p * 0.06)) } : {});
+    return [
+      ...LADDER.map(a => ({
+        scenario: 'entangled-realm-scaled',
+        set: { ...A, players: 20000, 'adoption.rate': a },
+        label: `entangled-realm-scaled 20000 a=${a} [abstract]`,
+        group: 'scaled-ladder', scaling: 'adoption',
+        ...big(a, 20000),
+      })),
+      t('mixed-version', A),
+      t('multiapp-noisy', A),
+      { scenario: 'multiapp-niche', set: A, label: 'multiapp-niche D3 [abstract]' },
+      { scenario: 'multiapp-niche', set: { ...A, relayPolicy: 'installers' }, label: 'multiapp-niche D2 [abstract]' },
+      { scenario: 'multiapp-raidnight', set: A, label: 'multiapp-raidnight realm [abstract]', memMB: 2400, heapMB: 3800 },
+      { scenario: 'multiapp-raidnight', set: { ...A, 'activity.apps.1.scope': 'group' }, label: 'multiapp-raidnight group [abstract]', memMB: 2200, heapMB: 3500 },
+      t('multiapp-sybil-slugs', A),
+      t('multiapp-store-full', A),
+    ];
+  },
+  exploratoryQuick: () => [
+    ...[0.2, 0.5, 1].map(a => ({
+      scenario: 'entangled-realm-scaled',
+      set: { ...A, players: 4000, duration: 600, 'adoption.rate': a },
+      label: `entangled-realm-scaled 4000 a=${a} [abstract]`,
+      group: 'scaled-ladder', scaling: 'adoption',
+    })),
+    t('mixed-version', { ...A, players: 1000, duration: 300 }),
+    t('multiapp-noisy', { ...A, players: 1000, duration: 300 }),
+    t('multiapp-niche', { ...A, players: 1000, duration: 300 }),
+  ],
 };
 
 const COLS = ['adopters', 'conv.posts', 'conv.votes', 'conv.certs', 'tx.avg', 'msg60.p99', 'wtargets.p99', 'srv.per-adopter', 'amp.deliv/needed', 'throttled', 'whisper.offline', 'budgets.failed', 'wall.s'];

@@ -1,0 +1,16 @@
+{
+  "extends": "entangled-realm",
+  "name": "mixed-version",
+  "description": "Mixed-version M6 scenario: 50% strict v1 parsers vs 50% v2-ext parsers emitting extended beacons and posts.",
+  "engine": "abstract",
+  "players": 4000,
+  "duration": 900,
+  "adoption": { "rate": 0.5 },
+  "activity": { "posts": 30, "repliesPerPost": 2, "votesPerPost": 6 },
+  "versionMix": {
+    "cohorts": [
+      { "id": "v1-strict", "share": 0.5, "strict": true },
+      { "id": "v2-ext", "share": 0.5, "strict": false, "emitExt": true, "extBeacon": true, "extPostShare": 0.4 }
+    ]
+  }
+}

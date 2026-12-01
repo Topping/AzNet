@@ -35,12 +35,16 @@ W.BURST_BYTES = 600          -- burst + 1 s of refill stays below ChatThrottleLi
 W.MSG_OVERHEAD = 40          -- ChatThrottleLib's per-message overhead, charged to the byte bucket
 W.MSG_BURST = 3              -- per message class (broadcast chat types / whispers)
 W.MSG_PER_SEC = 0.19         -- 3 + 0.19 * 60 < 15 messages in any minute, < 5 in any 10 s
+W.BNET_MSG_BURST = 5         -- conservative burst for Battle.net game data
+W.BNET_MSG_PER_SEC = 0.50    -- sustained 5 msgs / 10 s
 W.WHISPER_TARGETS_PER_MIN = 5
 W.PACK = true                -- pack small queued payloads for one destination into one M frame
 W.LOW_TTL_UNICAST = 90       -- an unsent LOW (sync) entry for WHISPER / BNET is stale after this many seconds
 W.LOW_TTL_BCAST = 60         -- ... and for a broadcast channel
 W.INBOUND_WINDOW = 10        -- seconds
-W.INBOUND_MAX_BYTES = 8000   -- max 8 KB / 10s accepted from any single peer
+W.INBOUND_MAX_BYTES = 2500   -- max 2.5 KB / 10s leaky bucket accepted from any single peer
+W.INTERACTIVE_BURST = 3      -- M3 per-app interactive token burst
+W.INTERACTIVE_PER_SEC = 1 / 30 -- M3 sustained interactive refill (1 / 30 s)
 
 W.PRI_HIGH = 1
 W.PRI_NORMAL = 2
@@ -52,10 +56,26 @@ W.stats = {
     chunksReassembled = 0, suppressedEcho = 0, sendErrors = 0, unreachableDropped = 0, expired = 0, superseded = 0,
 }
 
-local queues = { [1] = {}, [2] = {}, [3] = {} }
+-- Hierarchical M1-M3 DRR scheduler state (grouped in one table to stay well below Lua 5.1's 200-local limit)
+local drr = {
+    ctl = { [1] = {}, [2] = {}, [3] = {} },
+    ctlBucket = { lastAt = nil, bytes = 0, bcast = 0, whisper = 0, bnet = 0 },
+    ctlFloor = { lastAt = nil, bytes = 0, bcast = 0, whisper = 0, bnet = 0, starving = false },
+    apps = {},               -- childKey ("scrolls" | "__foreign__") -> child record
+    appOrder = {},           -- ordered active childKeys
+    appCursor = 1,
+    interactive = {},        -- persistent per-app M3 bucket: app -> { tokens, lastAt }
+    interactiveCount = 0,
+    totalCount = 0,
+    seq = 0,
+}
 local queuedByKey = {}       -- dedupKey -> item
 local bucket = { tokens = W.BURST_BYTES, lastAt = nil }
-local msgBucket = { bcast = { tokens = W.MSG_BURST }, whisper = { tokens = W.MSG_BURST } }
+local msgBucket = {
+    bcast = { tokens = W.MSG_BURST },
+    whisper = { tokens = W.MSG_BURST },
+    bnet = { tokens = W.BNET_MSG_BURST },
+}
 local whisperTargets = {}    -- target -> monoTime of the last whisper to it (rolling 60 s)
 local reachableFn = nil      -- set by Sync: may a whisper to this target go out right now?
 
@@ -158,7 +178,8 @@ function W.EncodeCert(c)
 end
 
 function W.DecodeCert(line)
-    local author, kidF, ts64, pubF, sigF = string.match(line, "^K\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)$")
+    if type(line) ~= "string" then return nil end
+    local author, kidF, ts64, pubF, sigF = string.match(line, "^K\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)")
     local ts = A.DecodeInt(ts64)
     if ts then ts = floor(ts) end   -- an integer on Lua 5.3+ too, so ids built from it match (tostring)
     local kid, pub, sig = W.B64FromWire(kidF, W.KID_BYTES), W.B64FromWire(pubF, W.PUB_BYTES), W.B64FromWire(sigF, W.SIG_BYTES)
@@ -189,6 +210,7 @@ function W.EncodeEnvelope(e)
 end
 
 function W.DecodeEnvelope(line)
+    if type(line) ~= "string" then return nil end
     local kind, author, pubF, ts64, pow, sigF, wire =
         string.match(line, "^E\t([PRVD])\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t(.*)$")
     -- DecodeInt accumulates in a float; floor it so MakeEnvId(..., env.ts, ...) hashes "1234", not "1234.0"
@@ -233,39 +255,330 @@ function W.FrameCount(payload, chatType)
     return floor((#payload + W.CHUNK_SLICE - 1) / W.CHUNK_SLICE)
 end
 
+local function voteBeatsFields(nTs, nWire, nSig, oTs, oWire, oSig)
+    if not oTs then return true end
+    nTs = floor(nTs)
+    oTs = floor(oTs)
+    if nTs ~= oTs then return nTs > oTs end
+    nWire, oWire = nWire or "", oWire or ""
+    if nWire ~= oWire then return nWire > oWire end
+    return (nSig or "") > (oSig or "")
+end
+
+local function wireRates()
+    local byteRate = (W.RATE_BYTES_PER_SEC and W.RATE_BYTES_PER_SEC > 0) and W.RATE_BYTES_PER_SEC or 140
+    local bcastRate = (W.MSG_PER_SEC and W.MSG_PER_SEC > 0) and W.MSG_PER_SEC or 0.19
+    local bnetRate = (W.BNET_MSG_PER_SEC and W.BNET_MSG_PER_SEC > 0) and W.BNET_MSG_PER_SEC or 0.50
+    return byteRate, bcastRate, bnetRate
+end
+
+local function baseQuantum(chatType)
+    local byteRate, bcastRate, bnetRate = wireRates()
+    local maxFrameB = max(W.MAX_FRAME or 250, W.MAX_BNET_FRAME or 250) + (W.MSG_OVERHEAD or 40)
+    local msgRate = (chatType == "BNET") and bnetRate or bcastRate
+    return max(maxFrameB / byteRate, 1 / msgRate)
+end
+
+local function frameCost(bytesCharged, chatType, msgShare)
+    local byteRate, bcastRate, bnetRate = wireRates()
+    local msgRate = (chatType == "BNET") and bnetRate or bcastRate
+    return max(bytesCharged / byteRate, (msgShare or 1) / msgRate)
+end
+
+local function consumeInteractive(appSlug, now)
+    local burst = (W.INTERACTIVE_BURST and W.INTERACTIVE_BURST > 0) and W.INTERACTIVE_BURST or 3
+    local rate = (W.INTERACTIVE_PER_SEC and W.INTERACTIVE_PER_SEC > 0) and W.INTERACTIVE_PER_SEC or (1 / 30)
+    local b = drr.interactive[appSlug]
+    if not b then
+        if drr.interactiveCount >= 64 then
+            local oldestK, oldestAt = nil, nil
+            for k, v in pairs(drr.interactive) do
+                if not oldestAt or v.lastAt < oldestAt then oldestK, oldestAt = k, v.lastAt end
+            end
+            if oldestK then
+                drr.interactive[oldestK] = nil
+                drr.interactiveCount = drr.interactiveCount - 1
+            end
+        end
+        b = { tokens = burst, lastAt = now }
+        drr.interactive[appSlug] = b
+        drr.interactiveCount = drr.interactiveCount + 1
+    else
+        local dt = max(0, now - b.lastAt)
+        b.lastAt = now
+        b.tokens = min(burst, b.tokens + dt * rate)
+    end
+    if b.tokens >= 1 then
+        b.tokens = b.tokens - 1
+        return true
+    end
+    return false
+end
+
+local function ensureAppSlot(childKey, isForeign, appSlug, fromKey)
+    local ch = drr.apps[childKey]
+    if not ch then
+        ch = {
+            key = childKey,
+            weight = isForeign and 1 or 2,
+            deficit = 0,
+            isForeign = isForeign,
+            intQ = {},
+            slugs = {},
+            slugOrder = {},
+            slugCursor = 1,
+            count = 0,
+        }
+        drr.apps[childKey] = ch
+        drr.appOrder[#drr.appOrder + 1] = childKey
+    end
+    local sl = ch.slugs[appSlug]
+    if not sl then
+        sl = { key = appSlug, byFrom = {}, fromOrder = {}, fromCursor = 1, count = 0 }
+        ch.slugs[appSlug] = sl
+        ch.slugOrder[#ch.slugOrder + 1] = appSlug
+    end
+    local fr = sl.byFrom[fromKey]
+    if not fr then
+        fr = { key = fromKey, items = {}, deficit = 0 }
+        sl.byFrom[fromKey] = fr
+        sl.fromOrder[#sl.fromOrder + 1] = fromKey
+    end
+    return ch, sl, fr
+end
+
+local function removeOrderItem(orderArr, curVal, targetKey)
+    for i = 1, #orderArr do
+        if orderArr[i] == targetKey then
+            remove(orderArr, i)
+            if #orderArr == 0 then return 1 end
+            if i < curVal then return curVal - 1 end
+            if curVal > #orderArr then return 1 end
+            return curVal
+        end
+    end
+    return curVal
+end
+
+local function removeEntry(it, knownIdx)
+    local arr = it._arr
+    if arr then
+        if knownIdx and arr[knownIdx] == it then
+            remove(arr, knownIdx)
+        else
+            for i = 1, #arr do
+                if arr[i] == it then remove(arr, i); break end
+            end
+        end
+    end
+    drr.totalCount = max(0, drr.totalCount - 1)
+    if it.key then queuedByKey[it.key] = nil end
+    if it._lane == "APPS" then
+        local ch = it._child
+        if ch then
+            ch.count = max(0, ch.count - 1)
+            if not it._isInt then
+                local sl = it._slugRec
+                local fr = it._fromRec
+                if fr and #fr.items == 0 and sl then
+                    sl.byFrom[fr.key] = nil
+                    sl.fromCursor = removeOrderItem(sl.fromOrder, sl.fromCursor, fr.key)
+                end
+                if sl then
+                    sl.count = max(0, sl.count - 1)
+                    if sl.count == 0 then
+                        ch.slugs[sl.key] = nil
+                        ch.slugCursor = removeOrderItem(ch.slugOrder, ch.slugCursor, sl.key)
+                    end
+                end
+            end
+            if ch.count == 0 then
+                drr.apps[ch.key] = nil
+                drr.appCursor = removeOrderItem(drr.appOrder, drr.appCursor, ch.key)
+            end
+        end
+    end
+end
+
 -- serve: the entry answers a peer's summary or request (an item or cert batch); see W.DropServeTo.
-function W.Enqueue(payload, chatType, target, priority, dedupKey, serve)
+function W.Enqueue(payload, chatType, target, priority, dedupKey, serve, meta)
     if (A.IsEnabled and not A.IsEnabled()) or (not A.IsEnabled and not A.DB().cfg.enabled) then return false, "disabled" end
     if type(payload) ~= "string" or payload == "" then return false, "empty" end
     priority = priority or W.PRI_NORMAL
+    local m = type(meta) == "table" and meta or nil
+    local mTs = m and m.ts or nil
+    local mSig = m and m.sig or nil
+    local mWire = m and m.wire or nil
+    local dec = nil
+    if sub(payload, 1, 4) == "E\tV\t" and (not mTs or not mSig or not mWire) then
+        dec = W.DecodeEnvelope(payload)
+        if dec then
+            mTs = mTs or dec.ts
+            mSig = mSig or dec.sig
+            mWire = mWire or dec.wire
+        end
+    end
     local key = dedupKey and (chatType .. ":" .. tostring(target or "") .. ":" .. dedupKey) or nil
     if key and queuedByKey[key] then
+        local old = queuedByKey[key]
+        if old.idx == 1 and mTs and old.ts then
+            if (not old.sig or not old.wire) and old.frames and old.frames[1] and sub(old.frames[1], 1, 4) == "E\tV\t" then
+                local decOld = W.DecodeEnvelope(old.frames[1])
+                if decOld then
+                    old.sig = old.sig or decOld.sig
+                    old.wire = old.wire or decOld.wire
+                end
+            end
+            if (mTs > old.ts) or (mTs == old.ts and voteBeatsFields(mTs, mWire, mSig, old.ts, old.wire, old.sig)) then
+                local limit = (chatType == "BNET") and W.MAX_BNET_FRAME or W.MAX_FRAME
+                local frames, err = splitFrames(payload, limit)
+                if not frames then return false, err end
+                old.frames = frames
+                old.ts = mTs
+                old.sig = mSig
+                old.wire = mWire
+                old.at = A.MonoTime()
+                old.serve = serve
+                if m then
+                    if m.app ~= nil then old.app = m.app end
+                    if m.from ~= nil then old.from = m.from end
+                    if m.interactive ~= nil then old.interactive = m.interactive end
+                end
+                return true, "replaced"
+            end
+        end
         return true, "already queued"
     end
     local limit = (chatType == "BNET") and W.MAX_BNET_FRAME or W.MAX_FRAME
     local frames, err = splitFrames(payload, limit)
     if not frames then return false, err end
-    local q = queues[priority] or queues[W.PRI_NORMAL]
-    local entry = { frames = frames, idx = 1, chatType = chatType, target = target, key = key, dedupKey = dedupKey,
-        at = A.MonoTime(), serve = serve }
-    q[#q + 1] = entry
+    local now = A.MonoTime()
+    local pri = drr.ctl[priority] and priority or W.PRI_NORMAL
+    drr.seq = drr.seq + 1
+    local entry = {
+        frames = frames, idx = 1, chatType = chatType, target = target, key = key, dedupKey = dedupKey,
+        at = now, serve = serve, ts = mTs, sig = mSig, wire = mWire, priority = pri, seq = drr.seq,
+        app = m and m.app or nil, from = m and m.from or nil, interactive = m and m.interactive or nil,
+    }
+    local isEnv = (sub(payload, 1, 2) == "E\t")
+    local hasAppMeta = (m ~= nil and type(m.app) == "string" and m.app ~= "")
+    if not isEnv and not hasAppMeta then
+        local q = drr.ctl[pri]
+        entry._lane = "CONTROL"
+        entry._arr = q
+        q[#q + 1] = entry
+    else
+        local appSlug = hasAppMeta and m.app or nil
+        if not appSlug then
+            if dec == nil and isEnv then dec = W.DecodeEnvelope(payload) end
+            if dec and A.Store and type(A.Store.EnvApp) == "function" then
+                appSlug = A.Store.EnvApp(dec)
+            end
+            if type(appSlug) ~= "string" or appSlug == "" then
+                appSlug = "__unscoped__"
+            end
+        end
+        local fromKey = ((chatType == "WHISPER" or chatType == "BNET") and serve) and "self"
+            or ((m and type(m.from) == "string" and m.from ~= "") and m.from or "self")
+        local isInstalled = (appSlug ~= "__unscoped__") and (type(A.IsAppRegistered) == "function") and (A.IsAppRegistered(appSlug) == true) or false
+        local childKey = isInstalled and appSlug or "__foreign__"
+        local isForeign = not isInstalled
+        local ch, sl, fr = ensureAppSlot(childKey, isForeign, appSlug, fromKey)
+        local wantInt = isInstalled and ((m and m.interactive == true) or (pri == W.PRI_HIGH and not (m and m.interactive == false)))
+        local useInt = wantInt and consumeInteractive(appSlug, now) or false
+        entry._lane = "APPS"
+        entry._child = ch
+        entry._isInt = useInt
+        entry.app = appSlug
+        entry.from = fromKey
+        ch.count = ch.count + 1
+        if useInt then
+            entry._arr = ch.intQ
+            ch.intQ[#ch.intQ + 1] = entry
+            if #fr.items == 0 then
+                sl.byFrom[fromKey] = nil
+                sl.fromCursor = removeOrderItem(sl.fromOrder, sl.fromCursor, fromKey)
+            end
+            if sl.count == 0 then
+                ch.slugs[appSlug] = nil
+                ch.slugCursor = removeOrderItem(ch.slugOrder, ch.slugCursor, appSlug)
+            end
+        else
+            sl.count = sl.count + 1
+            entry._slugRec = sl
+            entry._fromRec = fr
+            entry._arr = fr.items
+            fr.items[#fr.items + 1] = entry
+        end
+    end
+    drr.totalCount = drr.totalCount + 1
     if key then queuedByKey[key] = entry end
     return true
 end
 
--- Cancels pending broadcast of `dedupKey` on shared channels (echo suppression)
-function W.CancelEcho(dedupKey, chan)
-    if not dedupKey then return end
-    for p = W.PRI_NORMAL, W.PRI_LOW do
-        local q = queues[p]
-        for i = #q, 1, -1 do
-            local it = q[i]
-            if it.dedupKey == dedupKey and it.idx == 1 and (not chan or it.chatType == chan) then
-                if it.key then queuedByKey[it.key] = nil end
-                remove(q, i)
-                W.stats.suppressedEcho = W.stats.suppressedEcho + 1
+local function visitAllArrays(fn, includeCtlHigh)
+    local startP = includeCtlHigh and W.PRI_HIGH or W.PRI_NORMAL
+    for p = startP, W.PRI_LOW do
+        fn(drr.ctl[p])
+    end
+    for i = 1, #drr.appOrder do
+        local ch = drr.apps[drr.appOrder[i]]
+        if ch then
+            fn(ch.intQ)
+            for j = 1, #ch.slugOrder do
+                local sl = ch.slugs[ch.slugOrder[j]]
+                if sl then
+                    for k = 1, #sl.fromOrder do
+                        local fr = sl.byFrom[sl.fromOrder[k]]
+                        if fr then fn(fr.items) end
+                    end
+                end
             end
         end
+    end
+end
+
+-- Cancels pending broadcast of `dedupKey` on shared channels (echo suppression)
+function W.CancelEcho(dedupKey, chan, versionTs, sig, wire)
+    if not dedupKey then return end
+    local hits = {}
+    visitAllArrays(function(arr)
+        for i = 1, #arr do
+            local it = arr[i]
+            if it.dedupKey == dedupKey and it.idx == 1 and (not chan or it.chatType == chan) then
+                local cancel = true
+                if it.ts and versionTs then
+                    if versionTs < it.ts then
+                        cancel = false
+                    elseif versionTs == it.ts then
+                        local qSig, qWire = it.sig, it.wire
+                        if (not qSig or not qWire) and it.frames and it.frames[1] and sub(it.frames[1], 1, 2) == "E\t" then
+                            local qe = W.DecodeEnvelope(it.frames[1])
+                            if qe then
+                                qSig = qSig or qe.sig
+                                qWire = qWire or qe.wire
+                            end
+                        end
+                        if qSig or qWire then
+                            local sameSig = (not sig and not qSig) or (sig == qSig)
+                            local sameWire = (not wire and not qWire) or (wire == qWire)
+                            if not (sameSig and sameWire) then
+                                if not wire and not sig then
+                                    cancel = true
+                                else
+                                    cancel = voteBeatsFields(versionTs, wire, sig, it.ts, qWire, qSig)
+                                end
+                            end
+                        end
+                    end
+                end
+                if cancel then hits[#hits + 1] = it end
+            end
+        end
+    end, true)
+    for i = 1, #hits do
+        removeEntry(hits[i])
+        W.stats.suppressedEcho = W.stats.suppressedEcho + 1
     end
 end
 
@@ -277,49 +590,120 @@ end
 -- A fresh summary from a peer supersedes any queued batch for that SAME shard, and a peer that announces our digest
 -- (serveTag == nil) needs nothing at all: drop matching unsent serve entries for (chatType, target).
 function W.DropServeTo(chatType, target, serveTag)
-    for p = W.PRI_NORMAL, W.PRI_LOW do
-        local q = queues[p]
-        for i = #q, 1, -1 do
-            local it = q[i]
+    local hits = {}
+    visitAllArrays(function(arr)
+        for i = 1, #arr do
+            local it = arr[i]
             if it.serve and (not serveTag or it.serve == true or it.serve == serveTag)
                 and it.idx == 1 and it.chatType == chatType and it.target == target then
-                if it.key then queuedByKey[it.key] = nil end
-                remove(q, i)
-                W.stats.superseded = W.stats.superseded + 1
+                hits[#hits + 1] = it
             end
         end
+    end, false)
+    for i = 1, #hits do
+        removeEntry(hits[i])
+        W.stats.superseded = W.stats.superseded + 1
     end
 end
 
 -- Sync traffic that waited too long is stale (the peer got it elsewhere, or asks again with a newer summary).
 local function expireLow(now)
-    local q = queues[W.PRI_LOW]
-    for i = #q, 1, -1 do
-        local it = q[i]
-        local ttl = (it.chatType == "WHISPER" or it.chatType == "BNET") and W.LOW_TTL_UNICAST or W.LOW_TTL_BCAST
-        local maxAge = (it.idx == 1) and ttl or max(ttl, 90)
-        if it.at and now - it.at > maxAge then
-            if it.key then queuedByKey[it.key] = nil end
-            remove(q, i)
-            W.stats.expired = W.stats.expired + 1
+    local hits = {}
+    local function scanLow(arr)
+        for i = 1, #arr do
+            local it = arr[i]
+            if it.priority == W.PRI_LOW then
+                local ttl = (it.chatType == "WHISPER" or it.chatType == "BNET") and W.LOW_TTL_UNICAST or W.LOW_TTL_BCAST
+                local maxAge = (it.idx == 1) and ttl or max(ttl, 90)
+                if it.at and now - it.at > maxAge then
+                    hits[#hits + 1] = it
+                end
+            end
         end
+    end
+    scanLow(drr.ctl[W.PRI_LOW])
+    for i = 1, #drr.appOrder do
+        local ch = drr.apps[drr.appOrder[i]]
+        if ch then
+            scanLow(ch.intQ)
+            for j = 1, #ch.slugOrder do
+                local sl = ch.slugs[ch.slugOrder[j]]
+                if sl then
+                    for k = 1, #sl.fromOrder do
+                        local fr = sl.byFrom[sl.fromOrder[k]]
+                        if fr then scanLow(fr.items) end
+                    end
+                end
+            end
+        end
+    end
+    for i = 1, #hits do
+        removeEntry(hits[i])
+        W.stats.expired = W.stats.expired + 1
     end
 end
 
 function W.QueueDepth()
-    return #queues[1] + #queues[2] + #queues[3]
+    return drr.totalCount
 end
 
 -------------------------------------------------------------------------------
 --  Token-Bucket Pump
 -------------------------------------------------------------------------------
 local function refillBucket(now)
-    if not bucket.lastAt then bucket.lastAt = now; return end
+    local burstB = (W.BURST_BYTES and W.BURST_BYTES > 0) and W.BURST_BYTES or 600
+    local msgBurst = (W.MSG_BURST and W.MSG_BURST > 0) and W.MSG_BURST or 3
+    local bnetBurst = (W.BNET_MSG_BURST and W.BNET_MSG_BURST > 0) and W.BNET_MSG_BURST or 5
+    local maxFrameB = max(W.MAX_FRAME or 250, W.MAX_BNET_FRAME or 250) + (W.MSG_OVERHEAD or 40)
+    local ctlByteCap = min(burstB, max(maxFrameB, 0.70 * burstB))
+    local ctlMsgCap = max(1, 0.70 * msgBurst)
+    local ctlBnetCap = max(1, 0.70 * bnetBurst)
+    local ctlFloorByteCap = min(burstB, max(maxFrameB, 0.40 * burstB))
+    local ctlFloorMsgCap = max(1, 0.40 * msgBurst)
+    local ctlFloorBnetCap = max(1, 0.40 * bnetBurst)
+    local cb, cf = drr.ctlBucket, drr.ctlFloor
+    if not bucket.lastAt then
+        bucket.lastAt = now
+        bucket.tokens = min(burstB, bucket.tokens)
+        msgBucket.bcast.tokens = min(msgBurst, msgBucket.bcast.tokens)
+        msgBucket.whisper.tokens = min(msgBurst, msgBucket.whisper.tokens)
+        msgBucket.bnet.tokens = min(bnetBurst, msgBucket.bnet.tokens)
+        cb.lastAt = now
+        cb.bytes = ctlByteCap
+        cb.bcast = ctlMsgCap
+        cb.whisper = ctlMsgCap
+        cb.bnet = ctlBnetCap
+        cf.lastAt = now
+        cf.bytes = 0
+        cf.bcast = 0
+        cf.whisper = 0
+        cf.bnet = 0
+        return
+    end
     local dt = max(0, now - bucket.lastAt)
     bucket.lastAt = now
-    bucket.tokens = min(W.BURST_BYTES, bucket.tokens + dt * W.RATE_BYTES_PER_SEC)
-    for _, mb in pairs(msgBucket) do
-        mb.tokens = min(W.MSG_BURST, mb.tokens + dt * W.MSG_PER_SEC)
+    local byteRate, bcastRate, bnetRate = wireRates()
+    bucket.tokens = min(burstB, bucket.tokens + dt * byteRate)
+    msgBucket.bcast.tokens = min(msgBurst, msgBucket.bcast.tokens + dt * bcastRate)
+    msgBucket.whisper.tokens = min(msgBurst, msgBucket.whisper.tokens + dt * bcastRate)
+    msgBucket.bnet.tokens = min(bnetBurst, msgBucket.bnet.tokens + dt * bnetRate)
+    cb.lastAt = now
+    cb.bytes = min(ctlByteCap, cb.bytes + dt * 0.70 * byteRate)
+    cb.bcast = min(ctlMsgCap, cb.bcast + dt * 0.70 * bcastRate)
+    cb.whisper = min(ctlMsgCap, cb.whisper + dt * 0.70 * bcastRate)
+    cb.bnet = min(ctlBnetCap, cb.bnet + dt * 0.70 * bnetRate)
+    cf.lastAt = now
+    if not cf.starving or (#drr.ctl[1] + #drr.ctl[2] + #drr.ctl[3] == 0) then
+        cf.bytes = 0
+        cf.bcast = 0
+        cf.whisper = 0
+        cf.bnet = 0
+        cf.starving = false
+    else
+        cf.bytes = min(ctlFloorByteCap, cf.bytes + dt * 0.40 * byteRate)
+        cf.bcast = min(ctlFloorMsgCap, cf.bcast + dt * 0.40 * bcastRate)
+        cf.whisper = min(ctlFloorMsgCap, cf.whisper + dt * 0.40 * bcastRate)
+        cf.bnet = min(ctlFloorBnetCap, cf.bnet + dt * 0.40 * bnetRate)
     end
     for t, at in pairs(whisperTargets) do
         if now - at >= 60 then whisperTargets[t] = nil end
@@ -334,7 +718,7 @@ end
 
 -- May a frame of this chat type go out now under the message budgets? (The caller checks the byte bucket.)
 local function msgBudgetOk(chatType, target, instanced)
-    if chatType == "BNET" then return true end
+    if chatType == "BNET" then return msgBucket.bnet.tokens >= 1 end
     if chatType == "WHISPER" then
         if msgBucket.whisper.tokens < 1 then return false end
         if instanced and msgBucket.bcast.tokens < 1 then return false end
@@ -349,7 +733,7 @@ local function msgBudgetOk(chatType, target, instanced)
 end
 
 local function spendMsgBudget(chatType, target, instanced, now)
-    if chatType == "BNET" then return end
+    if chatType == "BNET" then msgBucket.bnet.tokens = msgBucket.bnet.tokens - 1; return end
     if chatType == "WHISPER" then
         msgBucket.whisper.tokens = msgBucket.whisper.tokens - 1
         if instanced then msgBucket.bcast.tokens = msgBucket.bcast.tokens - 1 end
@@ -366,7 +750,15 @@ local function rawSend(frameText, chatType, target)
             return false, "no bnet api"
         end
         local okB, resB = pcall(bnSend, target, A.PREFIX, frameText)
-        if not okB or resB == false then
+        if not okB then
+            W.stats.sendErrors = W.stats.sendErrors + 1
+            return false, "bnet error"
+        end
+        if resB == false or (type(resB) == "number" and resB ~= 0) then
+            if resB == 3 or resB == 8 then
+                W.stats.throttledOut = W.stats.throttledOut + 1
+                return false, "throttle"
+            end
             W.stats.sendErrors = W.stats.sendErrors + 1
             return false, "bnet error"
         end
@@ -403,6 +795,321 @@ local function rawSend(frameText, chatType, target)
     return true
 end
 
+local function pickBestInArray(arr, instanced, now)
+    local lim = min(#arr, 128)
+    local fbK, fbIt = nil, nil
+    for k = 1, lim do
+        local it = arr[k]
+        if msgBudgetOk(it.chatType, it.target, instanced) then
+            if it.idx > 1 then
+                return k, it
+            elseif it.chatType ~= "WHISPER" and it.chatType ~= "BNET" then
+                if not (instanced and fbIt and fbIt.chatType == "WHISPER" and fbIt.at and (now - fbIt.at) >= 15) then
+                    return k, it
+                end
+            elseif not fbIt then
+                fbK, fbIt = k, it
+            end
+        end
+    end
+    if fbIt then return fbK, fbIt end
+    return nil, nil
+end
+
+local function ctlBudgetOk(b, chatType, bytesCharged, instanced)
+    if b.bytes < bytesCharged then return false end
+    if chatType == "BNET" then return b.bnet >= 1 end
+    if chatType == "WHISPER" then
+        if b.whisper < 1 then return false end
+        if instanced and b.bcast < 1 then return false end
+        return true
+    end
+    return b.bcast >= 1
+end
+
+local function ctlWithinCap(chatType, bytesCharged, instanced)
+    return ctlBudgetOk(drr.ctlBucket, chatType, bytesCharged, instanced)
+end
+
+local function ctlFloorOk(chatType, bytesCharged, instanced)
+    return ctlBudgetOk(drr.ctlFloor, chatType, bytesCharged, instanced)
+end
+
+local function spendCtlBudget(chatType, bytesCharged, instanced, msgShare)
+    local cb, cf = drr.ctlBucket, drr.ctlFloor
+    local m = msgShare or 1
+    cb.bytes = max(0, cb.bytes - bytesCharged)
+    cf.bytes = max(0, cf.bytes - bytesCharged)
+    if chatType == "BNET" then
+        cb.bnet = max(0, cb.bnet - m)
+        cf.bnet = max(0, cf.bnet - m)
+    elseif chatType == "WHISPER" then
+        cb.whisper = max(0, cb.whisper - m)
+        cf.whisper = max(0, cf.whisper - m)
+        if instanced then
+            cb.bcast = max(0, cb.bcast - m)
+            cf.bcast = max(0, cf.bcast - m)
+        end
+    else
+        cb.bcast = max(0, cb.bcast - m)
+        cf.bcast = max(0, cf.bcast - m)
+    end
+end
+
+local function pickCtlItem(instanced, now)
+    for p = W.PRI_HIGH, W.PRI_LOW do
+        local k, it = pickBestInArray(drr.ctl[p], instanced, now)
+        if it then return drr.ctl[p], k, it end
+    end
+    return nil, nil, nil
+end
+
+local function childHasEligibleBulk(ch, instanced)
+    for j = 1, #ch.slugOrder do
+        local sl = ch.slugs[ch.slugOrder[j]]
+        if sl then
+            for k = 1, #sl.fromOrder do
+                local fr = sl.byFrom[sl.fromOrder[k]]
+                if fr then
+                    local items = fr.items
+                    for m = 1, min(#items, 128) do
+                        local it = items[m]
+                        if msgBudgetOk(it.chatType, it.target, instanced) then return true, it.chatType end
+                    end
+                end
+            end
+        end
+    end
+    return false, nil
+end
+
+local function hasEligibleApp(instanced)
+    local hasInt, intPri, intSeq = false, 99, nil
+    for i = 1, #drr.appOrder do
+        local ch = drr.apps[drr.appOrder[i]]
+        if ch and not ch.isForeign and #ch.intQ > 0 then
+            for m = 1, min(#ch.intQ, 128) do
+                local it = ch.intQ[m]
+                if msgBudgetOk(it.chatType, it.target, instanced) then
+                    hasInt = true
+                    if it.priority < intPri or (it.priority == intPri and (not intSeq or (it.seq and it.seq < intSeq))) then
+                        intPri = it.priority
+                        intSeq = it.seq
+                    end
+                end
+            end
+        end
+    end
+    if hasInt then
+        return true, true, intPri, intSeq
+    end
+    local hasAny, bestPri, bestSeq = false, 99, nil
+    for i = 1, #drr.appOrder do
+        local ch = drr.apps[drr.appOrder[i]]
+        if ch then
+            for j = 1, #ch.slugOrder do
+                local sl = ch.slugs[ch.slugOrder[j]]
+                if sl then
+                    for k = 1, #sl.fromOrder do
+                        local fr = sl.byFrom[sl.fromOrder[k]]
+                        if fr then
+                            local items = fr.items
+                            for m = 1, min(#items, 128) do
+                                local it = items[m]
+                                if msgBudgetOk(it.chatType, it.target, instanced) then
+                                    hasAny = true
+                                    if it.priority < bestPri or (it.priority == bestPri and (not bestSeq or (it.seq and it.seq < bestSeq))) then
+                                        bestPri = it.priority
+                                        bestSeq = it.seq
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return hasAny, false, bestPri, bestSeq
+end
+
+local function slugHasEligible(sl, instanced)
+    for k = 1, #sl.fromOrder do
+        local fr = sl.byFrom[sl.fromOrder[k]]
+        if fr then
+            local items = fr.items
+            for m = 1, min(#items, 128) do
+                local it = items[m]
+                if msgBudgetOk(it.chatType, it.target, instanced) then return true end
+            end
+        end
+    end
+    return false
+end
+
+local function pickAppsItem(instanced, now)
+    local nApps = #drr.appOrder
+    if nApps == 0 then return nil end
+    local startCur = drr.appCursor
+    if startCur > nApps then startCur = 1 end
+
+    -- Tier 1: M3 interactive FIFO (installed apps only, RR across active installed apps)
+    for step = 0, nApps - 1 do
+        local idx = ((startCur + step - 1) % nApps) + 1
+        local ch = drr.apps[drr.appOrder[idx]]
+        if ch and not ch.isForeign and #ch.intQ > 0 then
+            local k, it = pickBestInArray(ch.intQ, instanced, now)
+            if it then
+                return {
+                    lane = "APPS", isInt = true,
+                    child = ch, childIdx = idx,
+                    arr = ch.intQ, arrIdx = k, head = it,
+                    nextAppCursor = (idx % nApps) + 1,
+                }
+            end
+        end
+    end
+
+    -- Tier 2: M1/M2 weighted DRR across bulk/relay children
+    local savedChDef, savedFromDef = {}, {}
+    local savedAppCur = startCur
+    local cur = startCur
+    local maxRounds = 16 * nApps
+    for _ = 1, maxRounds do
+        local ch = drr.apps[drr.appOrder[cur]]
+        local chOk, chChat = false, nil
+        if ch then chOk, chChat = childHasEligibleBulk(ch, instanced) end
+        if ch and chOk then
+            local qCh = baseQuantum(chChat)
+            if ch.deficit <= 0 then
+                if savedChDef[ch] == nil then savedChDef[ch] = ch.deficit end
+                ch.deficit = ch.deficit + ch.weight * qCh
+            end
+            if ch.deficit > 0 then
+                local nSlugs = #ch.slugOrder
+                local sc = (ch.slugCursor <= nSlugs) and ch.slugCursor or 1
+                for sStep = 0, nSlugs - 1 do
+                    local sIdx = ((sc + sStep - 1) % nSlugs) + 1
+                    local sl = ch.slugs[ch.slugOrder[sIdx]]
+                    if sl and slugHasEligible(sl, instanced) then
+                        local nFrom = #sl.fromOrder
+                        local fc = (sl.fromCursor <= nFrom) and sl.fromCursor or 1
+                        for fStep = 0, 16 * nFrom - 1 do
+                            local fIdx = ((fc + fStep - 1) % nFrom) + 1
+                            local fr = sl.byFrom[sl.fromOrder[fIdx]]
+                            if fr and #fr.items > 0 then
+                                local k, it = pickBestInArray(fr.items, instanced, now)
+                                if it then
+                                    local qFr = baseQuantum(it.chatType)
+                                    if fr.deficit <= 0 then
+                                        if savedFromDef[fr] == nil then savedFromDef[fr] = fr.deficit end
+                                        fr.deficit = fr.deficit + qFr
+                                    end
+                                    if fr.deficit > 0 then
+                                        return {
+                                            lane = "APPS", isInt = false,
+                                            child = ch, childIdx = cur,
+                                            sl = sl, slugIdx = sIdx,
+                                            fr = fr, fromIdx = fIdx,
+                                            arr = fr.items, arrIdx = k, head = it,
+                                            savedChDef = savedChDef, savedFromDef = savedFromDef, savedAppCur = savedAppCur,
+                                        }
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        cur = (cur % nApps) + 1
+    end
+    for obj, v in pairs(savedChDef) do obj.deficit = v end
+    for obj, v in pairs(savedFromDef) do obj.deficit = v end
+    return nil
+end
+
+local function rollbackPick(pick)
+    if not pick then return end
+    if pick.savedChDef then
+        for obj, v in pairs(pick.savedChDef) do obj.deficit = v end
+    end
+    if pick.savedFromDef then
+        for obj, v in pairs(pick.savedFromDef) do obj.deficit = v end
+    end
+    if pick.savedAppCur then drr.appCursor = pick.savedAppCur end
+end
+
+local function collectPacked(head, headFrame, limit)
+    local total = 3 + #tostring(#headFrame) + #headFrame
+    local packed = nil
+    local function tryAdd(arr)
+        for k = 1, min(#arr, 128) do
+            local it = arr[k]
+            if it ~= head and it.idx == 1 and #it.frames == 1 and it.chatType == head.chatType and it.target == head.target then
+                local f = it.frames[1]
+                local addLen = 2 + #tostring(#f) + #f
+                if total + addLen <= limit then
+                    total = total + addLen
+                    packed = packed or {}
+                    packed[#packed + 1] = it
+                end
+            end
+        end
+    end
+    local function tryAddApps(skipCh)
+        for i = 1, #drr.appOrder do
+            local ch = drr.apps[drr.appOrder[i]]
+            if ch and ch ~= skipCh then
+                tryAdd(ch.intQ)
+                for j = 1, #ch.slugOrder do
+                    local sl = ch.slugs[ch.slugOrder[j]]
+                    if sl then
+                        for k = 1, #sl.fromOrder do
+                            local fr = sl.byFrom[sl.fromOrder[k]]
+                            if fr then tryAdd(fr.items) end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if head._lane == "CONTROL" then
+        for p = W.PRI_HIGH, W.PRI_LOW do
+            tryAdd(drr.ctl[p])
+        end
+        if head.chatType ~= "BNET" then
+            tryAddApps(nil)
+        end
+    else
+        local headCh = head._child
+        if headCh then
+            tryAdd(headCh.intQ)
+            for j = 1, #headCh.slugOrder do
+                local sl = headCh.slugs[headCh.slugOrder[j]]
+                if sl then
+                    for k = 1, #sl.fromOrder do
+                        local fr = sl.byFrom[sl.fromOrder[k]]
+                        if fr then tryAdd(fr.items) end
+                    end
+                end
+            end
+        end
+        tryAddApps(headCh)
+        if head.chatType ~= "BNET" then
+            for p = W.PRI_HIGH, W.PRI_LOW do
+                tryAdd(drr.ctl[p])
+            end
+        end
+    end
+    return packed
+end
+
+local lockdownHoldUntil = nil
+function W.SetLockdownHold(untilMono)
+    lockdownHoldUntil = untilMono
+end
+
 function W.Flush(now)
     if (A.IsEnabled and not A.IsEnabled()) or (not A.IsEnabled and not A.DB().cfg.enabled) then return end
     W.DrainDeferred()
@@ -410,113 +1117,165 @@ function W.Flush(now)
     refillBucket(now)
     expireLow(now)
     -- Nothing at all goes out in lockdown (InCombatLockdown / IsEncounterInProgress): our own
-    -- posts wait in the HIGH queue too and leave first once it ends.
-    if A.InLockdown() then return end
-    local maxPrio = W.PRI_LOW
+    -- posts wait in the queue too and leave first once it ends.
+    if A.InLockdown() then
+        lockdownHoldUntil = nil
+        return
+    end
+    if lockdownHoldUntil and now < lockdownHoldUntil then return end
+    lockdownHoldUntil = nil
+    if drr.totalCount == 0 then return end
     local instanced = inInstance()
     local sentThisTick = 0
 
-    -- Highest priority first; inside a queue prefer a ready broadcast frame over unicast (one GUILD message reaches
-    -- the whole guild, so BNET must not drain the shared byte bucket ahead of it). The byte bucket is shared and never
-    -- skipped: if the chosen frame does not fit, nothing of lower rank goes either.
+    -- Two-level work-conserving hierarchical DRR:
+    --   Lane 1 (CONTROL): strict priority up to 70% cap when APPS has eligible work, 100% work-conserving when APPS is idle.
+    --   Lane 2 (APPS): M3 interactive RR across installed apps ahead of M1/M2 weighted DRR (installed w=2, __foreign__ w=1).
     while sentThisTick < 6 do
-        local q, i, head = nil, nil, nil
-        for p = W.PRI_HIGH, maxPrio do
-            local qq = queues[p]
-            local lim = min(#qq, 128)
-            local fbK, fbIt = nil, nil
-            for k = 1, lim do
-                local it = qq[k]
-                if msgBudgetOk(it.chatType, it.target, instanced) then
-                    if it.idx > 1 then
-                        q, i, head = qq, k, it
-                        break
-                    elseif it.chatType ~= "WHISPER" and it.chatType ~= "BNET" then
-                        if not (instanced and fbIt and fbIt.chatType == "WHISPER" and fbIt.at and (now - fbIt.at) >= 15) then
-                            q, i, head = qq, k, it
-                            break
-                        end
-                    elseif not fbIt then
-                        fbK, fbIt = k, it
-                    end
-                end
+        local ctlArr, ctlIdx, ctlHead = pickCtlItem(instanced, now)
+        local appWork, appInt, bestAppPri, bestAppSeq = hasEligibleApp(instanced)
+        local pick = nil
+        if ctlHead then
+            local ctlBytes = #ctlHead.frames[ctlHead.idx] + W.MSG_OVERHEAD
+            local capOk = ctlWithinCap(ctlHead.chatType, ctlBytes, instanced)
+            local allowCtl = (not appWork)
+                or (capOk
+                    and ((ctlHead.priority < bestAppPri)
+                        or (ctlHead.priority == bestAppPri and bestAppSeq and ctlHead.seq < bestAppSeq)
+                        or ctlFloorOk(ctlHead.chatType, ctlBytes, instanced)))
+            if allowCtl then
+                pick = { lane = "CONTROL", arr = ctlArr, arrIdx = ctlIdx, head = ctlHead }
+            elseif capOk and ctlHead.at and (now - ctlHead.at >= 1.5) then
+                drr.ctlFloor.starving = true
             end
-            if not head and fbIt then q, i, head = qq, fbK, fbIt end
-            if head then break end
         end
-        if not head then return end
+        if not pick then
+            pick = pickAppsItem(instanced, now)
+        end
+        if not pick and ctlHead and not appWork then
+            pick = { lane = "CONTROL", arr = ctlArr, arrIdx = ctlIdx, head = ctlHead }
+        end
+        if not pick then return end
+        local head = pick.head
         if head.chatType == "WHISPER" and reachableFn and not reachableFn(head.target) then
             -- The target went offline while this waited: drop it unsent (nothing leaves the client).
+            rollbackPick(pick)
             W.stats.unreachableDropped = W.stats.unreachableDropped + 1
-            if head.key then queuedByKey[head.key] = nil end
-            remove(q, i)
+            removeEntry(head, pick.arrIdx)
             head = nil
         end
         if head then
-        local frameText = head.frames[head.idx]
-        -- M \t <len>:<payload> \t <len>:<payload> ...: single-frame entries for the same destination ride in one
-        -- message (the message buckets bind long before the byte bucket for small votes and certs).
-        local packed = nil
-        if W.PACK and head.idx == 1 and #head.frames == 1 then
-            local total = 1 + #frameText + 5
-            for p = W.PRI_HIGH, maxPrio do
-                local qq = queues[p]
-                for k = 1, min(#qq, 128) do
-                    local it = qq[k]
-                    if it ~= head and it.idx == 1 and #it.frames == 1 and it.chatType == head.chatType and it.target == head.target
-                        and total + #it.frames[1] + 5 <= W.MAX_FRAME then
-                        total = total + #it.frames[1] + 5
-                        packed = packed or {}
-                        packed[#packed + 1] = it
-                    end
-                end
-            end
-            if packed then
-                local parts = { "M\t", #frameText, ":", frameText }
-                for _, it in ipairs(packed) do
-                    local f = it.frames[1]
-                    parts[#parts + 1] = "\t" .. #f .. ":" .. f
-                end
-                frameText = concat(parts)
-            end
-        end
-        local cost = #frameText + W.MSG_OVERHEAD
-        if bucket.tokens < cost then return end
-        local ok, reason = rawSend(frameText, head.chatType, head.target)
-        if not ok then
-            if reason == "throttle" then
-                bucket.tokens = 0
+            local headFrame = head.frames[head.idx]
+            if bucket.tokens < #headFrame + W.MSG_OVERHEAD then
+                rollbackPick(pick)
                 return
             end
-            -- Permanent failure (offline target, not in guild/party): drop the entry. The attempt still spends the
-            -- budget - a whisper to an offline player did leave the client - so failures cannot loop for free.
+            local frameText = headFrame
+            local packed = nil
+            local limit = (head.chatType == "BNET") and W.MAX_BNET_FRAME or W.MAX_FRAME
+            local packLimit = min(limit, floor(bucket.tokens - W.MSG_OVERHEAD))
+            if W.PACK and head.idx == 1 and #head.frames == 1 and packLimit > #headFrame then
+                packed = collectPacked(head, headFrame, packLimit)
+                if packed then
+                    local parts = { "M\t", #headFrame, ":", headFrame }
+                    for _, it in ipairs(packed) do
+                        local f = it.frames[1]
+                        parts[#parts + 1] = "\t" .. #f .. ":" .. f
+                    end
+                    local candText = concat(parts)
+                    if #candText + W.MSG_OVERHEAD <= bucket.tokens then
+                        frameText = candText
+                    else
+                        packed = nil
+                    end
+                end
+            end
+            local cost = #frameText + W.MSG_OVERHEAD
+            if bucket.tokens < cost then
+                rollbackPick(pick)
+                return
+            end
+            local ok, reason = rawSend(frameText, head.chatType, head.target)
+            if not ok and reason == "throttle" then
+                rollbackPick(pick)
+                bucket.tokens = 0
+                if head.chatType == "BNET" then
+                    msgBucket.bnet.tokens = 0
+                end
+                return
+            end
+            -- Send succeeded or permanent non-throttle error: spend budget and commit DRR accounting
             bucket.tokens = bucket.tokens - cost
             spendMsgBudget(head.chatType, head.target, instanced, now)
             sentThisTick = sentThisTick + 1
-            if head.key then queuedByKey[head.key] = nil end
-            remove(q, i)
-        else
-            bucket.tokens = bucket.tokens - cost
-            spendMsgBudget(head.chatType, head.target, instanced, now)
-            sentThisTick = sentThisTick + 1
-            head.idx = head.idx + 1
-            if head.idx > #head.frames then
-                if head.key then queuedByKey[head.key] = nil end
-                remove(q, i)
+            local Q = baseQuantum(head.chatType)
+            local sumParts = #headFrame
+            if packed then
+                for _, it in ipairs(packed) do sumParts = sumParts + #it.frames[1] end
+            end
+            local overhead = (#frameText - sumParts) + (W.MSG_OVERHEAD or 40)
+            local headLen = #headFrame
+            local headBytes = packed and (headLen + overhead * (headLen / sumParts)) or cost
+            local headShare = packed and (headLen / sumParts) or 1
+            if pick.lane == "CONTROL" then
+                drr.ctlFloor.starving = false
+                if appWork then spendCtlBudget(head.chatType, headBytes, instanced, headShare) end
+            else
+                local headCost = frameCost(headBytes, head.chatType, headShare)
+                local ch = pick.child
+                if pick.isInt then
+                    ch.deficit = max(-ch.weight * Q, ch.deficit - headCost)
+                    drr.appCursor = pick.nextAppCursor
+                else
+                    ch.deficit = ch.deficit - headCost
+                    pick.fr.deficit = pick.fr.deficit - headCost
+                    if pick.fr.deficit <= 0 then
+                        pick.sl.fromCursor = (pick.fromIdx % #pick.sl.fromOrder) + 1
+                    else
+                        pick.sl.fromCursor = pick.fromIdx
+                    end
+                    ch.slugCursor = (pick.slugIdx % #ch.slugOrder) + 1
+                    if ch.deficit <= 0 then
+                        drr.appCursor = (pick.childIdx % #drr.appOrder) + 1
+                    else
+                        drr.appCursor = pick.childIdx
+                    end
+                end
             end
             if packed then
                 for _, it in ipairs(packed) do
-                    for p = W.PRI_HIGH, W.PRI_LOW do
-                        local qq, found = queues[p], false
-                        for k = 1, #qq do
-                            if qq[k] == it then remove(qq, k); found = true; break end
+                    local fLen = #it.frames[1]
+                    local bytesX = fLen + overhead * (fLen / sumParts)
+                    local shareX = fLen / sumParts
+                    if it._lane == "CONTROL" then
+                        if appWork then spendCtlBudget(head.chatType, bytesX, instanced, shareX) end
+                    else
+                        local costX = frameCost(bytesX, head.chatType, shareX)
+                        local pch = it._child
+                        if pch then
+                            if it._isInt then
+                                pch.deficit = max(-pch.weight * Q, pch.deficit - costX)
+                            else
+                                pch.deficit = pch.deficit - costX
+                                if it._fromRec then it._fromRec.deficit = it._fromRec.deficit - costX end
+                            end
                         end
-                        if found then break end
                     end
-                    if it.key then queuedByKey[it.key] = nil end
                 end
             end
-        end
+            if not ok then
+                removeEntry(head, pick.arrIdx)
+            else
+                head.idx = head.idx + 1
+                if head.idx > #head.frames then
+                    removeEntry(head, pick.arrIdx)
+                end
+                if packed then
+                    for _, it in ipairs(packed) do
+                        removeEntry(it)
+                    end
+                end
+            end
         end
     end
 end
@@ -527,13 +1286,17 @@ end
 local onPayloadFn
 function W.SetHandler(fn) onPayloadFn = fn end
 
-local deferredIn = {}
+local deferredBySender = {}
+local deferredOrder = {}
+local deferredTotal = 0
+local deferredCursor = 1
 local frameBudget = { monoAt = -1, spentMs = 0 }
 local DEFERRED_IN_MAX = (A.LIMITS and A.LIMITS.DEFERRED_IN_MAX) or 64
+local DEFERRED_PER_SENDER_FAIR = 8
 local MAX_VERIFY_MS_PER_FRAME = (A.LIMITS and A.LIMITS.MAX_VERIFY_MS_PER_FRAME) or 2.0
 
 function W.DeferredCount()
-    return #deferredIn
+    return deferredTotal
 end
 
 local function profMs()
@@ -544,6 +1307,17 @@ local function profMs()
     return 0
 end
 
+local function pushDeferred(sender, entry)
+    local q = deferredBySender[sender]
+    if not q then
+        q = {}
+        deferredBySender[sender] = q
+        deferredOrder[#deferredOrder + 1] = sender
+    end
+    q[#q + 1] = entry
+    deferredTotal = deferredTotal + 1
+end
+
 local function deliverBounded(payload, chan, fullSender)
     if not onPayloadFn then return end
     local mNow = A.MonoTime()
@@ -552,10 +1326,31 @@ local function deliverBounded(payload, chan, fullSender)
         frameBudget.spentMs = 0
     end
     if A.InLockdown() or frameBudget.spentMs >= MAX_VERIFY_MS_PER_FRAME then
-        if #deferredIn < DEFERRED_IN_MAX then
-            deferredIn[#deferredIn + 1] = { payload = payload, chan = chan, sender = fullSender, at = mNow }
+        if deferredTotal < DEFERRED_IN_MAX then
+            pushDeferred(fullSender, { payload = payload, chan = chan, sender = fullSender, at = mNow })
         else
-            W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
+            local myCnt = deferredBySender[fullSender] and #deferredBySender[fullSender] or 0
+            if myCnt < DEFERRED_PER_SENDER_FAIR then
+                local victim, victimLen = nil, DEFERRED_PER_SENDER_FAIR
+                for i = 1, #deferredOrder do
+                    local s = deferredOrder[i]
+                    local sq = deferredBySender[s]
+                    if sq and #sq > victimLen then
+                        victim = s
+                        victimLen = #sq
+                    end
+                end
+                if victim then
+                    remove(deferredBySender[victim])
+                    deferredTotal = deferredTotal - 1
+                    W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
+                    pushDeferred(fullSender, { payload = payload, chan = chan, sender = fullSender, at = mNow })
+                else
+                    W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
+                end
+            else
+                W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
+            end
         end
         return
     end
@@ -567,13 +1362,29 @@ end
 function W.DrainDeferred()
     if A.InLockdown() then return end
     if type(A.DrainEvents) == "function" then A.DrainEvents() end
-    if #deferredIn == 0 or not onPayloadFn then return end
+    if deferredTotal == 0 or not onPayloadFn then return end
     local startMs = profMs()
-    while #deferredIn > 0 do
+    while deferredTotal > 0 and #deferredOrder > 0 do
         if A.InLockdown() then break end
-        local item = remove(deferredIn, 1)
-        onPayloadFn(item.payload, item.chan, item.sender, item.at)
-        if profMs() - startMs >= MAX_VERIFY_MS_PER_FRAME then break end
+        if deferredCursor > #deferredOrder then deferredCursor = 1 end
+        local sKey = deferredOrder[deferredCursor]
+        local q = sKey and deferredBySender[sKey]
+        if not q or #q == 0 then
+            if sKey then deferredBySender[sKey] = nil end
+            remove(deferredOrder, deferredCursor)
+        else
+            local item = remove(q, 1)
+            deferredTotal = deferredTotal - 1
+            if #q == 0 then
+                deferredBySender[sKey] = nil
+                remove(deferredOrder, deferredCursor)
+                if deferredCursor > #deferredOrder then deferredCursor = 1 end
+            else
+                deferredCursor = (deferredCursor % #deferredOrder) + 1
+            end
+            onPayloadFn(item.payload, item.chan, item.sender, item.at)
+            if profMs() - startMs >= MAX_VERIFY_MS_PER_FRAME then break end
+        end
     end
     if not A.InLockdown() and type(A.DrainEvents) == "function" then A.DrainEvents() end
 end
@@ -598,18 +1409,22 @@ function W.ReceiveFrame(prefix, text, chan, sender)
     local fullSender = A.NormalizeAuthor(sender)
     if not fullSender or fullSender == A.PlayerFullName() then return end
 
-    -- Per-sender inbound flood rate limiter
+    -- Per-sender inbound flood rate limiter (2,500 B / 10 s leaky bucket)
     local mNow = A.MonoTime()
     local ir = inboundRate[fullSender]
-    if not ir or mNow - ir.windowAt >= W.INBOUND_WINDOW then
-        ir = { windowAt = mNow, bytes = 0 }
+    if not ir then
+        ir = { lastAt = mNow, bytes = 0 }
         inboundRate[fullSender] = ir
+    else
+        local dt = max(0, mNow - ir.lastAt)
+        ir.lastAt = mNow
+        ir.bytes = max(0, ir.bytes - dt * (W.INBOUND_MAX_BYTES / W.INBOUND_WINDOW))
     end
-    ir.bytes = ir.bytes + #text
-    if ir.bytes > W.INBOUND_MAX_BYTES then
+    if ir.bytes + #text > W.INBOUND_MAX_BYTES then
         W.stats.droppedInFlood = W.stats.droppedInFlood + 1
         return
     end
+    ir.bytes = ir.bytes + #text
 
     W.stats.framesRecv = W.stats.framesRecv + 1
     W.stats.bytesRecv = W.stats.bytesRecv + #text

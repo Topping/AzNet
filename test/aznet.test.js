@@ -390,7 +390,21 @@ test('3. Open-Source Adversarial Suite: Forgery, Key-Shadowing, Unauthorized Del
   mallory.exec(`
     local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
     local ts = AzNet.Now()
-    for i = 1, 15 do
+    for i = 1, 7 do
+      local sAuthor = "SybilAlt" .. i .. " Forever"
+      local sPriv, sPub, sKid = C.GenerateKeyPair("sybil-" .. i)
+      local cert = { author = sAuthor, kid = sKid, pub = sPub, ts = ts, sig = C.Sign(sPriv, sPub, S.CertSignString(sAuthor, sKid, sPub, ts)) }
+      C_ChatInfo.SendAddonMessage(AzNet.PREFIX, W.EncodeCert(cert), "GUILD")
+      local wire = ${JSON.stringify(malloryPostId)} .. "\\t1"
+      local sig = C.Sign(sPriv, sPub, S.EnvSignString("V", sAuthor, sKid, ts, "A", wire))
+      C_ChatInfo.SendAddonMessage(AzNet.PREFIX, W.EncodeEnvelope({ kind = "V", author = sAuthor, kid = sKid, pub = sPub, ts = ts, pow = "A", sig = sig, wire = wire }), "GUILD")
+    end
+  `);
+  bus.tickAll(20, 0.5);
+  mallory.exec(`
+    local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
+    local ts = AzNet.Now()
+    for i = 8, 15 do
       local sAuthor = "SybilAlt" .. i .. " Forever"
       local sPriv, sPub, sKid = C.GenerateKeyPair("sybil-" .. i)
       local cert = { author = sAuthor, kid = sKid, pub = sPub, ts = ts, sig = C.Sign(sPriv, sPub, S.CertSignString(sAuthor, sKid, sPub, ts)) }
@@ -774,6 +788,8 @@ test('10. Cap on one S summary: at most SYNC_MAX_FRAMES wire frames queued per h
   const bus = createMeshBus();
   const alice = bus.addNode('Alice', { guild: null });
   const bob = bus.addNode('Bob', { guild: null });
+  // Non-realBudget protocol test runs at 600 B/s and flushes 60s of chunks in 0s on Bob; disable M10 250 B/s cap here.
+  bob.exec('AzNet.Wire.INBOUND_MAX_BYTES = 8000');
   const deliver = (to, from, line) => to.deliverAddon('AzNet1', line, 'WHISPER', from + ' Forever');
 
   // Alice authors 8 long posts (~600 chars each -> 3 C-frames per post on WHISPER) + Bob authors 1 post (so Alice also wants to send S\tA).
@@ -1141,4 +1157,99 @@ test('16. 8-bucket beacon vector: 0-RTT exact small-delta push (zero S frames) a
   const sFrames = bus.wireLog.slice(mark).filter(f => f.text.startsWith('S\t'));
   assert.equal(sFrames.length, 0, '0-RTT exact decode sent zero S frames');
   assert.equal(bob.exec(`return (AzNet.Store.Digest())`), alice.exec(`return (AzNet.Store.Digest())`), 'Bob converged to Alice digest in 0-RTT');
+});
+
+test('17. Step 1A Wire regressions: C1 DecodeCert/DecodeEnvelope, M10 2500B/10s leaky bucket, and deferredIn fairness + 0-8s lockdown jitter', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: 'G1', realBudget: true });
+  const bob = bus.addNode('Bob', { guild: 'G1', realBudget: true });
+
+  // C1 DecodeCert trailing tab tolerance + DecodeEnvelope verbatim wire preservation
+  const c1Res = alice.json(`(function()
+    local W, S = AzNet.Wire, AzNet.Store
+    local cLine = W.EncodeCert(S.MyCert()) .. "\\textK1\\textK2"
+    local cDec = W.DecodeCert(cLine)
+    local p = assert(AzNet.PublishPost({ app = "scrolls", board = "g", title = "T", body = "B" }))
+    local eLine = W.EncodeEnvelope(S.RawEnvelope(p.id)) .. "\\textEnv"
+    local eDec = W.DecodeEnvelope(eLine)
+    return {
+      certOk = cDec ~= nil and cDec.kid == S.MyCert().kid,
+      wireHasExt = eDec ~= nil and string.sub(eDec.wire, -7) == "\\textEnv",
+    }
+  end)()`);
+  assert.equal(c1Res.certOk, true);
+  assert.equal(c1Res.wireHasExt, true);
+
+  // M10 2,500 B / 10 s leaky bucket boundary & recovery without inflating debt
+  alice.exec('__mock.t = 100');
+  for (let i = 1; i <= 10; i++) {
+    alice.deliverAddon('AzNet1', `W\t${String(i).padStart(4, '0')}_${'x'.repeat(243)}`, 'GUILD', 'Mallory Forever'); // 250 B each
+  }
+  assert.equal(alice.json('AzNet.Wire.stats.droppedInFlood'), 0);
+  alice.exec('__mock.t = 100.5'); // -125 B decay -> 2375 B; +250 = 2625 > 2500 -> drop!
+  alice.deliverAddon('AzNet1', `W\t9999_${'x'.repeat(243)}`, 'GUILD', 'Mallory Forever');
+  assert.equal(alice.json('AzNet.Wire.stats.droppedInFlood'), 1);
+  alice.exec('__mock.t = 111.0'); // +10.5s decay -> 0 B; next 250 B accepted
+  const recvBefore = alice.json('AzNet.Wire.stats.framesRecv');
+  alice.deliverAddon('AzNet1', `W\t8888_${'x'.repeat(243)}`, 'GUILD', 'Mallory Forever');
+  assert.equal(alice.json('AzNet.Wire.stats.framesRecv'), recvBefore + 1);
+
+  // deferredIn work-conserving 8/64 cap, tail-eviction, round-robin drain & 0-8s lockdown-exit jitter
+  alice.exec('__node.combat = true');
+  alice.exec('AzNet.PublishPost({ app = "scrolls", board = "g", title = "ExitJitter", body = "B" })');
+  for (let i = 1; i <= 60; i++) {
+    alice.deliverAddon('AzNet1', `W\tm_${i}`, 'GUILD', 'Flooder Forever');
+  }
+  for (let h = 1; h <= 4; h++) {
+    alice.deliverAddon('AzNet1', `W\th_${h}_1`, 'GUILD', `Honest${h} Forever`);
+    alice.deliverAddon('AzNet1', `W\th_${h}_2`, 'GUILD', `Honest${h} Forever`);
+  }
+  assert.equal(alice.json('AzNet.Wire.DeferredCount()'), 64);
+
+  const wireMark = bus.wireLog.length;
+  alice.exec('__node.combat = false; __fire("PLAYER_REGEN_ENABLED")');
+  assert.equal(bus.wireLog.slice(wireMark).filter(f => f.from === 'Alice Forever').length, 0, '0-8s hold blocks immediate dump');
+  alice.exec('for _ = 1, 20 do AzNet.Wire.DrainDeferred() end');
+  assert.equal(alice.json('AzNet.Wire.DeferredCount()'), 0);
+  // After 9s (36 * 0.25s), held outbound post leaves
+  alice.tick(0.25, 36);
+  assert.ok(bus.wireLog.slice(wireMark).some(f => f.from === 'Alice Forever' && f.text.includes('ExitJitter')));
+});
+
+test('18. Step 1B DRR Wire.PACK across apps & lanes and omitted-meta routing', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: 'G1', realBudget: true });
+  const bob = bus.addNode('Bob', { guild: 'G1', realBudget: true });
+  bob.exec('__got = {}; AzNet.Wire.SetHandler(function(line) __got[#__got + 1] = line end)');
+
+  const mark = bus.wireLog.length;
+  const res = alice.json(`(function()
+    local W = AzNet.Wire
+    assert(AzNet.RegisterApp({ id = "scrolls" }))
+    -- Omitted meta: non-E routes to CONTROL, E routes to __foreign__ (__unscoped__); plus scrolls M-packable items
+    local okCtl = W.Enqueue("X\\tctl_a", "GUILD", nil, W.PRI_NORMAL, "c1")
+    local okCtl2 = W.Enqueue("X\\tctl_b", "GUILD", nil, W.PRI_LOW, "c2")
+    local okUn = W.Enqueue("E\\tP\\tunscoped_a", "GUILD", nil, W.PRI_LOW, "e_un1")
+    local okSc = W.Enqueue("E\\tP\\tscrolls_a", "GUILD", nil, W.PRI_LOW, "e_sc1", nil, { app = "scrolls", from = "PeerA" })
+    local okSc2 = W.Enqueue("E\\tP\\tscrolls_b", "GUILD", nil, W.PRI_LOW, "e_sc2", nil, { app = "scrolls", from = "PeerB" })
+    W.Flush(AzNet.MonoTime() + 1)
+    W.Flush(AzNet.MonoTime() + 10)
+    return {
+      okCtl = okCtl, okCtl2 = okCtl2, okUn = okUn, okSc = okSc, okSc2 = okSc2,
+      qDepth = W.QueueDepth(),
+    }
+  end)()`);
+
+  assert.equal(res.okCtl, true);
+  assert.equal(res.okCtl2, true);
+  assert.equal(res.okUn, true);
+  assert.equal(res.okSc, true);
+  assert.equal(res.okSc2, true);
+  assert.equal(res.qDepth, 0);
+
+  const sent = bus.wireLog.slice(mark).filter(f => f.from === 'Alice Forever');
+  assert.ok(sent.every(f => f.text.length <= 250), 'All packed M frames stay <= 250B');
+  assert.ok(sent.some(f => f.text.startsWith('M\t')), 'Expected M packing on wire');
+  const got = bob.json('__got');
+  assert.deepEqual(got.sort(), ['E\tP\tscrolls_a', 'E\tP\tscrolls_b', 'E\tP\tunscoped_a', 'X\tctl_a', 'X\tctl_b'].sort());
 });
