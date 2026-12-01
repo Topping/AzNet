@@ -10,6 +10,8 @@ local A = AzNet
 A.VERSION = 1
 A.API_VERSION = 1
 A.PREFIX = "AzNet1"
+A.ON_EPHEMERAL = "ephemeral"
+A.VALID_SCOPES = { realm = true, guild = true, group = true, friends = true }
 
 -- Contractual read-only limits table (plain Lua table so pairs(AzNet.LIMITS) works in Lua 5.1/5.3+).
 A.LIMITS = {
@@ -167,6 +169,17 @@ function A.IsScopeTag(tag)
     return type(tag) == "string" and #tag == 2 and RULESET_CODE[sub(tag, 1, 1)] == true and find(sub(tag, 2, 2), "^%d$") ~= nil
 end
 
+function A.ValidateScope(scope, defaultScope)
+    if scope == nil then
+        if defaultScope ~= nil then return defaultScope end
+        return nil, "invalid_scope"
+    end
+    if A.IsSecret(scope) or type(scope) ~= "string" or not A.VALID_SCOPES[scope] then
+        return nil, "invalid_scope"
+    end
+    return scope
+end
+
 local function cleanName(n)
     if A.IsSecret(n) or type(n) ~= "string" then return nil end
     n = gsub(n, "[%c|\t~]+", "")
@@ -273,7 +286,7 @@ end
 -------------------------------------------------------------------------------
 local unpackArgs = table.unpack or unpack
 local listeners = {}
-local APP_SCOPED_EVENTS = { post = true, reply = true, vote = true, delete = true }
+local APP_SCOPED_EVENTS = { post = true, reply = true, vote = true, delete = true, ephemeral = true }
 local MAX_DEFERRED_EVENTS = 64
 local deferredEvents = {}
 
@@ -281,8 +294,9 @@ function A.On(ev, fn, opts)
     if type(ev) ~= "string" or ev == "" then return nil, "invalid event" end
     if type(fn) ~= "function" then return nil, "callback required" end
     local appFilter = nil
+    local scopeFilter = nil
     if opts ~= nil then
-        if type(opts) ~= "table" then return nil, "options table required" end
+        if A.IsSecret(opts) or type(opts) ~= "table" then return nil, "options table required" end
         if opts.app ~= nil then
             if A.IsSecret(opts.app) or type(opts.app) ~= "string" or opts.app == "" then return nil, "invalid_app" end
             local clean = A.SanitizeSlug(opts.app, A.LIMITS.MAX_APP_LEN)
@@ -291,10 +305,15 @@ function A.On(ev, fn, opts)
             end
             appFilter = opts.app
         end
+        if opts.scope ~= nil then
+            local validScope, scErr = A.ValidateScope(opts.scope, nil)
+            if not validScope then return nil, scErr end
+            scopeFilter = validScope
+        end
     end
     local list = listeners[ev]
     if not list then list = {}; listeners[ev] = list end
-    local entry = { fn = fn, app = appFilter, active = true }
+    local entry = { fn = fn, app = appFilter, scope = scopeFilter, active = true }
     list[#list + 1] = entry
     return function()
         if not entry.active then return end
@@ -337,9 +356,10 @@ local function dispatchEvent(ev, ...)
     local scoped = APP_SCOPED_EVENTS[ev]
     local arg1 = ...
     local argApp = type(arg1) == "table" and arg1.app or nil
+    local argScope = type(arg1) == "table" and arg1.scope or nil
     for i = 1, #snap do
         local entry = snap[i]
-        if entry.active and (not scoped or entry.app == nil or argApp == entry.app) then
+        if entry.active and (not scoped or ((entry.app == nil or argApp == entry.app) and (entry.scope == nil or argScope == entry.scope))) then
             local ok, err = pcall(entry.fn, ...)
             if not ok then
                 local k = "listener:" .. ev

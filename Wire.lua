@@ -199,20 +199,33 @@ local function keyIdOf(pub)
     return kid
 end
 
+local SCOPE_TO_WIRE = { guild = "g", group = "p", friends = "f" }
+local WIRE_TO_SCOPE = { g = "guild", p = "group", f = "friends" }
+
 function W.EncodeEnvelope(e)
-    -- E \t kind \t author \t pub \t ts64 \t pow \t sig \t wire
+    -- E \t kind[:scope] \t author \t pub \t ts64 \t pow \t sig \t wire
+    -- Default "realm" emits standard v1 `E\t[PRVD]\t...`; non-realm scopes emit `E\t[PRVD]:[gpf]\t...` so strict v1
+    -- peers drop non-realm envelopes cleanly instead of misparsing/relaying them as realm content.
     local pub = e.pub
     if not pub and A.Store then
         local c = A.Store.GetCert(e.author, e.kid)
         pub = c and c.pub
     end
-    return concat({ "E", e.kind, e.author, W.B64ToWire(pub or ""), A.EncodeInt(e.ts), e.pow or "A", W.B64ToWire(e.sig), e.wire }, "\t")
+    local sc = e.scope or (A.Store and A.Store.EnvScope and A.Store.EnvScope(e)) or "realm"
+    local kindF = (sc ~= "realm" and SCOPE_TO_WIRE[sc]) and (e.kind .. ":" .. SCOPE_TO_WIRE[sc]) or e.kind
+    return concat({ "E", kindF, e.author, W.B64ToWire(pub or ""), A.EncodeInt(e.ts), e.pow or "A", W.B64ToWire(e.sig), e.wire }, "\t")
 end
 
 function W.DecodeEnvelope(line)
     if type(line) ~= "string" then return nil end
-    local kind, author, pubF, ts64, pow, sigF, wire =
-        string.match(line, "^E\t([PRVD])\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t(.*)$")
+    local kind, scTag, author, pubF, ts64, pow, sigF, wire =
+        string.match(line, "^E\t([PRVD])(:?[a-z]?)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t(.*)$")
+    local envScope = "realm"
+    if scTag and scTag ~= "" then
+        if sub(scTag, 1, 1) ~= ":" then return nil end
+        envScope = WIRE_TO_SCOPE[sub(scTag, 2)]
+        if not envScope then return nil end
+    end
     -- DecodeInt accumulates in a float; floor it so MakeEnvId(..., env.ts, ...) hashes "1234", not "1234.0"
     -- (Lua 5.1 prints both alike; 5.3+ does not, and the echo / guild-relay cancels then never match)
     local ts = A.DecodeInt(ts64)
@@ -220,7 +233,7 @@ function W.DecodeEnvelope(line)
     local pub, sig = W.B64FromWire(pubF, W.PUB_BYTES), W.B64FromWire(sigF, W.SIG_BYTES)
     local kid = pub and keyIdOf(pub)
     if not (kind and author and kid and ts and pow and sig and wire) then return nil end
-    return { kind = kind, author = author, kid = kid, pub = pub, ts = ts, pow = pow, sig = sig, wire = wire }
+    return { kind = kind, scope = envScope, author = author, kid = kid, pub = pub, ts = ts, pow = pow, sig = sig, wire = wire }
 end
 
 -------------------------------------------------------------------------------
@@ -410,7 +423,8 @@ function W.Enqueue(payload, chatType, target, priority, dedupKey, serve, meta)
     local mSig = m and m.sig or nil
     local mWire = m and m.wire or nil
     local dec = nil
-    if sub(payload, 1, 4) == "E\tV\t" and (not mTs or not mSig or not mWire) then
+    local isVoteEnv = (sub(payload, 1, 4) == "E\tV\t" or sub(payload, 1, 4) == "E\tV:")
+    if isVoteEnv and (not mTs or not mSig or not mWire) then
         dec = W.DecodeEnvelope(payload)
         if dec then
             mTs = mTs or dec.ts
@@ -421,8 +435,21 @@ function W.Enqueue(payload, chatType, target, priority, dedupKey, serve, meta)
     local key = dedupKey and (chatType .. ":" .. tostring(target or "") .. ":" .. dedupKey) or nil
     if key and queuedByKey[key] then
         local old = queuedByKey[key]
+        if old.idx == 1 and m and m.replaceInPlace == true then
+            local limit = (chatType == "BNET") and W.MAX_BNET_FRAME or W.MAX_FRAME
+            local frames, err = splitFrames(payload, limit)
+            if not frames then return false, err end
+            old.frames = frames
+            old.at = A.MonoTime()
+            old.serve = serve
+            if m.app ~= nil then old.app = m.app end
+            if m.from ~= nil then old.from = m.from end
+            if m.interactive ~= nil then old.interactive = m.interactive end
+            return true, "replaced"
+        end
         if old.idx == 1 and mTs and old.ts then
-            if (not old.sig or not old.wire) and old.frames and old.frames[1] and sub(old.frames[1], 1, 4) == "E\tV\t" then
+            local oldF1 = old.frames and old.frames[1] or nil
+            if (not old.sig or not old.wire) and oldF1 and (sub(oldF1, 1, 4) == "E\tV\t" or sub(oldF1, 1, 4) == "E\tV:") then
                 local decOld = W.DecodeEnvelope(old.frames[1])
                 if decOld then
                     old.sig = old.sig or decOld.sig
@@ -594,7 +621,8 @@ function W.DropServeTo(chatType, target, serveTag)
     visitAllArrays(function(arr)
         for i = 1, #arr do
             local it = arr[i]
-            if it.serve and (not serveTag or it.serve == true or it.serve == serveTag)
+            if it.serve and (serveTag and (it.serve == true or it.serve == serveTag)
+                or (not serveTag and it.serve ~= "FSYNC" and it.serve ~= "GSYNC"))
                 and it.idx == 1 and it.chatType == chatType and it.target == target then
                 hits[#hits + 1] = it
             end

@@ -4654,3 +4654,224 @@ describe('Step 1B Regression Tests (S1-11b M1-M3 DRR)', () => {
     assert.equal(nPack.json('AzNet.Wire.QueueDepth()'), 1, 'Second item stays queued until tokens refill');
   });
 });
+
+// ============================================================================
+// PHASE 4 SLICE 1 — SCOPING (guild / group / friends / realm) & EPHEMERAL (E0)
+// ============================================================================
+
+describe('Phase 4 Slice 1 — Scoping & Ephemeral (E0) Class', () => {
+  test('P4-S1-1: Guild, group & friends scope isolation across push, bridges, B/S/W/FSYNC sync, and SV reload', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice', { guild: 'G1', party: 'P1', fastSig: true });
+    const bob = w.addNode('Bob', { guild: 'G1', fastSig: true });
+    const carol = w.addNode('Carol', { guild: 'G2', party: 'P1', fastSig: true });
+    const dave = w.addNode('Dave', { guild: 'G2', fastSig: true });
+    const eve = w.addNode('Eve', { guild: 'G1', online: false, fastSig: true });
+    const frank = w.addNode('Frank', { guild: 'G3', online: false, fastSig: true });
+    w.linkBnet(alice, carol);      // G1 <-> G2 BNet bridge + direct friend
+    w.linkCharFriend(carol, dave); // 2nd hop friend (Dave is NOT Alice's friend)
+    w.linkCharFriend(alice, bob);  // Same-guild friend (Eve is in G1 but NOT Alice's friend)
+    alice.exec('function IsInGroup(cat) return cat == nil and __node.party ~= nil end; __node.party = "P1"');
+    carol.exec('function IsInGroup(cat) return cat == nil and __node.party ~= nil end; __node.party = "P1"');
+
+    // First publish ONLY a friends-scoped post while Frank is offline & realm digests are both 0000000000000000, then wake Frank
+    const pFriends0 = alice.json('AzNet.PublishPost({ app = "scoped", board = "b", scope = "friends", title = "F0", body = "OfflineCatchup" })');
+    frank.online = true;
+    w.linkBnet(alice, frank);
+    frank.exec('AzNet.SyncNow()');
+    w.tickAll(12, 0.25);
+    assert.ok(frank.json(`AzNet.GetPost(${JSON.stringify(pFriends0.id)})`), 'Offline friend catches up via FSYNC even with matching empty realm digests');
+
+    const pub = alice.json(`(function()
+      local h = assert(AzNet.RegisterApp({ id = "scoped" }))
+      local pRealm = assert(h.PublishPost({ title = "RealmT", body = "RealmB" }))
+      local pGuild = assert(h.PublishPost({ scope = "guild", title = "GuildT", body = "GuildB" }))
+      local rGuild = assert(h.PublishReply({ root = pGuild.id, body = "GuildReply" }))
+      assert(h.Vote(pGuild.id, 1))
+      local pGroup = assert(h.PublishPost({ scope = "group", title = "GroupT", body = "GroupB" }))
+      return {
+        pRealm = pRealm, pGuild = pGuild, rGuild = rGuild, pGroup = pGroup,
+        stats = AzNet.Stats(), realmCount = select(2, AzNet.Store.Digest()),
+        stdFrame = AzNet.Wire.EncodeEnvelope(AzNet.Store.RawEnvelope(pRealm.id)),
+      }
+    end)()`);
+    assert.equal(pub.pRealm.scope, 'realm');
+    assert.equal(pub.pGuild.scope, 'guild');
+    assert.equal(pub.rGuild.scope, 'guild');
+    assert.equal(pub.stats.envelopes, 6);
+    assert.equal(pub.realmCount, 1);
+    assert.ok(pub.stdFrame.startsWith('E\tP\t') && !pub.stdFrame.includes('\ts='));
+
+    w.tickAll(16, 0.25);
+    alice.exec('AzNet.SyncNow()'); carol.exec('AzNet.SyncNow()'); dave.exec('AzNet.SyncNow()');
+    w.tickAll(20, 0.25);
+
+    assert.ok(bob.json(`AzNet.GetPost(${JSON.stringify(pub.pGuild.id)})`) && bob.json(`AzNet.GetPost(${JSON.stringify(pFriends0.id)})`));
+    assert.equal(bob.json(`AzNet.GetThread(${JSON.stringify(pub.pGuild.id)}).comments[1].body`), 'GuildReply');
+    assert.equal(bob.json(`AzNet.GetScore(${JSON.stringify(pub.pGuild.id)}).score`), 1);
+    assert.equal(bob.json(`AzNet.GetPost(${JSON.stringify(pub.pGroup.id)})`), null);
+
+    assert.ok(carol.json(`AzNet.GetPost(${JSON.stringify(pub.pRealm.id)})`) && carol.json(`AzNet.GetPost(${JSON.stringify(pub.pGroup.id)})`) && carol.json(`AzNet.GetPost(${JSON.stringify(pFriends0.id)})`));
+    assert.equal(carol.json(`AzNet.GetPost(${JSON.stringify(pub.pGuild.id)})`), null);
+    assert.equal(carol.json('AzNet.Peers()').find(p => p.name === 'Alice Forever').inSync, true);
+
+    assert.ok(dave.json(`AzNet.GetPost(${JSON.stringify(pub.pRealm.id)})`));
+    assert.equal(dave.json(`AzNet.GetPost(${JSON.stringify(pub.pGuild.id)})`), null);
+    assert.equal(dave.json(`AzNet.GetPost(${JSON.stringify(pub.pGroup.id)})`), null);
+    assert.equal(dave.json(`AzNet.GetPost(${JSON.stringify(pFriends0.id)})`), null);
+
+    // Spoofed W pulls rejected; outer-tag tamper rejected WITHOUT poisoning idx.rej for legitimate GUILD delivery
+    alice.deliverAddon('AzNet1', `W\t${pub.pGuild.id},${pub.pGroup.id}`, 'WHISPER', 'Carol Forever');
+    carol.deliverAddon('AzNet1', `W\t${pFriends0.id}`, 'WHISPER', 'Dave Forever');
+    const guildEnvFrame = alice.exec(`return AzNet.Wire.EncodeEnvelope(AzNet.Store.RawEnvelope(${JSON.stringify(pub.pGuild.id)}))`);
+    eve.online = true;
+    eve.deliverAddon('AzNet1', guildEnvFrame.replace(/^E\tP:g\t/, 'E\tP\t'), 'GUILD', 'Carol Forever');
+    assert.equal(eve.json(`AzNet.GetPost(${JSON.stringify(pub.pGuild.id)})`), null, 'Tampered outer tag rejected');
+    eve.exec('AzNet.SyncNow()');
+    w.tickAll(24, 0.25);
+    assert.ok(eve.json(`AzNet.GetPost(${JSON.stringify(pub.pGuild.id)})`), 'Legitimate guild sync succeeds (not poisoned by prior tamper)');
+    assert.equal(eve.json(`AzNet.GetPost(${JSON.stringify(pFriends0.id)})`), null);
+    assert.equal(carol.json(`AzNet.GetPost(${JSON.stringify(pub.pGuild.id)})`), null);
+    assert.equal(dave.json(`AzNet.GetPost(${JSON.stringify(pFriends0.id)})`), null);
+
+    // SavedVariables reload + guild-switch purge
+    const parsedDb = JSON.parse(alice.exec('return __json(AzNetDB)'));
+    const aliceReload = w.addNode('AliceReload', { guild: 'G1', fastSig: true });
+    for (const [id, e] of Object.entries(parsedDb.realms.N1.envs)) {
+      aliceReload.exec(`AzNet.RealmDB().envs[${luaStr(id)}] = { kind = ${luaStr(e.kind)}, author = ${luaStr(e.author)}, kid = ${luaStr(e.kid)}, pub = ${luaStr(e.pub)}, ts = ${e.ts}, pow = ${luaStr(e.pow)}, sig = ${luaStr(e.sig)}, wire = ${luaStr(e.wire)} }`);
+    }
+    for (const [ck, c] of Object.entries(parsedDb.realms.N1.certs)) {
+      aliceReload.exec(`AzNet.RealmDB().certs[${luaStr(ck)}] = { author = ${luaStr(c.author)}, kid = ${luaStr(c.kid)}, pub = ${luaStr(c.pub)}, ts = ${c.ts}, sig = ${c.sig ? luaStr(c.sig) : 'nil'}, trust = ${c.trust || 0} }`);
+    }
+    aliceReload.exec('function GetGuildInfo() return __node.guild end; AzNet.Store.RebuildIndex()');
+    assert.equal(aliceReload.json('#AzNet.QueryPosts({ app = "scoped", scope = "guild" })'), 1);
+    assert.equal(aliceReload.json('select(2, AzNet.Store.Digest())'), 1);
+    aliceReload.guild = 'G2';
+    aliceReload.exec('__node.guild = "G2"; __fire("PLAYER_GUILD_UPDATE")');
+    assert.equal(aliceReload.json('#AzNet.QueryPosts({ app = "scoped", scope = "guild" })'), 0, 'Switching guild purges prior guild items');
+  });
+
+  test('P4-S1-2: QueryPosts/On filtering, invalid scope rejection, groupEpoch & cross-scope D/V isolation', () => {
+    const w = createSdkWorld();
+    const n1 = w.addNode('GroupHop', { party: 'P1', fastSig: true });
+    const n2 = w.addNode('NewParty', { party: 'P2', fastSig: true });
+    n1.exec('function IsInGroup(cat) return cat == nil and __node.party ~= nil end; __node.party = "P1"; __fire("GROUP_ROSTER_UPDATE")');
+    n2.exec('function IsInGroup(cat) return cat == nil and __node.party ~= nil end; __node.party = "P2"');
+
+    const res = n1.json(`(function()
+      local h = assert(AzNet.RegisterApp({ id = "qscope" }))
+      local seenGuild = 0
+      local unsub = assert(h.On("post", function() seenGuild = seenGuild + 1 end, { scope = "guild" }))
+      local pg = assert(h.PublishPost({ scope = "guild", title = "G", body = "G" }))
+      local pr = assert(h.PublishPost({ scope = "realm", title = "R", body = "R" }))
+      local pp = assert(h.PublishPost({ scope = "group", title = "P", body = "P" }))
+      unsub()
+      -- Out-of-order cross-scope D & V must NOT block or collide with legitimate realm post
+      local id = AzNet.Store.EnsureIdentity()
+      local tsRef = AzNet.Now() + 5
+      local fakePostWire = AzNet.Store.BuildBodyWire("P", { app = "qscope", board = "b", title = "T", body = "CrossDV" })
+      local targetId = AzNet.Store.MakeEnvId("P", id.author, id.kid, tsRef, fakePostWire)
+      assert(AzNet.Vote(targetId, -1, { scope = "group" }))
+      assert(AzNet.Delete(targetId, { scope = "group" }))
+      local pow = AzNet.Crypto.MintPoW(AzNet.Store.EnvStem("P", id.author, id.kid, tsRef, fakePostWire), AzNet.Store.POW_POST_BITS)
+      local sig = AzNet.Crypto.Sign(id.priv, id.pub, AzNet.Store.EnvSignString("P", id.author, id.kid, tsRef, pow, fakePostWire))
+      local okP = AzNet.Store.IngestEnvelope({ kind = "P", author = id.author, kid = id.kid, pub = id.pub, ts = tsRef, pow = pow, sig = sig, wire = fakePostWire }, id.author)
+
+      local _, ePub1 = h.PublishPost({ scope = "world", title = "Bad", body = "B" })
+      local _, ePub2 = AzNet.PublishPost({ app = "qscope", scope = "", title = "Bad", body = "B" })
+      local _, ePub3 = AzNet.PublishPost({ app = "qscope", scope = __makeSecret("guild", "sc"), title = "Bad", body = "B" })
+      local _, eRep = h.PublishReply({ root = pg.id, scope = "realm", body = "Mismatch" })
+      local _, eVote = h.Vote(pg.id, 1, { scope = "realm" })
+      local _, eDel = h.Delete(pg.id, { scope = "friends" })
+      local _, eQuery = h.QueryPosts({ scope = "all" })
+      local _, eOn = AzNet.On("post", function() end, { app = "qscope", scope = "bogus" })
+      return {
+        seenGuild = seenGuild, ppId = pp.id, okP = okP, cleanScore = AzNet.GetScore(targetId).score,
+        counts = { #h.QueryPosts(), #h.QueryPosts({ scope = "guild" }), #h.QueryPosts({ scope = "realm" }), #h.QueryPosts({ scope = "group" }) },
+        errs = { ePub1, ePub2, ePub3, eRep, eVote, eDel, eQuery, eOn },
+      }
+    end)()`);
+    assert.equal(res.seenGuild, 1);
+    assert.equal(res.okP, true, 'Cross-scope group tombstone must not block realm post');
+    assert.equal(res.cleanScore, 0, 'Mismatched-scope unattached vote purged on target arrival');
+    assert.deepEqual(res.counts, [4, 1, 2, 1]);
+    for (const err of res.errs) assert.equal(err, 'invalid_scope');
+
+    // Unaddressed W on PARTY is ignored; leaving P1 -> joining P2 bumps groupEpoch so addressed W refuses old group post
+    w.tickAll(2, 0.25);
+    w.wireLog.length = 0;
+    n1.deliverAddon('AzNet1', `W\t${res.ppId}`, 'PARTY', 'NewParty Forever');
+    w.tickAll(4, 0.25);
+    assert.equal(w.wireLog.filter(f => f.from === 'GroupHop Forever' && f.text.startsWith('E\t')).length, 0, 'Unaddressed group W ignored');
+    n1.party = null; n1.exec('__node.party = nil; __fire("GROUP_ROSTER_UPDATE")');
+    n1.party = 'P2'; n2.party = 'P2';
+    n1.exec('__node.party = "P2"; __fire("GROUP_ROSTER_UPDATE")');
+    n1.deliverAddon('AzNet1', `W\t${res.ppId}\tGroupHop Forever`, 'PARTY', 'NewParty Forever');
+    w.tickAll(6, 0.25);
+    assert.equal(n2.json(`AzNet.GetPost(${JSON.stringify(res.ppId)})`), null, 'Prior party group post never served to a later party');
+  });
+
+  test('P4-S1-3: Ephemeral E0 delivery, key-rotation coalescing, realm dedup, and zero Store/SV/GC footprint', () => {
+    const w = createSdkWorld();
+    const alice = w.addNode('Alice', { guild: 'G1', party: 'P1', fastSig: true });
+    const bob = w.addNode('Bob', { guild: 'G1', party: 'P1', fastSig: true });
+    const carol = w.addNode('Carol', { guild: 'G2', fastSig: true });
+    const foreign = w.addNode('Foreign', { ruleset: 'H', fastSig: true });
+    w.linkBnet(alice, carol);
+    w.linkBnet(bob, foreign);
+    alice.exec('function IsInGroup(cat) return cat == nil and __node.party ~= nil end; __node.party = "P1"');
+    bob.exec('function IsInGroup(cat) return cat == nil and __node.party ~= nil end; __node.party = "P1"');
+
+    bob.exec('__ephem = {}; assert(AzNet.On(AzNet.ON_EPHEMERAL, function(ev) table.insert(__ephem, ev) end))');
+    carol.exec('__ephemC = {}; assert(AzNet.RegisterApp({ id = "ping", onEphemeral = function(ev) table.insert(__ephemC, ev) end }))');
+
+    const badRes = alice.json(`(function()
+      local _, e1 = AzNet.SendEphemeral("", "guild", "hi")
+      local _, e2 = AzNet.SendEphemeral("Bad!", "guild", "hi")
+      local _, e3 = AzNet.SendEphemeral("lfg", nil, "hi")
+      local _, e4 = AzNet.SendEphemeral("lfg", "invalid", "hi")
+      local _, e5 = AzNet.SendEphemeral("lfg", "guild", "")
+      AzNet.SetEnabled(false)
+      local rDis, eDis = AzNet.SendEphemeral("lfg", "guild", "hi")
+      AzNet.SetEnabled(true)
+      return { e1, e2, e3, e4, e5, rDis == nil, eDis }
+    end)()`);
+    assert.deepEqual(badRes, ['app_required', 'invalid_app', 'invalid_scope', 'invalid_scope', 'invalid_payload', true, 'disabled']);
+
+    // Rapid 15-call burst + key rotation + 2nd app TLV packing + realm dedup across overlapping GUILD + PARTY
+    w.wireLog.length = 0;
+    alice.exec(`
+      local h1 = assert(AzNet.RegisterApp({ id = "pos" }))
+      local h2 = assert(AzNet.RegisterApp({ id = "lfg" }))
+      for i = 1, 15 do assert(h1.SendEphemeral("guild", "x=" .. i .. " |Tbad|t", { key = "loc" })) end
+      for k = 1, 6 do assert(h1.SendEphemeral("guild", "rot=" .. k, { key = "k" .. k })) end
+      assert(h2.SendEphemeral("guild", "LF1M healer"))
+      assert(AzNet.SendEphemeral("ping", "friends", "wave to friend"))
+      assert(AzNet.SendEphemeral("lfg", "realm", "realm flare"))
+    `);
+    w.tickAll(8, 0.25);
+
+    const xGuildFrames = w.wireLog.filter(f => f.from === 'Alice Forever' && f.chatType === 'GUILD' && f.text.startsWith('X\t'));
+    assert.equal(xGuildFrames.length, 4, `23 E0 calls (burst + 6 key rotations + lfg + realm) coalesced into 4 GUILD X frames (got ${xGuildFrames.length})`);
+
+    const bobEvs = bob.json('__ephem');
+    assert.equal(bobEvs.filter(e => e.app === 'pos' && e.key === 'loc').pop().payload, 'x=15');
+    assert.equal(bobEvs.some(e => e.app === 'lfg' && e.payload === 'LF1M healer' && e.sender === 'Alice Forever' && e.trust === 2), true);
+    assert.equal(bobEvs.filter(e => e.payload === 'realm flare').length, 1, 'Realm E0 deduplicated across overlapping GUILD + PARTY');
+    assert.equal(bobEvs.some(e => e.app === 'ping'), false);
+    assert.equal(carol.json('__ephemC')[0].payload, 'wave to friend');
+
+    foreign.exec('assert(AzNet.SendEphemeral("pos", "friends", "from hardcore"))');
+    bob.exec('assert(AzNet.Mute("Alice Forever", true))');
+    alice.advanceTime(5);
+    alice.exec('assert(AzNet.SendEphemeral("pos", "guild", "muted ping"))');
+    assert.equal(bob.json('#__ephem'), bobEvs.length, 'Foreign and muted E0 dropped');
+
+    assert.equal(alice.json('AzNet.Stats().envelopes'), 0);
+    assert.equal(bob.json('AzNet.Stats().envelopes'), 0);
+    assert.equal(bob.json('AzNet.Stats().digest'), '0000000000000000');
+    assert.equal(bob.json('AzNet.Store.stats.evicted'), 0);
+    assert.equal(bob.json('next(AzNet.RealmDB().envs) == nil and next(AzNet.RealmDB().peers) == nil'), true);
+  });
+});
+

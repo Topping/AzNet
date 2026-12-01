@@ -101,15 +101,21 @@ local idx = {
     unattachedVoteCount = {}, -- authorKey -> count of unattached V envelopes
     rej = {},          -- negative cache: item key (id:ts) -> monotonic expiry; survives RebuildIndex
     rejByte = {},      -- item key -> 9th byte of SHA-256(id:ts), for Bloom shard selection
+    rejScope = {},     -- item key -> scope ("realm" | "guild" | "group" | "friends")
     rejCount = 0,
     rejKeys = {},      -- author:kid of certs we refused -> monotonic expiry
     rejKeyCount = 0,
     hk = {},           -- id -> first 9 bytes of SHA-256(id:ts) of the indexed version (digest words + shard byte)
-    dg = { 0, 0, 0, 0 },-- running digest words (sums mod 65521)
-    bSum = { 0, 0, 0, 0, 0, 0, 0, 0 }, -- 8-bucket checksums mod 65521 (indexed by byte(h,9)%8 + 1)
-    bCnt = { 0, 0, 0, 0, 0, 0, 0, 0 }, -- 8-bucket item counts
+    dg = { 0, 0, 0, 0 },-- running "realm" digest words (sums mod 65521)
+    bSum = { 0, 0, 0, 0, 0, 0, 0, 0 }, -- 8-bucket "realm" checksums mod 65521 (indexed by byte(h,9)%8 + 1)
+    bCnt = { 0, 0, 0, 0, 0, 0, 0, 0 }, -- 8-bucket "realm" item counts
+    gDg = { 0, 0, 0, 0 }, -- running "guild" digest words (sums mod 65521; never sent off GUILD)
+    guildCount = 0,
+    friendsCount = 0,
+    realmCount = 0,
     envCount = 0,
     maxTs = 0,
+    groupEpoch = 1,
 }
 
 -------------------------------------------------------------------------------
@@ -129,12 +135,35 @@ function S.EnvSignString(kind, author, kid, ts, pow, bodyWire)
     return concat({ "AzNet-Env-v2", A.ScopeTag(), kind, author, kid, tostring(ts), pow, bodyWire }, "\n")
 end
 
+local function quickWireScope(bodyWire)
+    if type(bodyWire) ~= "string" or not find(bodyWire, "\ts=", 1, true) then return "realm" end
+    local found = nil
+    local firstTab = find(bodyWire, "\t", 1, true)
+    if not firstTab then return "realm" end
+    for field in gmatch(sub(bodyWire, firstTab + 1) .. "\t", "([^\t]*)\t") do
+        if sub(field, 1, 2) == "s=" then
+            local val = sub(field, 3)
+            if A.VALID_SCOPES and A.VALID_SCOPES[val] and not found then
+                found = val
+            else
+                return "realm"
+            end
+        end
+    end
+    return found or "realm"
+end
+
 function S.MakeEnvId(kind, author, kid, ts, bodyWire)
     if kind == "K" then
         return "K_" .. kid
     elseif kind == "V" then
-        -- LWW-per-voter key: deterministic slot per (target, author, kid) so newer votes replace older ones!
+        -- LWW-per-voter key: deterministic slot per (target, author, kid[, non-realm scope]) so newer votes replace
+        -- older ones within the same scope without colliding across scopes!
         local target = string.match(bodyWire or "", "^([^\t]+)") or bodyWire
+        local vScope = quickWireScope(bodyWire)
+        if vScope ~= "realm" then
+            return "V_" .. Crypto.HashId(target .. ":" .. author .. ":" .. kid .. ":" .. vScope, 10)
+        end
         return "V_" .. Crypto.HashId(target .. ":" .. author .. ":" .. kid, 10)
     end
     return Crypto.HashId(S.EnvStem(kind, author, kid, ts, bodyWire), 12)
@@ -159,7 +188,7 @@ S.REJECT_TTL = L.REJECT_TTL or 3600
 S.BLOOM_MAX_PER_SHARD = 180
 S.BLOOM_MAX_BITS = 4
 
-local function cachePut(tbl, countField, maxN, key, ttl, auxTbl)
+local function cachePut(tbl, countField, maxN, key, ttl, auxTbl, auxTbl2)
     local mNow = A.MonoTime()
     if not tbl[key] then
         if idx[countField] >= maxN then
@@ -168,6 +197,7 @@ local function cachePut(tbl, countField, maxN, key, ttl, auxTbl)
                 if exp <= mNow then
                     tbl[k] = nil
                     if auxTbl then auxTbl[k] = nil end
+                    if auxTbl2 then auxTbl2[k] = nil end
                     idx[countField] = idx[countField] - 1
                 elseif not soonestAt or exp < soonestAt then
                     soonestK, soonestAt = k, exp
@@ -176,6 +206,7 @@ local function cachePut(tbl, countField, maxN, key, ttl, auxTbl)
             if idx[countField] >= maxN and soonestK then
                 tbl[soonestK] = nil
                 if auxTbl then auxTbl[soonestK] = nil end
+                if auxTbl2 then auxTbl2[soonestK] = nil end
                 idx[countField] = idx[countField] - 1
             end
         end
@@ -184,25 +215,27 @@ local function cachePut(tbl, countField, maxN, key, ttl, auxTbl)
     tbl[key] = mNow + (ttl or S.REJECT_TTL)
 end
 
-local function cacheHas(tbl, countField, key, auxTbl)
+local function cacheHas(tbl, countField, key, auxTbl, auxTbl2)
     local exp = tbl[key]
     if not exp then return false end
     if exp <= A.MonoTime() then
         tbl[key] = nil
         if auxTbl then auxTbl[key] = nil end
+        if auxTbl2 then auxTbl2[key] = nil end
         idx[countField] = idx[countField] - 1
         return false
     end
     return true
 end
 
-local function rejectRemember(key, ttl)
-    cachePut(idx.rej, "rejCount", S.REJECT_CACHE_MAX, key, ttl, idx.rejByte)
+local function rejectRemember(key, ttl, scope)
+    cachePut(idx.rej, "rejCount", S.REJECT_CACHE_MAX, key, ttl, idx.rejByte, idx.rejScope)
+    idx.rejScope[key] = scope or "realm"
     if not idx.rejByte[key] then
         idx.rejByte[key] = string.byte(Crypto.SHA256Raw(key), 9)
     end
 end
-local function rejectHas(key) return cacheHas(idx.rej, "rejCount", key, idx.rejByte) end
+local function rejectHas(key) return cacheHas(idx.rej, "rejCount", key, idx.rejByte, idx.rejScope) end
 
 -- Is this envelope version in the negative cache (refused earlier, do not ask for it or offer it again)?
 function S.IsRejected(id, ts)
@@ -226,36 +259,66 @@ local function bucketWord(w1, w2, w3, w4)
     return (w1 + w2 * 3 + w3 * 7 + w4 * 11) % DIGEST_MOD
 end
 
+local envScope
+
 local function digestAdd(e)
     local h = sub(Crypto.SHA256Raw(itemKey(e.id, e.ts)), 1, 9)
     idx.hk[e.id] = h
-    local w1, w2, w3, w4 = digestWords(h)
-    local dg = idx.dg
-    dg[1] = (dg[1] + w1) % DIGEST_MOD
-    dg[2] = (dg[2] + w2) % DIGEST_MOD
-    dg[3] = (dg[3] + w3) % DIGEST_MOD
-    dg[4] = (dg[4] + w4) % DIGEST_MOD
-    local b = (string.byte(h, 9) % 8) + 1
-    idx.bSum[b] = (idx.bSum[b] + bucketWord(w1, w2, w3, w4)) % DIGEST_MOD
-    idx.bCnt[b] = idx.bCnt[b] + 1
     idx.envCount = idx.envCount + 1
-    if (e.ts or 0) > idx.maxTs then idx.maxTs = e.ts end
+    local sc = envScope(e)
+    if sc == "realm" then
+        local w1, w2, w3, w4 = digestWords(h)
+        local dg = idx.dg
+        dg[1] = (dg[1] + w1) % DIGEST_MOD
+        dg[2] = (dg[2] + w2) % DIGEST_MOD
+        dg[3] = (dg[3] + w3) % DIGEST_MOD
+        dg[4] = (dg[4] + w4) % DIGEST_MOD
+        local b = (string.byte(h, 9) % 8) + 1
+        idx.bSum[b] = (idx.bSum[b] + bucketWord(w1, w2, w3, w4)) % DIGEST_MOD
+        idx.bCnt[b] = idx.bCnt[b] + 1
+        idx.realmCount = idx.realmCount + 1
+        if (e.ts or 0) > idx.maxTs then idx.maxTs = e.ts end
+    elseif sc == "guild" then
+        local w1, w2, w3, w4 = digestWords(h)
+        local gDg = idx.gDg
+        gDg[1] = (gDg[1] + w1) % DIGEST_MOD
+        gDg[2] = (gDg[2] + w2) % DIGEST_MOD
+        gDg[3] = (gDg[3] + w3) % DIGEST_MOD
+        gDg[4] = (gDg[4] + w4) % DIGEST_MOD
+        idx.guildCount = idx.guildCount + 1
+    elseif sc == "friends" then
+        idx.friendsCount = idx.friendsCount + 1
+    end
 end
 
 local function digestRemove(e)
     local h = idx.hk[e.id]
     if not h then return end
     idx.hk[e.id] = nil
-    local w1, w2, w3, w4 = digestWords(h)
-    local dg = idx.dg
-    dg[1] = (dg[1] - w1) % DIGEST_MOD
-    dg[2] = (dg[2] - w2) % DIGEST_MOD
-    dg[3] = (dg[3] - w3) % DIGEST_MOD
-    dg[4] = (dg[4] - w4) % DIGEST_MOD
-    local b = (string.byte(h, 9) % 8) + 1
-    idx.bSum[b] = (idx.bSum[b] - bucketWord(w1, w2, w3, w4)) % DIGEST_MOD
-    idx.bCnt[b] = idx.bCnt[b] - 1
-    idx.envCount = idx.envCount - 1
+    idx.envCount = max(0, idx.envCount - 1)
+    local sc = envScope(e)
+    if sc == "realm" then
+        local w1, w2, w3, w4 = digestWords(h)
+        local dg = idx.dg
+        dg[1] = (dg[1] - w1) % DIGEST_MOD
+        dg[2] = (dg[2] - w2) % DIGEST_MOD
+        dg[3] = (dg[3] - w3) % DIGEST_MOD
+        dg[4] = (dg[4] - w4) % DIGEST_MOD
+        local b = (string.byte(h, 9) % 8) + 1
+        idx.bSum[b] = (idx.bSum[b] - bucketWord(w1, w2, w3, w4)) % DIGEST_MOD
+        idx.bCnt[b] = max(0, idx.bCnt[b] - 1)
+        idx.realmCount = max(0, idx.realmCount - 1)
+    elseif sc == "guild" then
+        local w1, w2, w3, w4 = digestWords(h)
+        local gDg = idx.gDg
+        gDg[1] = (gDg[1] - w1) % DIGEST_MOD
+        gDg[2] = (gDg[2] - w2) % DIGEST_MOD
+        gDg[3] = (gDg[3] - w3) % DIGEST_MOD
+        gDg[4] = (gDg[4] - w4) % DIGEST_MOD
+        idx.guildCount = max(0, idx.guildCount - 1)
+    elseif sc == "friends" then
+        idx.friendsCount = max(0, idx.friendsCount - 1)
+    end
 end
 
 -------------------------------------------------------------------------------
@@ -486,11 +549,58 @@ local function isValidKid(kid)
     return not A.IsSecret(kid) and type(kid) == "string" and #kid == 8 and find(kid, "^[A-Za-z0-9_%-]+$") ~= nil
 end
 
+local function currentGuildName()
+    if type(GetGuildInfo) ~= "function" then return nil end
+    local ok, gn = A.Quiet("GetGuildInfo", GetGuildInfo, "player")
+    if ok and type(gn) == "string" and gn ~= "" then return gn end
+    return nil
+end
+
+local function isCurrentlyInGuild()
+    if type(IsInGuild) ~= "function" then return true end
+    local ok, g = A.Quiet("IsInGuild", IsInGuild)
+    return ok and g and true or false
+end
+
+function S.IsCurrentGuildEnv(e)
+    if type(e) ~= "table" or not isCurrentlyInGuild() then return false end
+    local cg = currentGuildName()
+    if cg and e.guildName and e.guildName ~= cg then return false end
+    return true
+end
+
+function S.BumpGroupEpoch()
+    idx.groupEpoch = (idx.groupEpoch or 1) + 1
+end
+
+function S.IsCurrentGroupEnv(e)
+    if type(e) ~= "table" then return false end
+    return e.groupEpoch ~= nil and e.groupEpoch == idx.groupEpoch
+end
+
+local function extractScopeFromTrailing(rest)
+    if not rest or rest == "" then return "realm", true end
+    if sub(rest, 1, 1) ~= "\t" then return nil, false end
+    local foundScope = nil
+    for field in gmatch(sub(rest, 2) .. "\t", "([^\t]*)\t") do
+        if sub(field, 1, 2) == "s=" then
+            local val = sub(field, 3)
+            if not (A.VALID_SCOPES and A.VALID_SCOPES[val]) or foundScope ~= nil then
+                return nil, false
+            end
+            foundScope = val
+        end
+    end
+    return foundScope or "realm", true
+end
+
 local function parsePayload(kind, bodyWire)
     if type(bodyWire) ~= "string" then return nil end
     if kind == "P" then
-        local rawApp, rawBoard, tPack, bPack, tags = string.match(bodyWire, "^([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)")
+        local rawApp, rawBoard, tPack, bPack, tags, rest = string.match(bodyWire, "^([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)(.*)$")
         if not rawApp then return nil end
+        local scope, scOk = extractScopeFromTrailing(rest)
+        if not scOk then return nil end
         local app = validateApp(rawApp)
         if not app then return nil end
         local board = normalizeBoard(rawBoard)
@@ -502,36 +612,67 @@ local function parsePayload(kind, bodyWire)
         for tg in gmatch(tags or "", "[a-z0-9_%-]+") do
             if #tagList < MAX_TAGS and #tg <= MAX_TAG_LEN then tagList[#tagList + 1] = tg end
         end
-        return { app = app, board = board, title = title, body = body, tags = tagList }
+        return { app = app, board = board, title = title, body = body, tags = tagList, scope = scope }
     elseif kind == "R" then
-        local rawApp, root, parent, bPack = string.match(bodyWire, "^([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]*)")
+        local rawApp, root, parent, bPack, rest = string.match(bodyWire, "^([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]*)(.*)$")
         if not rawApp then return nil end
+        local scope, scOk = extractScopeFromTrailing(rest)
+        if not scOk then return nil end
         local app = validateApp(rawApp)
         if not app or not isValidId(root) or not isValidId(parent) then return nil end
         local body = A.SanitizeText(A.UnpackText(bPack), MAX_REPLY_BODY_LEN, true)
         if body == "" then return nil end
-        return { app = app, root = root, parent = parent, body = body }
+        return { app = app, root = root, parent = parent, body = body, scope = scope }
     elseif kind == "V" then
         local target, vStr, rest = string.match(bodyWire, "^([%w_%-]+)\t([%+%-]?%d)(.*)$")
-        if not target or (rest ~= "" and sub(rest, 1, 1) ~= "\t") then return nil end
+        if not target then return nil end
+        local scope, scOk = extractScopeFromTrailing(rest)
+        if not scOk then return nil end
         local val = tonumber(vStr)
         if #target > MAX_ID_LEN or (val ~= -1 and val ~= 0 and val ~= 1) then return nil end
         if val == 0 then val = 0 end
-        return { target = target, val = val }
+        return { target = target, val = val, scope = scope }
     elseif kind == "D" then
         local target, rest = string.match(bodyWire, "^([%w_%-]+)(.*)$")
-        if not target or (rest ~= "" and sub(rest, 1, 1) ~= "\t") then return nil end
+        if not target then return nil end
+        local scope, scOk = extractScopeFromTrailing(rest)
+        if not scOk then return nil end
         if #target > MAX_ID_LEN then return nil end
-        return { target = target }
+        return { target = target, scope = scope }
     end
     return nil
 end
+
+envScope = function(e)
+    if type(e) ~= "table" then return "realm" end
+    local d = e.data
+    if d and type(d.scope) == "string" and A.VALID_SCOPES and A.VALID_SCOPES[d.scope] then
+        return d.scope
+    end
+    if type(e.wire) == "string" then
+        if find(e.wire, "\ts=", 1, true) then
+            local parsed = parsePayload(e.kind, e.wire)
+            if parsed and parsed.scope then return parsed.scope end
+        elseif type(e.scope) == "string" and A.VALID_SCOPES and A.VALID_SCOPES[e.scope] then
+            return e.scope
+        else
+            return "realm"
+        end
+    end
+    if type(e.scope) == "string" and A.VALID_SCOPES and A.VALID_SCOPES[e.scope] then
+        return e.scope
+    end
+    return "realm"
+end
+S.EnvScope = envScope
 
 function S.BuildBodyWire(kind, data)
     if type(data) ~= "table" then return nil, "options table required" end
     if kind == "P" then
         local app, appErr = validateApp(data.app)
         if not app then return nil, appErr end
+        local scope, scErr = A.ValidateScope(data.scope, "realm")
+        if not scope then return nil, scErr end
         local board = normalizeBoard(data.board)
         if board == "" then board = "tavern" end
         local title = A.SanitizeText(data.title or "", MAX_TITLE_LEN, false)
@@ -544,10 +685,14 @@ function S.BuildBodyWire(kind, data)
                 if tg ~= "" then tags[#tags + 1] = tg end
             end
         end
-        return concat({ app, board, A.PackText(title), A.PackText(body), concat(tags, ",") }, "\t")
+        local base = concat({ app, board, A.PackText(title), A.PackText(body), concat(tags, ",") }, "\t")
+        if scope ~= "realm" then base = base .. "\ts=" .. scope end
+        return base
     elseif kind == "R" then
         local app, appErr = validateApp(data.app)
         if not app then return nil, appErr end
+        local scope, scErr = A.ValidateScope(data.scope, "realm")
+        if not scope then return nil, scErr end
         local root = data.root
         if A.IsSecret(root) then return nil, "invalid root id" end
         if type(root) ~= "string" or root == "" then return nil, "root id required" end
@@ -560,7 +705,9 @@ function S.BuildBodyWire(kind, data)
         end
         local body = A.SanitizeText(data.body or "", MAX_REPLY_BODY_LEN, true)
         if body == "" then return nil, "content too long or empty" end
-        return concat({ app, root, parent, A.PackText(body) }, "\t")
+        local base = concat({ app, root, parent, A.PackText(body) }, "\t")
+        if scope ~= "realm" then base = base .. "\ts=" .. scope end
+        return base
     elseif kind == "V" then
         local target = data.target
         if A.IsSecret(target) then return nil, "invalid target id" end
@@ -570,14 +717,22 @@ function S.BuildBodyWire(kind, data)
         if type(val) ~= "number" or A.IsSecret(val) or (val ~= -1 and val ~= 0 and val ~= 1) then
             return nil, "invalid_vote"
         end
+        local scope, scErr = A.ValidateScope(data.scope, "realm")
+        if not scope then return nil, scErr end
         if val == 0 then val = 0 end
-        return target .. "\t" .. tostring(val)
+        local base = target .. "\t" .. tostring(val)
+        if scope ~= "realm" then base = base .. "\ts=" .. scope end
+        return base
     elseif kind == "D" then
         local target = data.target
         if A.IsSecret(target) then return nil, "invalid target id" end
         if type(target) ~= "string" or target == "" then return nil, "target id required" end
         if not isValidId(target) then return nil, "invalid target id" end
-        return target
+        local scope, scErr = A.ValidateScope(data.scope, "realm")
+        if not scope then return nil, scErr end
+        local base = target
+        if scope ~= "realm" then base = base .. "\ts=" .. scope end
+        return base
     end
     return nil, "unknown kind"
 end
@@ -612,11 +767,12 @@ local function voteBeats(newEnv, oldEnv)
 end
 
 local function indexAdd(e)
+    local d = e.data or parsePayload(e.kind, e.wire)
+    e.data = d
+    if d and d.scope then e.scope = d.scope end
     idx.byId[e.id] = e
     digestAdd(e)
     local ak = e.author .. ":" .. e.kid
-    local d = e.data or parsePayload(e.kind, e.wire)
-    e.data = d
     if e.kind == "P" or e.kind == "R" then
         idx.authorCount[ak] = (idx.authorCount[ak] or 0) + 1
         if d and d.app then
@@ -714,19 +870,42 @@ end
 
 function S.RebuildIndex()
     idx.realm = A.ScopeTag()
+    idx.groupEpoch = (idx.groupEpoch or 1) + 1
     idx.byId, idx.postsByApp, idx.repliesByRoot, idx.votesByTarget, idx.tombstones = {}, {}, {}, {}, {}
     idx.authorCount, idx.authorAppCount, idx.deleteCount, idx.unattachedSet, idx.unattachedVoteCount = {}, {}, {}, {}, {}
-    idx.hk, idx.dg, idx.envCount, idx.maxTs = {}, { 0, 0, 0, 0 }, 0, 0
+    idx.hk, idx.dg, idx.envCount, idx.realmCount, idx.maxTs = {}, { 0, 0, 0, 0 }, 0, 0, 0
+    idx.gDg, idx.guildCount, idx.friendsCount = { 0, 0, 0, 0 }, 0, 0
     idx.bSum = { 0, 0, 0, 0, 0, 0, 0, 0 }
     idx.bCnt = { 0, 0, 0, 0, 0, 0, 0, 0 }
     local rdb = A.RealmDB()
     local now = A.Now()
+    local inG = isCurrentlyInGuild()
+    local curGuild = currentGuildName()
+    local prevLastGuild = rdb.lastGuild
+    local guildChanged = (not inG and rdb.hadGuild == true)
+        or (curGuild ~= nil and prevLastGuild ~= nil and prevLastGuild ~= curGuild)
+    rdb.hadGuild = inG and true or false
+    if curGuild then rdb.lastGuild = curGuild end
     for id, e in pairs(rdb.envs) do
         if type(e) ~= "table" or not e.ts or now - e.ts > S.TTL_SECONDS then
             rdb.envs[id] = nil
         else
-            e.id = id
-            indexAdd(e)
+            -- Always re-parse wire on SavedVariables reload so signed scope metadata is restored faithfully
+            local parsed = parsePayload(e.kind, e.wire)
+            if not parsed then
+                rdb.envs[id] = nil
+            elseif parsed.scope == "guild" and (not inG or guildChanged
+                or (curGuild and e.guildName and e.guildName ~= curGuild)
+                or (curGuild and not e.guildName and prevLastGuild and prevLastGuild ~= curGuild)) then
+                rdb.envs[id] = nil
+            else
+                e.id = id
+                e.data = parsed
+                e.scope = parsed.scope
+                if parsed.scope == "guild" and curGuild and not e.guildName then e.guildName = curGuild end
+                if parsed.scope == "group" then e.groupEpoch = 0 end
+                indexAdd(e)
+            end
         end
     end
     idx.ready = true
@@ -736,10 +915,47 @@ local function ensureIndex()
     if not idx.ready or idx.realm ~= A.ScopeTag() then S.RebuildIndex() end
 end
 
+function S.PurgeScope(targetScope)
+    ensureIndex()
+    local rdb = A.RealmDB()
+    local drop = {}
+    for _, e in pairs(rdb.envs) do
+        if envScope(e) == targetScope then drop[#drop + 1] = e end
+    end
+    for i = 1, #drop do
+        local e = drop[i]
+        rdb.envs[e.id] = nil
+        indexRemove(e)
+    end
+end
+
+function S.OnGuildChanged()
+    ensureIndex()
+    local rdb = A.RealmDB()
+    local inG = isCurrentlyInGuild()
+    local curGuild = currentGuildName()
+    if (not inG and rdb.hadGuild == true) or (curGuild and rdb.lastGuild and rdb.lastGuild ~= curGuild) then
+        S.PurgeScope("guild")
+    end
+    rdb.hadGuild = inG and true or false
+    if curGuild then rdb.lastGuild = curGuild end
+end
+
 function S.Digest()
     ensureIndex()
     local dg = idx.dg
-    return string.format("%04x%04x%04x%04x", dg[1], dg[2], dg[3], dg[4]), idx.envCount, idx.maxTs
+    return string.format("%04x%04x%04x%04x", dg[1], dg[2], dg[3], dg[4]), idx.realmCount, idx.maxTs
+end
+
+function S.EnvCount()
+    ensureIndex()
+    return idx.envCount
+end
+
+function S.GuildDigest()
+    ensureIndex()
+    local gDg = idx.gDg
+    return string.format("%04x%04x%04x%04x", gDg[1], gDg[2], gDg[3], gDg[4]), idx.guildCount
 end
 
 -------------------------------------------------------------------------------
@@ -813,7 +1029,7 @@ function S.GarbageCollect()
     local expired = {}
     local maxTsEvicted = false
     local function evictOne(e)
-        if (e.ts or 0) >= idx.maxTs then maxTsEvicted = true end
+        if envScope(e) == "realm" and (e.ts or 0) >= idx.maxTs then maxTsEvicted = true end
         rdb.envs[e.id] = nil
         indexRemove(e)
         S.stats.evicted = S.stats.evicted + 1
@@ -971,7 +1187,7 @@ function S.GarbageCollect()
     if maxTsEvicted then
         local newMax = 0
         for _, e in pairs(rdb.envs) do
-            if (e.ts or 0) > newMax then newMax = e.ts or 0 end
+            if envScope(e) == "realm" and (e.ts or 0) > newMax then newMax = e.ts or 0 end
         end
         idx.maxTs = newMax
     end
@@ -990,6 +1206,15 @@ function S.IngestEnvelope(env, directSender)
     if kind ~= "P" and kind ~= "R" and kind ~= "V" and kind ~= "D" then
         S.stats.rejectedSchema = S.stats.rejectedSchema + 1
         return false, "unknown kind"
+    end
+    local declScope = nil
+    if env.scope ~= nil then
+        local vs, scErr = A.ValidateScope(env.scope, nil)
+        if not vs then
+            S.stats.rejectedSchema = S.stats.rejectedSchema + 1
+            return false, scErr
+        end
+        declScope = vs
     end
     local author = A.NormalizeAuthor(env.author)
     local kid = type(env.kid) == "string" and env.kid or nil
@@ -1017,11 +1242,12 @@ function S.IngestEnvelope(env, directSender)
     end
 
     -- 4) Timestamp window
+    local wScope = quickWireScope(wire)
     local now = A.Now()
     if ts > now + S.MAX_SKEW or now - ts > S.TTL_SECONDS then
         S.stats.rejectedSkew = S.stats.rejectedSkew + 1
         -- too old stays too old; a future timestamp becomes valid, so remember that one only briefly
-        rejectRemember(rejKey, (ts > now + S.MAX_SKEW) and 120 or nil)
+        rejectRemember(rejKey, (ts > now + S.MAX_SKEW) and 120 or nil, wScope)
         return false, "timestamp out of window"
     end
 
@@ -1035,15 +1261,17 @@ function S.IngestEnvelope(env, directSender)
         else
             S.stats.duplicate = S.stats.duplicate + 1
             if kind == "V" and ts < existing.ts then
+                local maxVoteTabs = (wScope ~= "realm") and 2 or 1
                 local tabs = 0
                 for _ in gmatch(wire, "\t") do tabs = tabs + 1 end
-                if tabs <= 1 then rejectRemember(rejKey) end
+                if tabs <= maxVoteTabs then rejectRemember(rejKey, nil, wScope) end
             end
             return false, "duplicate"
         end
-    elseif (kind == "P" or kind == "R") and idx.tombstones[expectedId] and idx.tombstones[expectedId][ak] then
+    elseif (kind == "P" or kind == "R") and idx.tombstones[expectedId] and idx.tombstones[expectedId][ak]
+        and envScope(idx.tombstones[expectedId][ak]) == wScope then
         S.stats.duplicate = S.stats.duplicate + 1
-        rejectRemember(rejKey)
+        rejectRemember(rejKey, nil, wScope)
         return false, "duplicate"
     end
 
@@ -1056,7 +1284,7 @@ function S.IngestEnvelope(env, directSender)
     end
     if not cert and cacheHas(idx.rejKeys, "rejKeyCount", ak) then
         S.stats.rejectedCached = S.stats.rejectedCached + 1
-        rejectRemember(rejKey)
+        rejectRemember(rejKey, nil, wScope)
         return false, "rejected key"
     end
 
@@ -1070,17 +1298,47 @@ function S.IngestEnvelope(env, directSender)
         end
     end
 
-    -- 8) Parse & sanitize payload (including R.root/R.parent & explicit app) before expensive public-key verify
+    -- 8) Parse & sanitize payload (including R.root/R.parent, explicit app & signed scope) before expensive public-key verify
     local parsed = parsePayload(kind, wire)
     if not parsed then
         S.stats.rejectedSchema = S.stats.rejectedSchema + 1
         -- (not for votes: their id covers the target only, so a forged body must not shadow the real vote;
         --  and never negative-cache items carrying C1 trailing extension fields)
         local baseTabs = (kind == "P" and 4) or (kind == "R" and 3) or (kind == "V" and 1) or 0
+        if wScope ~= "realm" then baseTabs = baseTabs + 1 end
         local tabs = 0
         for _ in gmatch(wire, "\t") do tabs = tabs + 1 end
-        if kind ~= "V" and tabs <= baseTabs then rejectRemember(rejKey) end
+        if kind ~= "V" and tabs <= baseTabs then rejectRemember(rejKey, nil, wScope) end
         return false, "malformed payload"
+    end
+    -- declScope comes from the unsigned outer E frame tag: never negative-cache on mismatch (prevents relay censorship)
+    if declScope and declScope ~= parsed.scope then
+        S.stats.rejectedSchema = S.stats.rejectedSchema + 1
+        return false, "malformed payload"
+    end
+    local pScope = parsed.scope or "realm"
+    if kind == "R" then
+        local rootEnv = idx.byId[parsed.root]
+        if rootEnv and envScope(rootEnv) ~= pScope then
+            S.stats.rejectedSchema = S.stats.rejectedSchema + 1
+            return false, "malformed payload"
+        end
+    elseif kind == "V" then
+        if existing and envScope(existing) ~= pScope then
+            S.stats.rejectedSchema = S.stats.rejectedSchema + 1
+            return false, "malformed payload"
+        end
+        local tgtEnv = idx.byId[parsed.target]
+        if tgtEnv and envScope(tgtEnv) ~= pScope then
+            S.stats.rejectedSchema = S.stats.rejectedSchema + 1
+            return false, "malformed payload"
+        end
+    elseif kind == "D" then
+        local tgtEnv = rdb.envs[parsed.target]
+        if tgtEnv and envScope(tgtEnv) ~= pScope then
+            S.stats.rejectedSchema = S.stats.rejectedSchema + 1
+            return false, "malformed payload"
+        end
     end
 
     -- 9) Delete tombstone authorization: ONLY the original author+kid may delete their own stored envelope
@@ -1088,7 +1346,7 @@ function S.IngestEnvelope(env, directSender)
         local targetEnv = rdb.envs[parsed.target]
         if targetEnv and (targetEnv.author ~= author or targetEnv.kid ~= kid) then
             S.stats.rejectedSig = S.stats.rejectedSig + 1
-            rejectRemember(rejKey)
+            rejectRemember(rejKey, nil, pScope)
             return false, "unauthorized delete"
         end
     end
@@ -1114,14 +1372,14 @@ function S.IngestEnvelope(env, directSender)
             local globalCnt = idx.authorCount[ak] or 0
             if appCnt >= appQuota or globalCnt >= globalQuota then
                 S.stats.rejectedQuota = S.stats.rejectedQuota + 1
-                rejectRemember(rejKey)
+                rejectRemember(rejKey, nil, pScope)
                 return false, "author quota exceeded"
             end
         elseif kind == "D" then
             local dQuota = isVerified and S.QUOTA_DELETE_VERIFIED or S.QUOTA_DELETE_UNVERIFIED
             if (idx.deleteCount[ak] or 0) >= dQuota then
                 S.stats.rejectedQuota = S.stats.rejectedQuota + 1
-                rejectRemember(rejKey)
+                rejectRemember(rejKey, nil, pScope)
                 return false, "author quota exceeded"
             end
         elseif kind == "V" then
@@ -1130,7 +1388,7 @@ function S.IngestEnvelope(env, directSender)
                 local vQuota = isVerified and S.QUOTA_UNATTACHED_VOTE_VERIFIED or S.QUOTA_UNATTACHED_VOTE_UNVERIFIED
                 if (idx.unattachedVoteCount[ak] or 0) >= vQuota then
                     S.stats.rejectedQuota = S.stats.rejectedQuota + 1
-                    rejectRemember(rejKey)
+                    rejectRemember(rejKey, nil, pScope)
                     return false, "author quota exceeded"
                 end
             end
@@ -1151,7 +1409,7 @@ function S.IngestEnvelope(env, directSender)
         local _, why = S.AdmitKey(author, kid, pub, ts, nil, directSender)
         cert = S.GetCert(author, kid)
         if not cert then
-            rejectRemember(rejKey)
+            rejectRemember(rejKey, nil, pScope)
             return false, why or "key refused"
         end
     else
@@ -1168,6 +1426,7 @@ function S.IngestEnvelope(env, directSender)
     local stored = {
         id = expectedId,
         kind = kind,
+        scope = pScope,
         author = author,
         kid = kid,
         pub = cert.pub,
@@ -1176,8 +1435,34 @@ function S.IngestEnvelope(env, directSender)
         sig = sig,
         wire = wire,
         data = parsed,
+        guildName = (pScope == "guild") and currentGuildName() or nil,
+        groupEpoch = (pScope == "group") and (env.groupEpoch or idx.groupEpoch) or nil,
     }
+    if pScope == "guild" then
+        local cg = currentGuildName()
+        if cg then rdb.lastGuild = cg end
+        if isCurrentlyInGuild() then rdb.hadGuild = true end
+    end
     if existing then indexRemove(existing) end   -- a vote replaced by its newer version
+    if kind == "P" or kind == "R" then
+        -- Drop any prior unattached votes whose scope conflicts with the newly arrived target
+        local vt = idx.votesByTarget[expectedId]
+        if vt then
+            local mismatched = nil
+            for _, vEnv in pairs(vt) do
+                if envScope(vEnv) ~= pScope then
+                    mismatched = mismatched or {}
+                    mismatched[#mismatched + 1] = vEnv
+                end
+            end
+            if mismatched then
+                for i = 1, #mismatched do
+                    rdb.envs[mismatched[i].id] = nil
+                    indexRemove(mismatched[i])
+                end
+            end
+        end
+    end
     rdb.envs[expectedId] = stored
     indexAdd(stored)
     S.stats.accepted = S.stats.accepted + 1
@@ -1186,11 +1471,12 @@ function S.IngestEnvelope(env, directSender)
     if kind == "D" then
         -- Remove body of deleted target if present, preserving tombstone
         local victim = rdb.envs[parsed.target]
-        if victim and victim.author == author and victim.kid == kid then
+        if victim and victim.author == author and victim.kid == kid and envScope(victim) == pScope then
             local vd = victim.data
             victimSnap = {
                 id = victim.id,
                 kind = victim.kind,
+                scope = envScope(victim),
                 ts = victim.ts,
                 author = victim.author,
                 shortAuthor = A.ShortName(victim.author),
@@ -1216,6 +1502,7 @@ function S.IngestEnvelope(env, directSender)
         A.Emit("vote", {
             id = stored.id,
             kind = "V",
+            scope = pScope,
             ts = stored.ts,
             author = stored.author,
             shortAuthor = A.ShortName(stored.author),
@@ -1228,6 +1515,7 @@ function S.IngestEnvelope(env, directSender)
         A.Emit("delete", {
             id = stored.id,
             kind = "D",
+            scope = pScope,
             ts = stored.ts,
             author = stored.author,
             shortAuthor = A.ShortName(stored.author),
@@ -1244,7 +1532,27 @@ end
 -------------------------------------------------------------------------------
 function S.CreateSigned(kind, data)
     ensureIndex()
-    local wire, wireErr = S.BuildBodyWire(kind, data)
+    if type(data) ~= "table" then return nil, "options table required" end
+    local useData = data
+    local refGroupEpoch = nil
+    if kind == "R" or kind == "V" or kind == "D" then
+        local refId = (kind == "R") and data.root or data.target
+        local refEnv = (not A.IsSecret(refId) and type(refId) == "string") and idx.byId[refId] or nil
+        if refEnv then
+            local refScope = envScope(refEnv)
+            if refScope == "group" then refGroupEpoch = refEnv.groupEpoch or 0 end
+            if data.scope == nil then
+                useData = {}
+                for k, v in pairs(data) do useData[k] = v end
+                useData.scope = refScope
+            else
+                local vs, scErr = A.ValidateScope(data.scope, nil)
+                if not vs then return nil, scErr end
+                if vs ~= refScope then return nil, "invalid_scope" end
+            end
+        end
+    end
+    local wire, wireErr = S.BuildBodyWire(kind, useData)
     if not wire then return nil, wireErr or "content too long or empty" end
     if #wire > MAX_BODY_WIRE_AUTHOR then return nil, "content too long or empty" end
     local id = S.EnsureIdentity()
@@ -1261,7 +1569,11 @@ function S.CreateSigned(kind, data)
     local sig = Crypto.Sign(id.priv, id.pub, S.EnvSignString(kind, id.author, id.kid, ts, pow, wire))
     if not sig then return nil, "signing failed" end
     local envId = S.MakeEnvId(kind, id.author, id.kid, ts, wire)
-    local env = { id = envId, kind = kind, author = id.author, kid = id.kid, pub = id.pub, ts = ts, pow = pow, sig = sig, wire = wire }
+    local effScope = A.ValidateScope(useData.scope, "realm")
+    local env = {
+        id = envId, kind = kind, scope = effScope, author = id.author, kid = id.kid,
+        pub = id.pub, ts = ts, pow = pow, sig = sig, wire = wire, groupEpoch = refGroupEpoch,
+    }
     local ok, res = S.IngestEnvelope(env, id.author)
     if not ok then return nil, res end
     return res
@@ -1345,7 +1657,8 @@ function S.IsDeleted(id)
     if not env then return false end
     local tsMap = idx.tombstones[id]
     if not tsMap then return false end
-    return tsMap[env.author .. ":" .. env.kid] ~= nil
+    local tomb = tsMap[env.author .. ":" .. env.kid]
+    return tomb ~= nil and envScope(tomb) == envScope(env)
 end
 
 decorateView = function(e)
@@ -1353,12 +1666,14 @@ decorateView = function(e)
     local trust = max(0, S.AuthorTrust(e.author, e.kid))
     local replyCount = 0
     local app = e.data and e.data.app
+    local eScope = envScope(e)
     if e.kind == "P" then
         local replyIds = idx.repliesByRoot[e.id]
         if replyIds then
             for i = 1, #replyIds do
                 local r = idx.byId[replyIds[i]]
-                if r and r.data and r.data.app == app and not S.IsDeleted(r.id) and not S.IsMuted(r.author, r.kid) then
+                if r and r.data and r.data.app == app and envScope(r) == eScope
+                    and not S.IsDeleted(r.id) and not S.IsMuted(r.author, r.kid) then
                     replyCount = replyCount + 1
                 end
             end
@@ -1368,7 +1683,7 @@ decorateView = function(e)
         if replyIds then
             for i = 1, #replyIds do
                 local r = idx.byId[replyIds[i]]
-                if r and r.data and r.data.parent == e.id and r.data.app == app
+                if r and r.data and r.data.parent == e.id and r.data.app == app and envScope(r) == eScope
                     and not S.IsDeleted(r.id) and not S.IsMuted(r.author, r.kid) then
                     replyCount = replyCount + 1
                 end
@@ -1386,6 +1701,7 @@ decorateView = function(e)
     return {
         id = e.id,
         kind = e.kind,
+        scope = eScope,
         author = e.author,
         shortAuthor = A.ShortName(e.author),
         kid = e.kid,
@@ -1446,6 +1762,12 @@ function S.QueryPosts(opts)
     if A.IsSecret(opts) or type(opts) ~= "table" then return nil, "options table required" end
     local app, appErr = validateApp(opts.app)
     if not app then return nil, appErr end
+    local scopeFilter = nil
+    if opts.scope ~= nil then
+        local validScope, scErr = A.ValidateScope(opts.scope, nil)
+        if not validScope then return nil, scErr end
+        scopeFilter = validScope
+    end
     if not isReady() then return {} end
     ensureIndex()
 
@@ -1529,7 +1851,8 @@ function S.QueryPosts(opts)
     for i = 1, #ids do
         local e = idx.byId[ids[i]]
         if e and not S.IsDeleted(e.id) and not S.IsMuted(e.author, e.kid) then
-            local ok = (not board or e.data.board == board)
+            local ok = (not scopeFilter or envScope(e) == scopeFilter)
+                and (not board or e.data.board == board)
                 and (not authorFilter or e.author == authorFilter)
                 and (not since or (e.ts or 0) >= since)
                 and (not untilTs or (e.ts or 0) <= untilTs)
@@ -1611,6 +1934,7 @@ function S.GetThread(rootId)
     for i = 1, #replyIds do
         local e = idx.byId[replyIds[i]]
         if e and e.kind == "R" and e.data and e.data.root == rootId and e.data.app == post.app
+            and envScope(e) == post.scope
             and not S.IsDeleted(e.id) and not S.IsMuted(e.author, e.kid) then
             local v = decorateView(e)
             visible[e.id] = v
@@ -1698,7 +2022,16 @@ end
 function S.BloomShardBits(minBits)
     ensureIndex()
     local bits = max(0, min(S.BLOOM_MAX_BITS, floor(tonumber(minBits) or 0)))
-    local total = idx.envCount + idx.rejCount
+    local rejRealm = 0
+    if idx.rejCount > 0 then
+        local mNow = A.MonoTime()
+        for k, exp in pairs(idx.rej) do
+            if exp > mNow and (idx.rejScope[k] == nil or idx.rejScope[k] == "realm") then
+                rejRealm = rejRealm + 1
+            end
+        end
+    end
+    local total = idx.realmCount + rejRealm
     while bits < S.BLOOM_MAX_BITS and total > S.BLOOM_MAX_PER_SHARD * (2 ^ bits) do
         bits = bits + 1
     end
@@ -1727,7 +2060,7 @@ function S.MissingForBloom(bf, maxItems, shardIdx, shardBits)
     local cands, pCands, dCands, rCands, vCands = {}, {}, {}, {}, {}
     local peerHasKey = {}     -- author:kid of every envelope the summary contains => the peer holds that cert
     for id, e in pairs(rdb.envs) do
-        if mod == 1 or (envShardByte(id, e) % mod == shardIdx) then
+        if envScope(e) == "realm" and (mod == 1 or (envShardByte(id, e) % mod == shardIdx)) then
             if Crypto.BloomHas(bf, itemKey(id, e.ts)) then
                 peerHasKey[e.author .. ":" .. e.kid] = true
             else
@@ -1822,7 +2155,7 @@ function S.ShardDigest(shardIdx, shardBits)
     local rdb = A.RealmDB()
     local sSum, sCnt = 0, 0
     for id, e in pairs(rdb.envs) do
-        if envShardByte(id, e) % mod == shardIdx then
+        if envScope(e) == "realm" and (envShardByte(id, e) % mod == shardIdx) then
             local h = idx.hk[id]
             if h then
                 local w1, w2, w3, w4 = digestWords(h)
@@ -1842,18 +2175,20 @@ function S.BuildBloom(salt, shardIdx, shardBits)
     local bf = Crypto.BloomNew(salt)
     local rdb = A.RealmDB()
     if mod == 1 then
-        for id, e in pairs(rdb.envs) do Crypto.BloomAdd(bf, itemKey(id, e.ts)) end
+        for id, e in pairs(rdb.envs) do
+            if envScope(e) == "realm" then Crypto.BloomAdd(bf, itemKey(id, e.ts)) end
+        end
     else
         for id, e in pairs(rdb.envs) do
-            if envShardByte(id, e) % mod == shardIdx then
+            if envScope(e) == "realm" and (envShardByte(id, e) % mod == shardIdx) then
                 Crypto.BloomAdd(bf, itemKey(id, e.ts))
             end
         end
     end
-    -- Advertise what we refused as if we held it: nobody should keep offering those.
+    -- Advertise what we refused in "realm" scope as if we held it: nobody should keep offering those.
     local mNow = A.MonoTime()
     for key, exp in pairs(idx.rej) do
-        if exp > mNow then
+        if exp > mNow and (idx.rejScope[key] == nil or idx.rejScope[key] == "realm") then
             if mod == 1 then
                 Crypto.BloomAdd(bf, key)
             else
@@ -1867,6 +2202,127 @@ function S.BuildBloom(salt, shardIdx, shardBits)
         end
     end
     return bf
+end
+
+function S.GuildBloomShardBits(minBits)
+    ensureIndex()
+    local bits = max(0, min(S.BLOOM_MAX_BITS, floor(tonumber(minBits) or 0)))
+    local rejGuild = 0
+    if idx.rejCount > 0 then
+        local mNow = A.MonoTime()
+        for k, exp in pairs(idx.rej) do
+            if exp > mNow and idx.rejScope[k] == "guild" then
+                rejGuild = rejGuild + 1
+            end
+        end
+    end
+    local total = idx.guildCount + rejGuild
+    while bits < S.BLOOM_MAX_BITS and total > S.BLOOM_MAX_PER_SHARD * (2 ^ bits) do
+        bits = bits + 1
+    end
+    return bits
+end
+
+function S.BuildGuildBloom(salt, shardIdx, shardBits)
+    ensureIndex()
+    shardBits = max(0, min(S.BLOOM_MAX_BITS, floor(tonumber(shardBits) or 0)))
+    local mod = 2 ^ shardBits
+    shardIdx = (floor(tonumber(shardIdx) or 0)) % mod
+    local bf = Crypto.BloomNew(salt)
+    local rdb = A.RealmDB()
+    for id, e in pairs(rdb.envs) do
+        if envScope(e) == "guild" and S.IsCurrentGuildEnv(e) and (mod == 1 or (envShardByte(id, e) % mod == shardIdx)) then
+            Crypto.BloomAdd(bf, itemKey(id, e.ts))
+        end
+    end
+    local mNow = A.MonoTime()
+    for key, exp in pairs(idx.rej) do
+        if exp > mNow and idx.rejScope[key] == "guild" then
+            if mod == 1 then
+                Crypto.BloomAdd(bf, key)
+            else
+                local b9 = idx.rejByte[key]
+                if not b9 then
+                    b9 = string.byte(Crypto.SHA256Raw(key), 9)
+                    idx.rejByte[key] = b9
+                end
+                if b9 % mod == shardIdx then Crypto.BloomAdd(bf, key) end
+            end
+        end
+    end
+    return bf
+end
+
+function S.MissingGuildForBloom(bf, maxItems, shardIdx, shardBits)
+    ensureIndex()
+    maxItems = maxItems or 10
+    shardBits = max(0, min(S.BLOOM_MAX_BITS, floor(tonumber(shardBits) or 0)))
+    local mod = 2 ^ shardBits
+    shardIdx = (floor(tonumber(shardIdx) or 0)) % mod
+    local rdb = A.RealmDB()
+    local cands = {}
+    for id, e in pairs(rdb.envs) do
+        if envScope(e) == "guild" and S.IsCurrentGuildEnv(e)
+            and (mod == 1 or (envShardByte(id, e) % mod == shardIdx))
+            and not Crypto.BloomHas(bf, itemKey(id, e.ts)) then
+            if e.kind == "D" then
+                local d = e.data or parsePayload("D", e.wire)
+                local targetEnv = d and d.target and rdb.envs[d.target]
+                if not targetEnv or (targetEnv.author == e.author and targetEnv.kid == e.kid) then
+                    cands[#cands + 1] = e
+                end
+            else
+                cands[#cands + 1] = e
+            end
+        end
+    end
+    sort(cands, function(a, b)
+        local ka = (a.kind == "P" and 4) or (a.kind == "D" and 3) or (a.kind == "R" and 2) or 1
+        local kb = (b.kind == "P" and 4) or (b.kind == "D" and 3) or (b.kind == "R" and 2) or 1
+        if ka ~= kb then return ka > kb end
+        local ta, tb = a.ts or 0, b.ts or 0
+        if ta ~= tb then return ta > tb end
+        return a.id < b.id
+    end)
+    local c1, c2, c3, c4 = idx.gDg[1], idx.gDg[2], idx.gDg[3], idx.gDg[4]
+    for i = 1, #cands do
+        local h = idx.hk[cands[i].id]
+        if h then
+            local w1, w2, w3, w4 = digestWords(h)
+            c1, c2, c3, c4 = (c1 - w1) % DIGEST_MOD, (c2 - w2) % DIGEST_MOD, (c3 - w3) % DIGEST_MOD, (c4 - w4) % DIGEST_MOD
+        end
+    end
+    local out = {}
+    for i = 1, min(#cands, maxItems) do out[i] = cands[i] end
+    return out, #cands, string.format("%04x%04x%04x%04x", c1, c2, c3, c4)
+end
+
+function S.OwnFriendsEnvelopes(maxItems)
+    ensureIndex()
+    if idx.friendsCount == 0 then return nil end
+    local me = A.PlayerFullName()
+    local rdb = A.RealmDB()
+    local list = {}
+    for _, e in pairs(rdb.envs) do
+        if envScope(e) == "friends" and e.author == me then
+            list[#list + 1] = e
+        end
+    end
+    if #list == 0 then return nil end
+    sort(list, function(a, b)
+        local ka = (a.kind == "P" and 4) or (a.kind == "D" and 3) or (a.kind == "R" and 2) or 1
+        local kb = (b.kind == "P" and 4) or (b.kind == "D" and 3) or (b.kind == "R" and 2) or 1
+        if ka ~= kb then return ka > kb end
+        local ta, tb = a.ts or 0, b.ts or 0
+        if ta ~= tb then return ta > tb end
+        return a.id < b.id
+    end)
+    if maxItems and #list > maxItems then
+        local trimmed = {}
+        for i = 1, maxItems do trimmed[i] = list[i] end
+        return trimmed
+    end
+    return list
 end
 
 function S.RawEnvelope(id)
@@ -1915,13 +2371,13 @@ function S.BucketDiffMask(peerB)
     local mNow = A.MonoTime()
     local hasRej = false
     if idx.rejCount > 0 then
-        for _, exp in pairs(idx.rej) do
-            if exp > mNow then hasRej = true; break end
+        for k, exp in pairs(idx.rej) do
+            if exp > mNow and (idx.rejScope[k] == nil or idx.rejScope[k] == "realm") then hasRej = true; break end
         end
     end
     local mask = 0
     local bitVal = 1
-    local okPull = (idx.envCount > 0 and not hasRej)
+    local okPull = (idx.realmCount > 0 and not hasRej)
     local totalPull, totalPush = 0, 0
     for b = 1, 8 do
         local ms, mc = idx.bSum[b], idx.bCnt[b] % 256
@@ -1985,13 +2441,15 @@ function S.ExactMissingForBuckets(peerB, peerDigest)
     local rdb = A.RealmDB()
     local byB = {}
     for id, e in pairs(rdb.envs) do
-        local b = (envShardByte(id, e) % 8) + 1
-        if need[b] then
-            local h = idx.hk[id]
-            local w1, w2, w3, w4 = digestWords(h)
-            local list = byB[b]
-            if not list then list = {}; byB[b] = list end
-            list[#list + 1] = { e = e, bw = bucketWord(w1, w2, w3, w4), w1 = w1, w2 = w2, w3 = w3, w4 = w4 }
+        if envScope(e) == "realm" then
+            local b = (envShardByte(id, e) % 8) + 1
+            if need[b] then
+                local h = idx.hk[id]
+                local w1, w2, w3, w4 = digestWords(h)
+                local list = byB[b]
+                if not list then list = {}; byB[b] = list end
+                list[#list + 1] = { e = e, bw = bucketWord(w1, w2, w3, w4), w1 = w1, w2 = w2, w3 = w3, w4 = w4 }
+            end
         end
     end
     local picked = {}

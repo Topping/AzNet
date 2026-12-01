@@ -49,6 +49,10 @@ Y.PEER_ONLINE_TTL = 1800
 Y.MAX_PEERS = (A.LIMITS and A.LIMITS.MAX_PEERS) or 120
 Y.GUILD_RELAY_MAX_AGE = 480    -- off-guild unicast items relayed onto GUILD up to 8 min so multi-hop bridges propagate
 Y.VOTE_DEBOUNCE_SEC = 1.5
+Y.EPHEMERAL_COALESCE_SEC = 1.0
+Y.MAX_EPHEMERAL_LEN = 180
+Y.MAX_EPHEMERAL_PENDING = 32
+Y.MAX_EPHEMERAL_CACHE = 128
 
 local ready = false
 local readyQueue = {}
@@ -113,6 +117,26 @@ local state = {
     itemFrom = {},            -- envId -> sender who delivered it ("self" for own broadcasts)
     itemFromRing = {},        -- bounded FIFO ring of envIds for itemFrom eviction
     itemFromRingPos = 0,
+    ephemPending = {},        -- scope -> { [app.."\t"..key] = { app, key, entry, dueAt } }
+    ephemPendingCount = 0,
+    ephemLastSentAt = {},     -- scope.."\t"..app -> { at = monoTime, piggyAt = monoTime }
+    ephemLastSentCount = 0,
+    ephemSeq = 0,
+    ephemSeenSeq = {},        -- sender.."\t"..seq -> monoTime
+    ephemSeenSeqCount = 0,
+    ephemIn = {},             -- sender.."\t"..app.."\t"..key -> { at, tokens, exp, senderApp }
+    ephemInCount = 0,
+    ephemInAppKeys = {},      -- sender.."\t"..app -> active live key count (<= 8)
+    peerGuildDigest = {},     -- guildPeer -> latest guild-scope digest heard on GUILD
+    peerGuildSyncAt = {},     -- guildPeer -> monoTime of last guild-scope S\tQ sent
+    peerLastGSQAt = {},       -- guildPeer -> { at, tokens } rate limit on inbound G\tS\tQ
+    slottedGuildSync = nil,   -- { target, gDig, sIdx, sBits, dueAt }
+    nextGuildScopeBeacon = nil,
+    lastGuildScopeAnnounceAt = -999,
+    guildAnnouncedPeers = {}, -- sender -> true once G\tB was triggered for them this guild session
+    friendEnvSent = {},       -- friendName -> { n = 0, ids = { [itemKey] = true } }
+    hadGroup = false,
+    lastGroupChan = nil,
 }
 
 local ITEM_FROM_CAP = (A.LIMITS and A.LIMITS.KID_CACHE_MAX) or 2000
@@ -560,6 +584,7 @@ function Y.MarkPeerOffline(who)
             state.catchUpChosen[k] = nil
             state.peerFollowUp[k] = nil
             state.slottedSync[k] = nil
+            state.friendEnvSent[k] = nil
         end
     end
 end
@@ -606,6 +631,117 @@ end
 local function isInGuild()
     local ok, g = A.Quiet("IsInGuild", IsInGuild)
     return ok and g and true or false
+end
+
+local function isGroupChan(chan)
+    return chan == "PARTY" or chan == "RAID" or chan == "INSTANCE_CHAT"
+end
+
+local function isCharFriend(peerName)
+    if type(peerName) ~= "string" or peerName == "" or not C_FriendList then return false end
+    local short = A.ShortName(peerName)
+    if type(C_FriendList.GetFriendInfo) == "function" then
+        local ok, info = A.Quiet("GetFriendInfo", C_FriendList.GetFriendInfo, short)
+        if not (ok and type(info) == "table") then ok, info = A.Quiet("GetFriendInfo", C_FriendList.GetFriendInfo, peerName) end
+        if ok and type(info) == "table"
+            and not A.IsSecret(info.connected) and not A.IsSecret(info.mobile) and not A.IsSecret(info.name)
+            and info.connected == true and not info.mobile then
+            return true
+        end
+    end
+    local cFriends = Y.ScanCharFriends()
+    for i = 1, #cFriends do
+        if cFriends[i] == peerName then return true end
+    end
+    return false
+end
+
+local function isFriendPeer(peerName)
+    if type(peerName) ~= "string" or peerName == "" or isForeign(peerName) then return false end
+    if not A.DB().cfg.friendBridge then return false end
+    local bFriends = Y.ScanBNetFriends()
+    if bFriends[peerName] ~= nil then return true end
+    return isCharFriend(peerName)
+end
+
+local function collectOnlineFriends(maxCount)
+    maxCount = maxCount or 25
+    local out, seen = {}, {}
+    if not A.DB().cfg.friendBridge then return out end
+    if hasBNetSend() then
+        for peerName, gId in pairs(Y.ScanBNetFriends()) do
+            if not seen[peerName] and not isForeign(peerName) then
+                seen[peerName] = true
+                out[#out + 1] = { name = peerName, chan = "BNET", target = gId }
+                if #out >= maxCount then return out end
+            end
+        end
+    end
+    if A.DB().cfg.whisperSync then
+        local cFriends = Y.ScanCharFriends()
+        for i = 1, #cFriends do
+            local fName = cFriends[i]
+            if fName and not seen[fName] and not isForeign(fName) and whisperReachable(fName) then
+                seen[fName] = true
+                out[#out + 1] = { name = fName, chan = "WHISPER", target = fName }
+                if #out >= maxCount then return out end
+            end
+        end
+    end
+    return out
+end
+
+local function markFriendEnvSent(friendName, envId)
+    if not friendName or not envId then return end
+    local rec = state.friendEnvSent[friendName]
+    if not rec then
+        rec = { n = 0, ids = {} }
+        state.friendEnvSent[friendName] = rec
+    end
+    if rec.ids[envId] then return end
+    if rec.n >= 256 then rec.n, rec.ids = 0, {} end
+    rec.ids[envId] = true
+    rec.n = rec.n + 1
+end
+
+local function scopeAllowedIn(scope, chan, sender, author)
+    if scope == "realm" then return true end
+    if scope == "guild" then return chan == "GUILD" and isInGuild() end
+    if scope == "group" then return isGroupChan(chan) end
+    if scope == "friends" then
+        return (chan == "WHISPER" or chan == "BNET")
+            and isFriendPeer(sender)
+            and (author == nil or A.NormalizeAuthor(sender) == A.NormalizeAuthor(author))
+    end
+    return false
+end
+
+local function scopeAllowedOut(scope, chan, targetPeer, author)
+    if scope == "realm" then return true end
+    if scope == "guild" then return chan == "GUILD" and isInGuild() end
+    if scope == "group" then return isGroupChan(chan) end
+    if scope == "friends" then
+        return (chan == "WHISPER" or chan == "BNET")
+            and isFriendPeer(targetPeer)
+            and (author == nil or A.NormalizeAuthor(author) == A.PlayerFullName())
+    end
+    return false
+end
+
+local function makeGuildBeacon()
+    local gDig, gCnt = Store.GuildDigest()
+    return concat({ "G", "B", Wire.HexToWire(gDig), tostring(gCnt) }, "\t")
+end
+
+local function makeGuildSummary(sKind, sIdx, sBits, addressee)
+    state.syncSaltSeq = (state.syncSaltSeq + 1) % 4096
+    local salt = A.EncodeInt((A.Now() % 4096) * 64 + (state.syncSaltSeq % 64))
+    sBits = sBits or (Store.GuildBloomShardBits and Store.GuildBloomShardBits(0)) or 0
+    sIdx = (sIdx or 0) % (2 ^ sBits)
+    local bf = Store.BuildGuildBloom(salt, sIdx, sBits)
+    local gDig = Store.GuildDigest()
+    return concat({ "G", "S", sKind == "A" and "A" or "Q", Wire.HexToWire(gDig),
+        format("%d.%d", sIdx, sBits), Wire.BloomToWire(Crypto.BloomEncode(bf)), addressee or "" }, "\t")
 end
 
 -- A guildmate heard on GUILD in the last 300 s is synced unicast (BNET / WHISPER) in larger guilds so historical
@@ -750,6 +886,7 @@ end
 function Y.BroadcastEnvelope(env, cert, priority, prevDigest)
     priority = priority or Wire.PRI_NORMAL
     noteItemFrom(env.id, "self")
+    local envScope = (Store.EnvScope and Store.EnvScope(env)) or "realm"
     local eLine = Wire.EncodeEnvelope(env)
     local sent = {}
     local meta = {
@@ -766,6 +903,27 @@ function Y.BroadcastEnvelope(env, cert, priority, prevDigest)
         if sent[dest] then return end
         sent[dest] = true
         Wire.Enqueue(eLine, chan, target, priority, env.id, nil, meta)
+    end
+
+    if envScope == "guild" then
+        if isInGuild() and (not Store.IsCurrentGuildEnv or Store.IsCurrentGuildEnv(env)) then
+            pushTo("GUILD", nil)
+        end
+        return
+    elseif envScope == "group" then
+        local grp = activeGroupChannel()
+        if grp and (not Store.IsCurrentGroupEnv or Store.IsCurrentGroupEnv(env)) then
+            pushTo(grp, nil)
+        end
+        return
+    elseif envScope == "friends" then
+        local friends = collectOnlineFriends(25)
+        local fk = (Store.ItemKey and Store.ItemKey(env.id, env.ts)) or env.id
+        for i = 1, #friends do
+            markFriendEnvSent(friends[i].name, fk)
+            pushTo(friends[i].chan, friends[i].target)
+        end
+        return
     end
 
     if isInGuild() then pushTo("GUILD", nil) end
@@ -1051,8 +1209,18 @@ end
 -- frameCap: optional remaining wire-frame budget; returns the number of wire frames queued (0 if skipped).
 -- viaGuild: answer on GUILD (the request came in there).
 local function sendEnvelopeTo(peer, env, peerHasKey, allowOverflow, frameCap, viaGuild, serveTag)
+    local envScope = (Store.EnvScope and Store.EnvScope(env)) or "realm"
+    if envScope == "guild" then
+        if not isInGuild() or (Store.IsCurrentGuildEnv and not Store.IsCurrentGuildEnv(env)) then
+            return 0, false
+        end
+        viaGuild = true
+    end
     local chan, target
     if viaGuild then chan, target = "GUILD", nil else chan, target = Y.PeerChannel(peer) end
+    if not scopeAllowedOut(envScope, chan, peer, env.author) then
+        return 0, false
+    end
     local eLine = Wire.EncodeEnvelope(env)
     local totalFrames = Wire.FrameCount(eLine, chan)
     if frameCap and not allowOverflow and totalFrames > frameCap then
@@ -1235,7 +1403,13 @@ end
 function Y.SyncNow()
     if not ready then return nil, "not_ready" end
     local b = Y.MakeBeacon()
-    if isInGuild() then Wire.Enqueue(b, "GUILD", nil, Wire.PRI_NORMAL, "BEACON") end
+    if isInGuild() then
+        Wire.Enqueue(b, "GUILD", nil, Wire.PRI_NORMAL, "BEACON")
+        if Store.GuildDigest and select(2, Store.GuildDigest()) > 0 then
+            state.lastGuildScopeAnnounceAt = A.MonoTime()
+            Wire.Enqueue(makeGuildBeacon(), "GUILD", nil, Wire.PRI_NORMAL, "GBEACON")
+        end
+    end
     local grp = activeGroupChannel()
     if grp then Wire.Enqueue(b, grp, nil, Wire.PRI_NORMAL, "BEACON") end
     Y.BeaconFriends(3)
@@ -1383,11 +1557,51 @@ local function handlePayload(line, chan, sender, arrivedAt)
         local peer = Y.TouchPeer(sender, kid, chan, digest, peerCount)
         local myDigest, myCount = Store.Digest()
 
+        -- Intra-guild scoped sync trigger: when hearing a guildmate's B on GUILD while we hold guild-scoped items,
+        -- schedule a Trickle-suppressed G\tB on GUILD (once per unseen guildmate or per BEACON_GUILD_SEC cooldown).
+        if chan == "GUILD" and isInGuild() and Store.GuildDigest then
+            local myGDig, myGCnt = Store.GuildDigest()
+            if myGCnt > 0 and state.peerGuildDigest[sender] ~= myGDig then
+                if not state.guildAnnouncedPeers[sender]
+                    or (mNow - (state.lastGuildScopeAnnounceAt or -999)) >= Y.BEACON_GUILD_SEC then
+                    state.guildAnnouncedPeers[sender] = true
+                    local gAt = mNow + 0.35 + random() * 1.2
+                    state.nextGuildScopeBeacon = min(state.nextGuildScopeBeacon or gAt, gAt)
+                end
+            end
+        end
+        if digest == myDigest and (chan == "WHISPER" or chan == "BNET") then
+            Wire.DropServeTo(Y.PeerChannel(sender))
+        end
+        -- Direct-friend catch-up for our OWN "friends"-scoped envelopes (1-hop, never relayed to third parties):
+        if (chan == "WHISPER" or chan == "BNET") and isFriendPeer(sender) and Store.OwnFriendsEnvelopes then
+            local pChan = Y.PeerChannel(sender)
+            if pChan ~= "WHISPER" or A.DB().cfg.whisperSync then
+                local ownFriends = Store.OwnFriendsEnvelopes(Y.SYNC_BATCH_ITEMS)
+                if ownFriends then
+                    local sentRec = state.friendEnvSent[sender]
+                    local fBudget = Y.SYNC_MAX_FRAMES
+                    for i = 1, #ownFriends do
+                        if fBudget <= 0 then break end
+                        local fe = ownFriends[i]
+                        local fk = (Store.ItemKey and Store.ItemKey(fe.id, fe.ts)) or fe.id
+                        if not (sentRec and sentRec.ids and sentRec.ids[fk]) then
+                            local fUsed, capped = sendEnvelopeTo(sender, fe, nil, false, fBudget, false, "FSYNC")
+                            if capped then break end
+                            if fUsed > 0 then
+                                markFriendEnvSent(sender, fk)
+                                fBudget = fBudget - fUsed
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
         if digest == myDigest then
             peer.inSync = true
             state.peerExactDigest[sender] = nil
             if chan == "WHISPER" or chan == "BNET" then
-                Wire.DropServeTo(Y.PeerChannel(sender))
                 noteFriendIdleMatch(sender, myDigest, mNow)
                 -- 2-way discovery ACK: when an unseen friend probes us while both stores match (e.g. empty at login),
                 -- reply once so the prober confirms us as an AzNet bridge instead of backing off as a non-adopter.
@@ -1642,17 +1856,266 @@ local function handlePayload(line, chan, sender, arrivedAt)
         return
     end
 
+    if tag == "G\t" then
+        -- Guild-scoped anti-entropy: strictly GUILD channel only (never accepted or answered off GUILD).
+        if chan ~= "GUILD" or not isInGuild() then return end
+        local gSub = sub(line, 3, 4)
+        if gSub == "B\t" then
+            local dgF, cntS = string.match(line, "^G\tB\t([^\t]+)\t(%d+)")
+            local peerGDig = dgF and Wire.HexFromWire(dgF, 8) or nil
+            local peerGCnt = tonumber(cntS) or 0
+            if not peerGDig then return end
+            state.peerGuildDigest[sender] = peerGDig
+            state.guildAnnouncedPeers[sender] = true
+            local myGDig, myGCnt = Store.GuildDigest()
+            if peerGDig == myGDig then
+                state.nextGuildScopeBeacon = nil
+                if state.slottedGuildSync and state.slottedGuildSync.gDig == peerGDig then
+                    state.slottedGuildSync = nil
+                end
+                return
+            end
+            local gCrowd = max(crowd, crowdSize("GUILD", mNow))
+            if peerGCnt >= myGCnt then
+                local lastG = state.peerGuildSyncAt[sender] or -999
+                if not state.slottedGuildSync and mNow - lastG >= 5.0 then
+                    local prob = min(1.0, 2.2 / max(1, gCrowd))
+                    if random() <= prob then
+                        local sBits = (Store.GuildBloomShardBits and Store.GuildBloomShardBits(0)) or 0
+                        local sIdx = (sBits > 0) and random(0, (2 ^ sBits) - 1) or 0
+                        state.slottedGuildSync = {
+                            target = sender,
+                            gDig = peerGDig,
+                            sIdx = sIdx,
+                            sBits = sBits,
+                            dueAt = mNow + 0.25 + random() * min(3.0, 0.4 + gCrowd * 0.08),
+                        }
+                    end
+                end
+            elseif myGCnt > peerGCnt then
+                local prob = min(1.0, 2.2 / max(1, gCrowd))
+                if random() <= prob then
+                    local gAt = mNow + 0.35 + random() * min(3.0, 0.6 + gCrowd * 0.08)
+                    state.nextGuildScopeBeacon = min(state.nextGuildScopeBeacon or gAt, gAt)
+                end
+            end
+            return
+        elseif gSub == "S\t" then
+            local sKind, dgF, shard, bfF, addr = string.match(line, "^G\tS\t([QA])\t([^\t]+)\t(%d+%.%d+)\t([^\t]+)\t?([^\t]*)")
+            local peerGDig = dgF and Wire.HexFromWire(dgF, 8) or nil
+            local bfEnc = bfF and Wire.BloomFromWire(bfF) or nil
+            if not (sKind and peerGDig and shard and bfEnc) then return end
+            local sIdxS, sBitsS = string.match(shard, "^(%d+)%.(%d+)$")
+            local sIdx, sBits = tonumber(sIdxS), tonumber(sBitsS)
+            if not (sIdx and sBits and sBits >= 0 and sBits <= Store.BLOOM_MAX_BITS and sIdx < (2 ^ sBits)) then return end
+            state.peerGuildDigest[sender] = peerGDig
+            state.guildAnnouncedPeers[sender] = true
+            if addr ~= A.PlayerFullName() then
+                if sKind == "Q" and state.slottedGuildSync and state.slottedGuildSync.target == addr then
+                    state.slottedGuildSync.dueAt = max(state.slottedGuildSync.dueAt, mNow + 3.5)
+                end
+                return
+            end
+            local myGDig = Store.GuildDigest()
+            if peerGDig == myGDig then return end
+            if sKind == "Q" then
+                local rec = state.peerLastGSQAt[sender]
+                if not rec then
+                    local nGSQ, oldestK, oldestAt = 0, nil, nil
+                    for k, v in pairs(state.peerLastGSQAt) do
+                        nGSQ = nGSQ + 1
+                        if not oldestAt or (v.at or 0) < oldestAt then oldestK, oldestAt = k, v.at or 0 end
+                    end
+                    if nGSQ >= 256 and oldestK then state.peerLastGSQAt[oldestK] = nil end
+                    rec = { at = mNow, tokens = 2 }
+                    state.peerLastGSQAt[sender] = rec
+                else
+                    local dt = max(0, mNow - rec.at)
+                    rec.at = mNow
+                    rec.tokens = min(2, rec.tokens + dt / 5.0)
+                end
+                if rec.tokens < 1 then return end
+                rec.tokens = rec.tokens - 1
+            end
+            local bf = Crypto.BloomDecode(bfEnc)
+            if not bf then return end
+            local missing, _, commonGDig = Store.MissingGuildForBloom(bf, Y.SYNC_BATCH_ITEMS, sIdx, sBits)
+            local wantA = (sKind == "Q" and (sBits > 0 or commonGDig ~= peerGDig) and peerGDig ~= "0000000000000000")
+            local budget = wantA and (Y.SYNC_MAX_FRAMES - 1) or Y.SYNC_MAX_FRAMES
+            local used, sentN = 0, 0
+            for i = 1, #missing do
+                if used >= budget then break end
+                local fUsed, capped = sendEnvelopeTo(sender, missing[i], nil, sentN == 0, budget - used, true, "GSYNC")
+                if not capped and fUsed > 0 then
+                    used = used + fUsed
+                    sentN = sentN + 1
+                end
+            end
+            if wantA then
+                local myGBits = (Store.GuildBloomShardBits and Store.GuildBloomShardBits(0)) or 0
+                Wire.Enqueue(makeGuildSummary("A", sIdx % (2 ^ myGBits), myGBits, sender), "GUILD", nil, Wire.PRI_LOW, "GSA_" .. sender)
+            end
+            if sentN > 0 then A.Emit("sync", sender, sentN) end
+            return
+        end
+        return
+    end
+
+    if tag == "X\t" then
+        -- Unstored E0 ephemeral class: direct server-authenticated sender, scope-checked, zero Store/SV/digest/GC cost.
+        local verS, rScope, scCode, seq, rest = string.match(line, "^X\t(%d+)(%u%d)\t([gpfr])\t([%w_%-]+)\t(.+)$")
+        if not verS then return end
+        if rScope ~= A.ScopeTag() then noteForeignBeacon(chan, sender, mNow); return end
+        local ephemScope = (scCode == "g" and "guild") or (scCode == "p" and "group")
+            or (scCode == "f" and "friends") or (scCode == "r" and "realm") or nil
+        if not ephemScope then return end
+        if ephemScope == "guild" then
+            if chan ~= "GUILD" or not isInGuild() then return end
+        elseif ephemScope == "group" then
+            if not isGroupChan(chan) then return end
+        elseif ephemScope == "friends" then
+            if (chan ~= "WHISPER" and chan ~= "BNET") or not isFriendPeer(sender) then return end
+        else
+            if (chan == "WHISPER" or chan == "BNET") and not isFriendPeer(sender) then return end
+            if chan ~= "GUILD" and not isGroupChan(chan) and chan ~= "WHISPER" and chan ~= "BNET" then return end
+        end
+        if Store.IsMuted(sender, nil) then return end
+        local seqKey = sender .. "\t" .. seq
+        local prevSeqAt = state.ephemSeenSeq[seqKey]
+        if prevSeqAt and (mNow - prevSeqAt) <= 60 then return end
+        if not prevSeqAt then
+            if state.ephemSeenSeqCount >= Y.MAX_EPHEMERAL_CACHE then
+                local oldestSK, oldestSAt = nil, nil
+                for k, at in pairs(state.ephemSeenSeq) do
+                    if mNow - at > 60 then
+                        state.ephemSeenSeq[k] = nil
+                        state.ephemSeenSeqCount = max(0, state.ephemSeenSeqCount - 1)
+                    elseif not oldestSAt or at < oldestSAt then
+                        oldestSK, oldestSAt = k, at
+                    end
+                end
+                if state.ephemSeenSeqCount >= Y.MAX_EPHEMERAL_CACHE and oldestSK then
+                    state.ephemSeenSeq[oldestSK] = nil
+                    state.ephemSeenSeqCount = max(0, state.ephemSeenSeqCount - 1)
+                end
+            end
+            state.ephemSeenSeqCount = state.ephemSeenSeqCount + 1
+        end
+        state.ephemSeenSeq[seqKey] = mNow
+        local pos, n, count = 1, #rest, 0
+        while pos <= n and count < 8 do
+            if count > 0 then
+                if sub(rest, pos, pos) ~= "\t" then break end
+                pos = pos + 1
+            end
+            local colon = find(rest, ":", pos, true)
+            if not colon then break end
+            local lenStr = sub(rest, pos, colon - 1)
+            if not find(lenStr, "^%d+$") then break end
+            local eLen = tonumber(lenStr)
+            if not eLen or eLen < 2 or eLen > 245 or colon + eLen > n then break end
+            local entryStr = sub(rest, colon + 1, colon + eLen)
+            pos = colon + eLen + 1
+            count = count + 1
+            local rawApp, rawKey, pPack = string.match(entryStr, "^([^\t]+)\t([^\t]*)\t(.*)$")
+            if rawApp and rawKey ~= nil and pPack ~= nil then
+                local cleanApp = A.SanitizeSlug(rawApp, (A.LIMITS and A.LIMITS.MAX_APP_LEN) or 16)
+                local cleanKey = A.SanitizeSlug(rawKey, 16)
+                if cleanApp ~= "" and cleanApp == rawApp and cleanKey == rawKey then
+                    local cleanPayload = A.SanitizeText(A.UnpackText(pPack), Y.MAX_EPHEMERAL_LEN, true)
+                    if cleanPayload ~= "" then
+                        -- Bounded per-(sender, app) live key cap (<= 8) + per-slot flood guard (in-memory only)
+                        local saKey = sender .. "\t" .. cleanApp
+                        local fullKey = saKey .. "\t" .. cleanKey
+                        local rec = state.ephemIn[fullKey]
+                        local allow = true
+                        if not rec then
+                            -- Prune expired entries before checking caps
+                            if state.ephemInCount > 0 then
+                                for k, v in pairs(state.ephemIn) do
+                                    if v.exp <= mNow then
+                                        state.ephemIn[k] = nil
+                                        state.ephemInCount = max(0, state.ephemInCount - 1)
+                                        local sak = v.senderApp
+                                        if sak and state.ephemInAppKeys[sak] then
+                                            local c = state.ephemInAppKeys[sak] - 1
+                                            state.ephemInAppKeys[sak] = c > 0 and c or nil
+                                        end
+                                    end
+                                end
+                            end
+                            local appKeys = state.ephemInAppKeys[saKey] or 0
+                            if appKeys >= 8 then
+                                allow = false
+                            else
+                                if state.ephemInCount >= Y.MAX_EPHEMERAL_CACHE then
+                                    local oldestK, oldestAt = nil, nil
+                                    for k, v in pairs(state.ephemIn) do
+                                        if not oldestAt or v.at < oldestAt then oldestK, oldestAt = k, v.at end
+                                    end
+                                    if oldestK then
+                                        local oldV = state.ephemIn[oldestK]
+                                        state.ephemIn[oldestK] = nil
+                                        state.ephemInCount = max(0, state.ephemInCount - 1)
+                                        if oldV and oldV.senderApp and state.ephemInAppKeys[oldV.senderApp] then
+                                            local c = state.ephemInAppKeys[oldV.senderApp] - 1
+                                            state.ephemInAppKeys[oldV.senderApp] = c > 0 and c or nil
+                                        end
+                                    end
+                                end
+                                rec = { at = mNow, tokens = 1, exp = mNow + 300, senderApp = saKey }
+                                state.ephemIn[fullKey] = rec
+                                state.ephemInCount = state.ephemInCount + 1
+                                state.ephemInAppKeys[saKey] = appKeys + 1
+                            end
+                        else
+                            local dt = max(0, mNow - rec.at)
+                            rec.at = mNow
+                            rec.exp = mNow + 300
+                            rec.tokens = min(2, rec.tokens + dt * 2.0)
+                            if rec.tokens < 1 then
+                                allow = false
+                            else
+                                rec.tokens = rec.tokens - 1
+                            end
+                        end
+                        if allow then
+                            A.Emit("ephemeral", {
+                                app = cleanApp,
+                                scope = ephemScope,
+                                payload = cleanPayload,
+                                body = cleanPayload,
+                                key = cleanKey,
+                                sender = sender,
+                                author = sender,
+                                shortAuthor = A.ShortName(sender),
+                                chan = chan,
+                                ts = A.Now(),
+                                trust = Store.TRUST_DIRECT,
+                                verified = true,
+                            })
+                        end
+                    end
+                end
+            end
+        end
+        return
+    end
+
     if tag == "W\t" then
         local list, rest = string.match(line, "^W\t([^\t]*)(.*)$")
         if not list or (rest ~= "" and sub(rest, 1, 1) ~= "\t") then return end
         local addr = (rest ~= "") and string.match(rest, "^\t([^\t]*)") or ""
         local viaGuild = (chan == "GUILD")
-        if viaGuild then
-            -- Someone already asked for this cert on GUILD: its answer reaches us too.
-            for id in gmatch(list, "[%w_%-]+") do Wire.CancelEcho("W" .. id, "GUILD") end
+        local viaGroup = isGroupChan(chan)
+        if viaGuild or viaGroup then
+            -- Someone already asked for this item on the shared broadcast channel: its answer reaches us too.
+            for id in gmatch(list, "[%w_%-]+") do Wire.CancelEcho("W" .. id, chan) end
         end
-        if chan ~= "WHISPER" and chan ~= "BNET" and (not viaGuild or addr ~= A.PlayerFullName()) then return end
-        Y.TouchPeer(sender, nil, chan, nil, nil)
+        if chan ~= "WHISPER" and chan ~= "BNET" and ((not viaGuild and not viaGroup) or addr ~= A.PlayerFullName()) then return end
+        if not viaGroup then
+            Y.TouchPeer(sender, nil, chan, nil, nil)
+        end
         local ansViaGuild = viaGuild and guildSyncPreferred(sender, mNow)
         local sent = 0
         for id in gmatch(list, "[%w_%-]+") do
@@ -1660,8 +2123,24 @@ local function handlePayload(line, chan, sender, arrivedAt)
             if sub(id, 1, 2) ~= "K_" then        -- (certs are no longer requested or sent)
                 local env = Store.RawEnvelope(id)
                 if env then
-                    sendEnvelopeTo(sender, env, nil, nil, nil, ansViaGuild)
-                    sent = sent + 1
+                    local envScope = (Store.EnvScope and Store.EnvScope(env)) or "realm"
+                    if envScope == "realm" and not viaGroup then
+                        sendEnvelopeTo(sender, env, nil, nil, nil, ansViaGuild)
+                        sent = sent + 1
+                    elseif envScope == "guild" and viaGuild and isInGuild() and (not Store.IsCurrentGuildEnv or Store.IsCurrentGuildEnv(env)) then
+                        sendEnvelopeTo(sender, env, nil, nil, nil, true)
+                        sent = sent + 1
+                    elseif envScope == "group" and viaGroup and activeGroupChannel() == chan and Store.IsCurrentGroupEnv(env) then
+                        Wire.Enqueue(Wire.EncodeEnvelope(env), chan, nil, Wire.PRI_LOW, env.id, true, {
+                            app = Store.EnvApp and Store.EnvApp(env) or "__unscoped__",
+                            from = (state.itemFrom and state.itemFrom[env.id]) or ((env.author == A.PlayerFullName()) and "self" or sender),
+                            ts = env.ts, sig = env.sig, wire = env.wire, interactive = false,
+                        })
+                        sent = sent + 1
+                    elseif envScope == "friends" and (chan == "WHISPER" or chan == "BNET") and scopeAllowedOut("friends", chan, sender, env.author) then
+                        sendEnvelopeTo(sender, env, nil, nil, nil, false)
+                        sent = sent + 1
+                    end
                 end
             end
         end
@@ -1697,8 +2176,12 @@ local function handlePayload(line, chan, sender, arrivedAt)
     if tag == "E\t" then
         local env = Wire.DecodeEnvelope(line)
         if not env then return end
+        local envScope = (Store.EnvScope and Store.EnvScope(env)) or env.scope or "realm"
+        if not scopeAllowedIn(envScope, chan, sender, env.author) then
+            return
+        end
         noteInboundAt(sender, arrivedAt or mNow, mNow)
-        if chan == "WHISPER" or chan == "BNET" or (chan == "GUILD" and state.peerFollowUp[sender]) then
+        if envScope == "realm" and (chan == "WHISPER" or chan == "BNET" or (chan == "GUILD" and state.peerFollowUp[sender])) then
             state.peerRxSinceSync[sender] = (state.peerRxSinceSync[sender] or 0) + 1
             state.peerRxFramesSinceSync[sender] = (state.peerRxFramesSinceSync[sender] or 0) + Wire.FrameCount(line, chan)
         end
@@ -1731,7 +2214,19 @@ local function handlePayload(line, chan, sender, arrivedAt)
         end
         if ok and type(reason) == "table" then
             local stored = reason
+            local storedScope = (Store.EnvScope and Store.EnvScope(stored)) or "realm"
             noteItemFrom(stored.id, sender)
+            if storedScope ~= "realm" then
+                -- Non-realm scopes ("guild", "group", "friends") NEVER relay to bridges or other channels and never alter realm digests.
+                if stored.kind == "R" and stored.data and stored.data.root and not Store.RawEnvelope(stored.data.root) then
+                    if storedScope == "guild" and chan == "GUILD" then
+                        Y.RequestMissing(sender, { stored.data.root }, true)
+                    elseif storedScope == "group" and isGroupChan(chan) and activeGroupChannel() == chan then
+                        Wire.Enqueue("W\t" .. stored.data.root .. "\t" .. sender, chan, nil, Wire.PRI_NORMAL, "W" .. stored.data.root)
+                    end
+                end
+                return
+            end
             local postDigest, postCount = Store.Digest()
             local pSender = A.RealmDB().peers[sender]
             if pSender and pSender.digest == preDigest and (pSender.lastSeen or 0) >= state.loginWallAt then
@@ -1827,6 +2322,128 @@ end
 -------------------------------------------------------------------------------
 --  Periodic Heartbeat (Trickle Beacons, Slotted Sync Drain, Bootstrap Probes)
 -------------------------------------------------------------------------------
+local EPHEM_SCOPE_CODE = { guild = "g", group = "p", friends = "f", realm = "r" }
+
+local function putEphemLastSent(lsKey, mNow, piggyAt)
+    local rec = state.ephemLastSentAt[lsKey]
+    if rec then
+        rec.at = mNow
+        if piggyAt ~= nil then rec.piggyAt = piggyAt end
+        return rec
+    end
+    if state.ephemLastSentCount >= Y.MAX_EPHEMERAL_CACHE then
+        local oldestK, oldestAt = nil, nil
+        for k, v in pairs(state.ephemLastSentAt) do
+            if not oldestAt or v.at < oldestAt then oldestK, oldestAt = k, v.at end
+        end
+        if oldestK then
+            state.ephemLastSentAt[oldestK] = nil
+            state.ephemLastSentCount = max(0, state.ephemLastSentCount - 1)
+        end
+    end
+    rec = { at = mNow, piggyAt = piggyAt or -999 }
+    state.ephemLastSentAt[lsKey] = rec
+    state.ephemLastSentCount = state.ephemLastSentCount + 1
+    return rec
+end
+
+local function buildEphemeralFrames(scope, entries, isDryRun)
+    local scCode = EPHEM_SCOPE_CODE[scope]
+    if not scCode or #entries == 0 then return {} end
+    local function nextPrefix()
+        local seqStr
+        if isDryRun then
+            seqStr = "___"
+        else
+            state.ephemSeq = (state.ephemSeq + 1) % 262144
+            seqStr = A.EncodeInt(state.ephemSeq)
+        end
+        return "X\t" .. tostring(A.VERSION) .. A.ScopeTag() .. "\t" .. scCode .. "\t" .. seqStr
+    end
+    local frames = {}
+    local prefix = nextPrefix()
+    local curParts = { prefix }
+    local curLen = #prefix
+    local firstApp = entries[1].app
+    local singleDedup = (#entries == 1) and ("E0:" .. scope .. ":" .. entries[1].app .. ":" .. entries[1].key) or nil
+    for i = 1, #entries do
+        local e = entries[i]
+        local part = "\t" .. tostring(#e.entry) .. ":" .. e.entry
+        if #curParts > 1 and (curLen + #part > Wire.MAX_FRAME) then
+            frames[#frames + 1] = { text = concat(curParts), app = firstApp, dedup = nil }
+            prefix = nextPrefix()
+            curParts = { prefix, part }
+            curLen = #prefix + #part
+            firstApp = e.app
+        else
+            curParts[#curParts + 1] = part
+            curLen = curLen + #part
+        end
+    end
+    frames[#frames + 1] = { text = concat(curParts), app = firstApp, dedup = (#frames == 0) and singleDedup or nil }
+    return frames
+end
+
+local function routeEphemeralFrames(scope, frames, isInteractive)
+    if #frames == 0 then return end
+    local pri = isInteractive and Wire.PRI_HIGH or Wire.PRI_LOW
+    local function sendBatch(chan, target)
+        for i = 1, #frames do
+            local f = frames[i]
+            Wire.Enqueue(f.text, chan, target, pri, f.dedup, nil, {
+                app = f.app,
+                from = "self",
+                interactive = isInteractive,
+                replaceInPlace = (f.dedup ~= nil),
+            })
+        end
+    end
+    if scope == "guild" then
+        if isInGuild() then sendBatch("GUILD", nil) end
+    elseif scope == "group" then
+        local grp = activeGroupChannel()
+        if grp then sendBatch(grp, nil) end
+    elseif scope == "friends" then
+        local friends = collectOnlineFriends(25)
+        for i = 1, #friends do sendBatch(friends[i].chan, friends[i].target) end
+    elseif scope == "realm" then
+        if isInGuild() then sendBatch("GUILD", nil) end
+        local grp = activeGroupChannel()
+        if grp then sendBatch(grp, nil) end
+        local active, _, _, kActive = selectBridges(A.MonoTime())
+        local pushCap = isInGuild() and 1 or kActive
+        for i = 1, min(#active, pushCap) do
+            sendBatch(active[i].chan, active[i].target)
+        end
+    end
+end
+
+local function flushPendingEphemeral(mNow)
+    if not ready or A.InLockdown() or state.ephemPendingCount <= 0 then return end
+    mNow = mNow or A.MonoTime()
+    for scope, slotMap in pairs(state.ephemPending) do
+        local list = nil
+        for slotKey, item in pairs(slotMap) do
+            if mNow >= item.dueAt then
+                slotMap[slotKey] = nil
+                state.ephemPendingCount = max(0, state.ephemPendingCount - 1)
+                putEphemLastSent(scope .. "\t" .. item.app, mNow, nil)
+                list = list or {}
+                list[#list + 1] = item
+            end
+        end
+        if next(slotMap) == nil then state.ephemPending[scope] = nil end
+        if list then
+            sort(list, function(a, b)
+                if a.app ~= b.app then return a.app < b.app end
+                return a.key < b.key
+            end)
+            local frames = buildEphemeralFrames(scope, list, false)
+            routeEphemeralFrames(scope, frames, false)
+        end
+    end
+end
+
 local function flushPendingVotes(mNow)
     if not ready or A.InLockdown() then return end
     mNow = mNow or A.MonoTime()
@@ -1844,6 +2461,7 @@ function Y.Tick(mNow)
     mNow = mNow or A.MonoTime()
     Wire.PruneReassembly(mNow)
     flushPendingVotes(mNow)
+    flushPendingEphemeral(mNow)
 
     if not state.nextGuildBeacon then state.nextGuildBeacon = mNow + jitter(4.0, 18.0) end
     if not state.nextGroupBeacon then state.nextGroupBeacon = mNow + jitter(5.0, 15.0) end
@@ -1953,6 +2571,16 @@ function Y.Tick(mNow)
         end
     end
 
+    if isInGuild() and state.slottedGuildSync and mNow >= state.slottedGuildSync.dueAt then
+        local gs = state.slottedGuildSync
+        state.slottedGuildSync = nil
+        local myGDig = Store.GuildDigest and Store.GuildDigest() or nil
+        if myGDig and myGDig ~= gs.gDig and (mNow - (state.peerGuildSyncAt[gs.target] or -999)) >= 5.0 then
+            state.peerGuildSyncAt[gs.target] = mNow
+            Wire.Enqueue(makeGuildSummary("Q", gs.sIdx, gs.sBits, gs.target), "GUILD", nil, Wire.PRI_LOW, "GSQ_" .. gs.target)
+        end
+    end
+
     if isInGuild() and mNow >= state.nextGuildBeacon then
         local gCrowd = crowdSize("GUILD", mNow)
         local curInt = state.guildBeaconInt or Y.BEACON_GUILD_SEC
@@ -1963,6 +2591,17 @@ function Y.Tick(mNow)
         end
         state.nextGuildBeacon = mNow + jitter(curInt, min(240, gCrowd * 2.5))
         Wire.Enqueue(Y.MakeBeacon(), "GUILD", nil, Wire.PRI_LOW, "BEACON")
+        if Store.GuildDigest and select(2, Store.GuildDigest()) > 0 then
+            state.nextGuildScopeBeacon = nil
+            state.lastGuildScopeAnnounceAt = mNow
+            Wire.Enqueue(makeGuildBeacon(), "GUILD", nil, Wire.PRI_LOW, "GBEACON")
+        end
+    elseif isInGuild() and state.nextGuildScopeBeacon and mNow >= state.nextGuildScopeBeacon then
+        state.nextGuildScopeBeacon = nil
+        if Store.GuildDigest and select(2, Store.GuildDigest()) > 0 then
+            state.lastGuildScopeAnnounceAt = mNow
+            Wire.Enqueue(makeGuildBeacon(), "GUILD", nil, Wire.PRI_LOW, "GBEACON")
+        end
     end
 
     local grp = activeGroupChannel()
@@ -2160,11 +2799,11 @@ function A.RegisterApp(opts)
         return A.PublishReply(clone)
     end
 
-    function handle.Vote(targetId, val)
-        return A.Vote(targetId, val)
+    function handle.Vote(targetId, val, vOpts)
+        return A.Vote(targetId, val, vOpts)
     end
 
-    function handle.Delete(targetId)
+    function handle.Delete(targetId, dOpts)
         if not ready then return nil, "not_ready" end
         if not A.IsSecret(targetId) and type(targetId) == "string" and targetId ~= "" then
             local target = Store.RawEnvelope(targetId)
@@ -2172,7 +2811,7 @@ function A.RegisterApp(opts)
                 return nil, "invalid_app"
             end
         end
-        return A.Delete(targetId)
+        return A.Delete(targetId, dOpts)
     end
 
     function handle.QueryPosts(qOpts)
@@ -2245,6 +2884,29 @@ function A.RegisterApp(opts)
         return A.OnReady(fn)
     end
 
+    function handle.SendEphemeral(scope, payload, eOpts)
+        if not ready then return nil, "not_ready" end
+        if not A.IsSecret(scope) and type(scope) == "table" then
+            if scope.app ~= nil and (A.IsSecret(scope.app) or scope.app ~= id) then
+                return nil, "invalid_app"
+            end
+            local clone = cloneShallow(scope)
+            clone.app = id
+            return A.SendEphemeral(clone)
+        end
+        return A.SendEphemeral(id, scope, payload, eOpts)
+    end
+
+    function handle.OnEphemeral(fn, onOpts)
+        return handle.On("ephemeral", fn, onOpts)
+    end
+
+    if type(opts.onEphemeral) == "function" then
+        handle.On("ephemeral", opts.onEphemeral)
+    elseif type(opts.ON_EPHEMERAL) == "function" then
+        handle.On("ephemeral", opts.ON_EPHEMERAL)
+    end
+
     return handle
 end
 
@@ -2286,12 +2948,15 @@ local function validateTargetId(targetId)
     return targetId
 end
 
-function A.Vote(targetId, val)
+function A.Vote(targetId, val, opts)
     if not ready then return nil, "not_ready" end
+    if opts ~= nil and (A.IsSecret(opts) or type(opts) ~= "table") then
+        return nil, "options table required"
+    end
     local validTarget, targetErr = validateTargetId(targetId)
     if not validTarget then return nil, targetErr end
     local prevDigest = Store.Digest()
-    local env, err = Store.CreateSigned("V", { target = validTarget, val = val })
+    local env, err = Store.CreateSigned("V", { target = validTarget, val = val, scope = opts and opts.scope or nil })
     if not env then return nil, err end
     local slotId = env.id
     local mNow = A.MonoTime()
@@ -2321,8 +2986,11 @@ function A.Vote(targetId, val)
     return Store.GetScore(validTarget)
 end
 
-function A.Delete(targetId)
+function A.Delete(targetId, opts)
     if not ready then return nil, "not_ready" end
+    if opts ~= nil and (A.IsSecret(opts) or type(opts) ~= "table") then
+        return nil, "options table required"
+    end
     local validTarget, targetErr = validateTargetId(targetId)
     if not validTarget then return nil, targetErr end
     local target = Store.RawEnvelope(validTarget)
@@ -2331,11 +2999,135 @@ function A.Delete(targetId)
         return nil, "only the author can delete this post"
     end
     local prevDigest = Store.Digest()
-    local env, err = Store.CreateSigned("D", { target = validTarget })
+    local env, err = Store.CreateSigned("D", { target = validTarget, scope = opts and opts.scope or nil })
     if not env then return nil, err end
     Y.BroadcastEnvelope(env, Store.MyCert(), Wire.PRI_HIGH, prevDigest)
     Wire.Flush()
     return true
+end
+
+function A.SendEphemeral(app, scope, payload, opts)
+    if not ready then return nil, "not_ready" end
+    if not A.IsSecret(app) and type(app) == "table" then
+        local t = app
+        opts = t
+        app = t.app
+        scope = t.scope
+        payload = t.payload ~= nil and t.payload or t.body
+    end
+    local validApp, appErr = validateApp(app)
+    if not validApp then return nil, appErr end
+    local validScope, scErr = A.ValidateScope(scope, nil)
+    if not validScope then return nil, scErr end
+    if opts ~= nil and (A.IsSecret(opts) or type(opts) ~= "table") then
+        return nil, "options table required"
+    end
+    local key = ""
+    if opts and opts.key ~= nil then
+        if A.IsSecret(opts.key) or type(opts.key) ~= "string" then
+            return nil, "invalid_key"
+        end
+        key = A.SanitizeSlug(opts.key, 16)
+        if key ~= opts.key then return nil, "invalid_key" end
+    end
+    if A.IsSecret(payload) or type(payload) ~= "string" or payload == "" then
+        return nil, "invalid_payload"
+    end
+    if #payload > Y.MAX_EPHEMERAL_LEN * 2 then
+        return nil, "content too long or empty"
+    end
+    local clean = A.SanitizeText(payload, Y.MAX_EPHEMERAL_LEN, true)
+    if clean == "" then
+        return nil, "content too long or empty"
+    end
+    local packed = A.PackText(clean)
+    local entryStr = validApp .. "\t" .. key .. "\t" .. packed
+    local testFrames = buildEphemeralFrames(validScope, { { app = validApp, key = key, entry = entryStr } }, true)
+    if #testFrames == 0 or #testFrames[1].text > Wire.MAX_FRAME then
+        return nil, "content too long or empty"
+    end
+    if not A.IsEnabled() then return nil, "disabled" end
+
+    local mNow = A.MonoTime()
+    local slotKey = validApp .. "\t" .. key
+    local appRateKey = validScope .. "\t" .. validApp
+    local lastRec = state.ephemLastSentAt[appRateKey]
+    local lastAt = lastRec and lastRec.at or nil
+    if not A.InLockdown() and (not lastAt or (mNow - lastAt) >= Y.EPHEMERAL_COALESCE_SEC) then
+        local list = { { app = validApp, key = key, entry = entryStr } }
+        local slotMap = state.ephemPending[validScope]
+        if slotMap then
+            if slotMap[slotKey] then
+                slotMap[slotKey] = nil
+                state.ephemPendingCount = max(0, state.ephemPendingCount - 1)
+            end
+            for sk, pItem in pairs(slotMap) do
+                local pRateKey = validScope .. "\t" .. pItem.app
+                local pRec = state.ephemLastSentAt[pRateKey]
+                if mNow >= pItem.dueAt or not pRec or (mNow - (pRec.piggyAt or -999)) >= 0.5 then
+                    slotMap[sk] = nil
+                    state.ephemPendingCount = max(0, state.ephemPendingCount - 1)
+                    putEphemLastSent(pRateKey, mNow, mNow)
+                    list[#list + 1] = pItem
+                end
+            end
+            if next(slotMap) == nil then state.ephemPending[validScope] = nil end
+        end
+        putEphemLastSent(appRateKey, mNow, -999)
+        local frames = buildEphemeralFrames(validScope, list, false)
+        routeEphemeralFrames(validScope, frames, true)
+        Wire.Flush()
+    else
+        local slotMap = state.ephemPending[validScope]
+        if not slotMap then
+            slotMap = {}
+            state.ephemPending[validScope] = slotMap
+        end
+        local existing = slotMap[slotKey]
+        if existing then
+            existing.entry = entryStr
+        else
+            local appKeys, oldestAppSk, oldestAppDue = 0, nil, nil
+            for sk, it in pairs(slotMap) do
+                if it.app == validApp then
+                    appKeys = appKeys + 1
+                    if not oldestAppDue or it.dueAt < oldestAppDue then
+                        oldestAppSk, oldestAppDue = sk, it.dueAt
+                    end
+                end
+            end
+            if appKeys >= 8 and oldestAppSk then
+                slotMap[oldestAppSk] = nil
+                state.ephemPendingCount = max(0, state.ephemPendingCount - 1)
+            elseif state.ephemPendingCount >= Y.MAX_EPHEMERAL_PENDING then
+                local oldestSc, oldestSk, oldestDue = nil, nil, nil
+                for sc, mp in pairs(state.ephemPending) do
+                    for sk, it in pairs(mp) do
+                        if not oldestDue or it.dueAt < oldestDue then
+                            oldestSc, oldestSk, oldestDue = sc, sk, it.dueAt
+                        end
+                    end
+                end
+                if oldestSc and oldestSk and state.ephemPending[oldestSc] then
+                    state.ephemPending[oldestSc][oldestSk] = nil
+                    state.ephemPendingCount = max(0, state.ephemPendingCount - 1)
+                    if next(state.ephemPending[oldestSc]) == nil then state.ephemPending[oldestSc] = nil end
+                end
+            end
+            slotMap[slotKey] = {
+                app = validApp,
+                key = key,
+                entry = entryStr,
+                dueAt = (lastAt or mNow) + Y.EPHEMERAL_COALESCE_SEC,
+            }
+            state.ephemPendingCount = state.ephemPendingCount + 1
+        end
+    end
+    return true
+end
+
+function A.OnEphemeral(fn, opts)
+    return A.On("ephemeral", fn, opts)
 end
 
 A.QueryPosts = Store.QueryPosts
@@ -2374,7 +3166,8 @@ function A.Stats()
             suppressedEcho = (Wire.stats and Wire.stats.suppressedEcho) or 0,
         }
     end
-    local digest, envCount = Store.Digest()
+    local digest = Store.Digest()
+    local envCount = (Store.EnvCount and Store.EnvCount()) or select(2, Store.Digest())
     local peers = Y.Peers()
     local online = 0
     for i = 1, #peers do if peers[i].online then online = online + 1 end end
@@ -2458,7 +3251,9 @@ if driver then
         if flushAcc >= 0.10 then
             flushAcc = 0
             if not A.InLockdown() then A.DrainEvents() end
-            flushPendingVotes(A.MonoTime())
+            local mNowFlush = A.MonoTime()
+            flushPendingVotes(mNowFlush)
+            flushPendingEphemeral(mNowFlush)
             Wire.Flush()
         end
         tickAcc = tickAcc + dt
@@ -2473,6 +3268,7 @@ if driver then
     pcall(driver.RegisterEvent, driver, "BN_FRIEND_ACCOUNT_ONLINE")
     pcall(driver.RegisterEvent, driver, "FRIENDLIST_UPDATE")
     pcall(driver.RegisterEvent, driver, "GROUP_ROSTER_UPDATE")
+    pcall(driver.RegisterEvent, driver, "PLAYER_GUILD_UPDATE")
     pcall(driver.RegisterEvent, driver, "PLAYER_REGEN_ENABLED")
     pcall(driver.RegisterEvent, driver, "ENCOUNTER_END")
     driver:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
@@ -2526,6 +3322,29 @@ if driver then
             state.itemFrom = {}
             state.itemFromRing = {}
             state.itemFromRingPos = 0
+            state.ephemPending = {}
+            state.ephemPendingCount = 0
+            state.ephemLastSentAt = {}
+            state.ephemLastSentCount = 0
+            state.ephemSeq = 0
+            state.ephemSeenSeq = {}
+            state.ephemSeenSeqCount = 0
+            state.ephemIn = {}
+            state.ephemInCount = 0
+            state.ephemInAppKeys = {}
+            state.peerGuildDigest = {}
+            state.peerGuildSyncAt = {}
+            state.peerLastGSQAt = {}
+            state.slottedGuildSync = nil
+            state.nextGuildScopeBeacon = nil
+            state.lastGuildScopeAnnounceAt = -999
+            state.guildAnnouncedPeers = {}
+            state.friendEnvSent = {}
+            stateBNet.byPeer = {}
+            stateBNet.byId = {}
+            local initGrp = activeGroupChannel()
+            state.hadGroup = initGrp ~= nil
+            state.lastGroupChan = initGrp
             state.nextGuildBeacon = mNow + jitter(4.0, 16.0)
             state.nextFriendsBeacon = mNow + jitter(3.0, 10.0)
             state.nextGroupBeacon = nil
@@ -2559,7 +3378,22 @@ if driver then
         elseif event == "BN_FRIEND_ACCOUNT_ONLINE" or event == "FRIENDLIST_UPDATE" then
             state.nextFriendsBeacon = min(state.nextFriendsBeacon or 9e9, A.MonoTime() + jitter(2.0, 4.0))
         elseif event == "GROUP_ROSTER_UPDATE" then
+            local curGrp = activeGroupChannel()
+            if (curGrp == nil and state.lastGroupChan ~= nil)
+                or (state.lastGroupChan ~= nil and curGrp ~= nil
+                    and (state.lastGroupChan == "INSTANCE_CHAT") ~= (curGrp == "INSTANCE_CHAT")) then
+                if Store.BumpGroupEpoch then Store.BumpGroupEpoch() end
+            end
+            state.lastGroupChan = curGrp
+            state.hadGroup = curGrp ~= nil
             state.nextGroupBeacon = min(state.nextGroupBeacon or 9e9, A.MonoTime() + jitter(3.0, 6.0))
+        elseif event == "PLAYER_GUILD_UPDATE" then
+            if Store.OnGuildChanged then Store.OnGuildChanged() end
+            state.peerGuildDigest = {}
+            state.peerGuildSyncAt = {}
+            state.slottedGuildSync = nil
+            state.nextGuildScopeBeacon = nil
+            state.guildAnnouncedPeers = {}
         elseif event == "PLAYER_REGEN_ENABLED" or event == "ENCOUNTER_END" then
             if not A.InLockdown() then
                 wasInLockdown = false
