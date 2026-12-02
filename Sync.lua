@@ -2384,7 +2384,8 @@ local function finishRealmSummaryServe(sender, sKind, sIdx, sBits, shardTag, raw
     end
     local okSlot, retrySlotWait = true, nil
     if wantReplyA and state.catchUpUntil then
-        okSlot, _, _, retrySlotWait = acquireServingSlot(sender, mNow, myDigest, true)
+        local ok, _, _, wait = acquireServingSlot(sender, mNow, myDigest, true)
+        okSlot, retrySlotWait = ok, wait
     end
     local needReplyA = wantReplyA and okSlot
     local frameBudget = needReplyA and (Y.SYNC_MAX_FRAMES - 1) or Y.SYNC_MAX_FRAMES
@@ -4718,7 +4719,7 @@ end
 --  Frame Driver & Slash Commands
 -------------------------------------------------------------------------------
 _G["SLASH_AZNET1"] = "/aznet"
-SlashCmdList = SlashCmdList or {}
+if not SlashCmdList then SlashCmdList = {} end
 SlashCmdList.AZNET = function(msg)
     msg = string.lower(string.gsub(msg or "", "^%s*(.-)%s*$", "%1"))
     if (msg == "sync" or msg == "gc" or msg == "off" or msg == "on" or msg == "probe") and not ready then
