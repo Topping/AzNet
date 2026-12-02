@@ -1,4 +1,0 @@
-team perSHA=0.4600ms #msg=39 build180=75.0ms bitcalls/sha=-
-fast perSHA=0.3067ms #msg=39 build180=55.0ms bitcalls/sha=-
-nobit perSHA=0.6667ms #msg=39 build180=117.0ms bitcalls/sha=-
-count perSHA=0.3800ms #msg=39 build180=70.0ms bitcalls/sha=2784.0

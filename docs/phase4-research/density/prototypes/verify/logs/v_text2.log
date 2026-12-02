@@ -1,4 +1,0 @@
-rnd2-255 in=1020 out=1983 ratio=1.944 dec=1.15ms enc=0.95ms
-rarest(2,f=1) in=1020 out=2679 ratio=2.626 dec=1.40ms enc=1.15ms
-rndHigh in=1020 out=2057 ratio=2.017 dec=1.05ms enc=0.85ms
-aaaa in=1020 out=1331 ratio=1.305 dec=0.80ms enc=0.65ms

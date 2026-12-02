@@ -1,5 +1,0 @@
-o0 n=255 missing(2..255)=0 maxTot=65536 (B3=16581375)
-tests=562 fails=0 nulOutputs=0 worstRatio=6.000 (emptyTitle) worstDecodeMs=2.00
-encode with 0x01: nil / byte not codable
-garbage decode: 3000 inputs, luaErrors=0 nil=1833 maxMs=1.00 maxOutBytes=670
-amplification: best 106 output bytes from 8 input bytes

@@ -1,4 +1,5 @@
 .release/
+.archive/
 *.bak
 *.orig
 *.swp
@@ -10,8 +11,7 @@ test/sim_results*.json
 # Generated simulator output: commit the .md summaries, not the raw data (regenerate it, see the READMEs)
 test/baselines/*.json
 test/sim/results/*.json
-!test/sim/results/step0/*.json
-!test/sim/results/step1/*.json
+test/sim/results/**/*.json
 tools/viz/demo/*.trace.js
 tools/viz/demo/*.trace.json
 test/gate-out/

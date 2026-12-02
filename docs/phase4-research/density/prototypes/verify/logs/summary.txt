@@ -1,7 +1,0 @@
-v_digest: exit=0 wallMs=1218
-v_digest_check: exit=0 wallMs=122
-v_env: exit=0 wallMs=570
-v_gcs: exit=0 wallMs=6388
-v_text: exit=0 wallMs=1532
-v_text2: exit=0 wallMs=231
-sha_time: exit=0 wallMs=986

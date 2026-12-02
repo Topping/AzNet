@@ -642,7 +642,7 @@ test('Slice 4: GCS (P=6..15, n<=255, 2^53-safe Mix) bounds, unary cap, & false-p
 
 test('Slice 4: Wagner zero_set16 collision resistance, D1 (scope,app) partitions, & dual-stack v1/v2 GUILD safety', () => {
   const zero16 = JSON.parse(fs.readFileSync(
-    path.join(__dirname, '..', 'docs', 'phase4-research', 'density', 'prototypes', 'verify', 'zero_set16.json'), 'utf8'
+    path.join(__dirname, 'fixtures', 'zero_set16.json'), 'utf8'
   ));
   const world = createWorld();
   const alice = world.addPlayer('Alice', { faction: 'Alliance', guild: 'Silver', zone: 'Stormwind' });
