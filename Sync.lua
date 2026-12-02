@@ -3165,6 +3165,7 @@ function A.Vote(targetId, val, opts)
         scope = opts and opts.scope or nil,
         app = optApp,
         _appHint = opts and opts._appHint or nil,
+        signApp = opts and opts.signApp == true or nil,
     })
     if not env then return nil, err end
     local slotId = env.id
@@ -3219,6 +3220,7 @@ function A.Delete(targetId, opts)
         scope = opts and opts.scope or nil,
         app = optApp,
         _appHint = opts and opts._appHint or nil,
+        signApp = opts and opts.signApp == true or nil,
     })
     if not env then return nil, err end
     Y.BroadcastEnvelope(env, Store.MyCert(), Wire.PRI_HIGH, prevDigest)

@@ -737,6 +737,11 @@ function S.BuildBodyWire(kind, data)
         if val == 0 then val = 0 end
         local base = target .. "\t" .. tostring(val)
         if scope ~= "realm" then base = base .. "\ts=" .. scope end
+        if data.signApp and data.app ~= nil then
+            local app, appErr = validateApp(data.app)
+            if not app then return nil, appErr end
+            base = base .. "\ta=" .. app
+        end
         return base
     elseif kind == "D" then
         local target = data.target
@@ -747,6 +752,11 @@ function S.BuildBodyWire(kind, data)
         if not scope then return nil, scErr end
         local base = target
         if scope ~= "realm" then base = base .. "\ts=" .. scope end
+        if data.signApp and data.app ~= nil then
+            local app, appErr = validateApp(data.app)
+            if not app then return nil, appErr end
+            base = base .. "\ta=" .. app
+        end
         return base
     end
     return nil, "unknown kind"
@@ -1747,7 +1757,7 @@ function S.IngestEnvelope(env, directSender)
         else
             S.stats.duplicate = S.stats.duplicate + 1
             if kind == "V" and ts < existing.ts then
-                local maxVoteTabs = (wScope ~= "realm") and 2 or 1
+                local maxVoteTabs = 1 + ((wScope ~= "realm") and 1 or 0) + (find(wire, "\ta=", 1, true) and 1 or 0)
                 local tabs = 0
                 for _ in gmatch(wire, "\t") do tabs = tabs + 1 end
                 if tabs <= maxVoteTabs then rejectRemember(rejKey, nil, wScope) end
@@ -1792,6 +1802,7 @@ function S.IngestEnvelope(env, directSender)
         --  and never negative-cache items carrying C1 trailing extension fields)
         local baseTabs = (kind == "P" and 4) or (kind == "R" and 3) or (kind == "V" and 1) or 0
         if wScope ~= "realm" then baseTabs = baseTabs + 1 end
+        if (kind == "V" or kind == "D") and find(wire, "\ta=", 1, true) then baseTabs = baseTabs + 1 end
         local tabs = 0
         for _ in gmatch(wire, "\t") do tabs = tabs + 1 end
         if kind ~= "V" and tabs <= baseTabs then rejectRemember(rejKey, nil, wScope) end
@@ -2089,6 +2100,14 @@ function S.CreateSigned(kind, data)
             if declApp and knownApp and declApp ~= knownApp then return nil, "invalid_app" end
             local hintApp = (not A.IsSecret(data._appHint) and type(data._appHint) == "string") and validateApp(data._appHint) or nil
             effApp = knownApp or declApp or hintApp or nil
+        end
+        if (kind == "V" or kind == "D") and data.signApp == true and effApp ~= nil then
+            if useData == data then
+                useData = {}
+                for k, v in pairs(data) do useData[k] = v end
+            end
+            useData.signApp = true
+            useData.app = effApp
         end
     end
     local wire, wireErr = S.BuildBodyWire(kind, useData)

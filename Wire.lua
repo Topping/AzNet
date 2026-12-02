@@ -216,8 +216,25 @@ function W.EncodeEnvelope(e)
     return concat({ "E", kindF, e.author, W.B64ToWire(pub or ""), A.EncodeInt(e.ts), e.pow or "A", W.B64ToWire(e.sig), e.wire }, "\t")
 end
 
+local v2 = {
+    curEnv = nil,
+    curLine = nil,
+    peerFeat = {},
+    peerFeatCount = 0,
+    chanFeat = {},
+    linkResolver = nil,
+    msgSeq = 0,
+    tcache = {},
+    tcacheN = 0,
+}
+
 function W.DecodeEnvelope(line)
     if type(line) ~= "string" then return nil end
+    if v2.curEnv and v2.curLine == line then
+        local cached = v2.curEnv
+        v2.curEnv, v2.curLine = nil, nil
+        return cached
+    end
     local kind, scTag, author, pubF, ts64, pow, sigF, wire =
         string.match(line, "^E\t([PRVD])(:?[a-z]?)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t(.*)$")
     local envScope = "realm"
@@ -234,6 +251,1373 @@ function W.DecodeEnvelope(line)
     local kid = pub and keyIdOf(pub)
     if not (kind and author and kid and ts and pow and sig and wire) then return nil end
     return { kind = kind, scope = envScope, author = author, kid = kid, pub = pub, ts = ts, pow = pow, sig = sig, wire = wire }
+end
+
+-------------------------------------------------------------------------------
+--  Wire-v2 Mask Framing, Self-Delimiting Bundles, CHUNK+ & v2T Envelopes
+-------------------------------------------------------------------------------
+do
+    local POW2 = {}
+    for i = 0, 53 do POW2[i] = 2 ^ i end
+    v2.POW2 = POW2
+
+    local XOR8
+    if type(bit) == "table" and type(bit.bxor) == "function" then
+        local _bxor = bit.bxor
+        XOR8 = function(a, b) return _bxor(a, b) % 256 end
+    else
+        XOR8 = function(a, b)
+            local r, p = 0, 1
+            for _ = 1, 8 do
+                local x, y = a % 2, b % 2
+                if x ~= y then r = r + p end
+                a, b, p = (a - x) / 2, (b - y) / 2, p * 2
+            end
+            return r
+        end
+    end
+    local XMAP = {}
+    local function xmap(k)
+        local m = XMAP[k]
+        if m then return m end
+        m = {}
+        for b = 0, 255 do m[char(b)] = char(XOR8(b, k)) end
+        XMAP[k] = m
+        return m
+    end
+
+    W.MAX_RAW = 249            -- 1-byte mask form: k || (raw XOR k), k in 0x80..0xFF
+    W.MAX_RAW_ESC = 248        -- 2-byte escape form: 0x02 || k2 || (raw XOR k2), raw <= 248 B => frame <= 250 B
+    W.FRAME_ESC = 2            -- 0x01 and 0x03..0x08 reserved for future frame formats; 0x09..0x7F = v1
+    W.V2_SLICE = 246           -- 3 B CHUNK header + 246 B slice = 249 B raw (+ 1 B mask = 250 B)
+    W.REASSEMBLY_TTL = 45      -- 45 s chunk reassembly TTL
+    W.MAX_ENTRIES = 128
+    W.TEXT_CAP = (A.LIMITS and A.LIMITS.MAX_BODY_WIRE_INGEST) or 1400
+    W.TITLE_CAP = 400
+    W.TAGS_CAP = 140
+    W.TEXT_RATIO = 8
+    W.MAX_NAME_SYMS = 97
+    W.TS_FUTURE, W.TS_MARGIN, W.TS10_BACK, W.TS10_FWD = 2048, 900, 600, 60
+    W.APPS = { "scrolls", "lfg", "market", "guildcal", "presence" }
+    W.BOARDS = { "trade", "lfg", "guild", "help", "rp", "news", "events", "pvp", "raid", "dungeon" }
+    W.RULESETS = { "N", "P", "R", "Q", "H" }
+    W.X = { EXT = 0, CHUNK = 1, LEGACY = 2, HOP = 3, CHUNKP = 4, BEACON = 5, SUMMARY = 6, PULL = 7, GREASE = 31 }
+    W.FEAT = { LEGACY = 1, V2 = 2, V3SIG = 4, GCS = 8 }
+    W.FEAT_LEGACY = 1
+    W.FEAT_V2 = 2
+    W.FEAT_GCS = 8
+    W.FEAT_AZTEXT = false
+    W.FORCE_V2 = false
+    W.TextModels = {}
+
+    local APPIDX, BOARDIDX, RULEIDX = {}, {}, {}
+    for i, val in ipairs(W.APPS) do APPIDX[val] = i end
+    for i, val in ipairs(W.BOARDS) do BOARDIDX[val] = i end
+    for i, val in ipairs(W.RULESETS) do RULEIDX[val] = i - 1 end
+    local SCOPE_CODE = { realm = 0, guild = 1, group = 2, friends = 3 }
+    local CODE_SCOPE = { [0] = "realm", [1] = "guild", [2] = "group", [3] = "friends" }
+    local EPHEM_CODE_SCOPE = { g = 1, p = 2, f = 3, r = 0 }
+    local EPHEM_SCOPE_CHAR = { [0] = "r", [1] = "g", [2] = "p", [3] = "f" }
+
+    function W.Mask(raw)
+        if type(raw) ~= "string" then return nil, "type" end
+        local n = #raw
+        local maxRaw = min(W.MAX_RAW, (W.MAX_FRAME or 250) - 1)
+        local maxEsc = min(W.MAX_RAW_ESC, (W.MAX_FRAME or 250) - 2)
+        if n == 0 or n > maxRaw then return nil, "size" end
+        for k = 255, 128, -1 do
+            if not find(raw, char(k), 1, true) then return char(k) .. (gsub(raw, ".", xmap(k))) end
+        end
+        if n > maxEsc then return nil, "nomask" end
+        for k = 255, 1, -1 do
+            if not find(raw, char(k), 1, true) then return char(W.FRAME_ESC) .. char(k) .. (gsub(raw, ".", xmap(k))) end
+        end
+        return nil, "nomask"
+    end
+
+    function W.Unmask(frame)
+        if type(frame) ~= "string" or #frame == 0 then return nil, "empty" end
+        local k = byte(frame, 1)
+        if k == 0 or find(frame, NUL, 1, true) then return nil, "nul" end
+        if k >= 128 then
+            if #frame < 2 or #frame > (W.MAX_FRAME or 250) then return nil, "empty" end
+            return (gsub(sub(frame, 2), ".", xmap(k)))
+        end
+        if k == W.FRAME_ESC then
+            local k2 = byte(frame, 2)
+            if not k2 or k2 == 0 or #frame < 3 or #frame > (W.MAX_FRAME or 250) then return nil, "esc" end
+            return (gsub(sub(frame, 3), ".", xmap(k2)))
+        end
+        if k >= 1 and k <= 8 then return nil, "reserved" end
+        return nil, "v1"
+    end
+
+    -- Feature negotiation & link capability helpers (safe v1 default until negotiated)
+    function W.FeatTable(id)
+        if type(id) ~= "number" or id < 4 or id > 15 or id % 1 ~= 0 then return 0 end
+        return POW2[id]
+    end
+    function W.HasFeat(word, bitv)
+        if type(word) ~= "number" or type(bitv) ~= "number" or bitv <= 0 then return false end
+        return floor(word / bitv) % 2 == 1
+    end
+    function W.LocalFeatures()
+        local w = W.FEAT_LEGACY + W.FEAT_V2
+        if W.FEAT_AZTEXT then
+            for t = 4, 15 do
+                if W.TextModels[t] ~= nil then w = w + POW2[t] end
+            end
+        end
+        return w
+    end
+    function W.Choose(peerFeat, myFeat)
+        local pf = type(peerFeat) == "number" and peerFeat or W.FEAT_LEGACY
+        local mf = type(myFeat) == "number" and myFeat or W.LocalFeatures()
+        local function both(b) return W.HasFeat(pf, b) and W.HasFeat(mf, b) end
+        local r = { v2 = both(W.FEAT.V2), v3 = false, gcs = both(W.FEAT.GCS), bigbn = false, text = nil }
+        if r.v2 and W.FEAT_AZTEXT then
+            for t = 15, 4, -1 do
+                if both(POW2[t]) then r.text = t; break end
+            end
+        end
+        if not r.v2 then r.gcs, r.text = false, nil end
+        return r
+    end
+    function W.FeatOfAudience(feats)
+        if type(feats) ~= "table" or #feats == 0 then return W.FEAT_LEGACY end
+        local w = 65535
+        for _, f in ipairs(feats) do
+            local x = 0
+            for b = 0, 15 do
+                if W.HasFeat(f, POW2[b]) and W.HasFeat(w, POW2[b]) then x = x + POW2[b] end
+            end
+            w = x
+        end
+        return w
+    end
+    function W.SetPeerFeatures(peerOrTarget, featWord)
+        if A.IsSecret(peerOrTarget) or peerOrTarget == nil or peerOrTarget == "" then return false end
+        local key = type(peerOrTarget) == "string" and (A.NormalizeAuthor(peerOrTarget) or peerOrTarget) or peerOrTarget
+        if featWord == nil or featWord == false or featWord == W.FEAT_LEGACY then
+            if v2.peerFeat[key] ~= nil then
+                v2.peerFeat[key] = nil
+                v2.peerFeatCount = max(0, v2.peerFeatCount - 1)
+            end
+            return true
+        end
+        local w = (featWord == true) and W.LocalFeatures() or (A.Num(featWord) and floor(featWord) or nil)
+        if not w or w < 1 then return false end
+        if v2.peerFeat[key] == nil then
+            if v2.peerFeatCount >= 256 then
+                local dropK = next(v2.peerFeat)
+                if dropK ~= nil then
+                    v2.peerFeat[dropK] = nil
+                    v2.peerFeatCount = max(0, v2.peerFeatCount - 1)
+                end
+            end
+            v2.peerFeatCount = v2.peerFeatCount + 1
+        end
+        v2.peerFeat[key] = w
+        return true
+    end
+    function W.GetPeerFeatures(peerOrTarget)
+        if peerOrTarget == nil then return W.FEAT_LEGACY end
+        local key = type(peerOrTarget) == "string" and (A.NormalizeAuthor(peerOrTarget) or peerOrTarget) or peerOrTarget
+        if v2.peerFeat[key] then return v2.peerFeat[key] end
+        if type(key) == "number" and A.Sync and type(A.Sync.ResolveBNetSender) == "function" then
+            local pName = A.Sync.ResolveBNetSender(key)
+            if pName and v2.peerFeat[pName] then return v2.peerFeat[pName] end
+        end
+        return W.FEAT_LEGACY
+    end
+    function W.SetChannelV2(chatType, enabledOrFeat)
+        if type(chatType) ~= "string" or chatType == "" then return false end
+        if enabledOrFeat == nil or enabledOrFeat == false or enabledOrFeat == W.FEAT_LEGACY then
+            v2.chanFeat[chatType] = nil
+            return true
+        end
+        local w = (enabledOrFeat == true) and W.LocalFeatures() or (A.Num(enabledOrFeat) and floor(enabledOrFeat) or nil)
+        if not w or w < 1 then return false end
+        v2.chanFeat[chatType] = w
+        return true
+    end
+    function W.GetChannelV2(chatType)
+        return v2.chanFeat[chatType] or v2.chanFeat.ALL or W.FEAT_LEGACY
+    end
+    function W.SetLinkResolver(fn)
+        v2.linkResolver = type(fn) == "function" and fn or nil
+    end
+    function W.IsV2Dest(chatType, target)
+        if W.FORCE_V2 == true then
+            local ch = W.Choose(W.LocalFeatures(), W.LocalFeatures())
+            return ch.v2, ch
+        end
+        local fw = nil
+        if v2.linkResolver then fw = v2.linkResolver(chatType, target) end
+        if fw == nil then
+            if chatType == "WHISPER" or chatType == "BNET" then
+                fw = W.GetPeerFeatures(target)
+                if fw == W.FEAT_LEGACY and v2.chanFeat[chatType] then fw = v2.chanFeat[chatType] end
+                if fw == W.FEAT_LEGACY and v2.chanFeat.ALL then fw = v2.chanFeat.ALL end
+            else
+                fw = W.GetChannelV2(chatType)
+            end
+        end
+        local ch = W.Choose(fw, W.LocalFeatures())
+        return ch.v2 == true, ch
+    end
+
+    -- Bit writer / reader (pure Lua 5.1 IEEE-754 doubles, zero bitwise operators)
+    local function bwNew() return { out = {}, acc = 0, n = 0 } end
+    local function bwPut(w, val, nbits)
+        while nbits > 0 do
+            local take = 8 - w.n
+            if take > nbits then take = nbits end
+            local shift = POW2[nbits - take]
+            local top = floor(val / shift)
+            val = val - top * shift
+            nbits = nbits - take
+            w.acc = w.acc * POW2[take] + top
+            w.n = w.n + take
+            if w.n == 8 then
+                local o = w.out
+                o[#o + 1] = char(floor(w.acc))
+                w.acc, w.n = 0, 0
+            end
+        end
+    end
+    local function bwAlign(w) if w.n > 0 then bwPut(w, 0, 8 - w.n) end end
+    local function bwRaw(w, s) bwAlign(w); if s ~= "" then w.out[#w.out + 1] = s end end
+    local function bwVarint(w, val)
+        bwAlign(w)
+        val = floor(val)
+        local o = w.out
+        while val >= 128 do
+            local lo = val % 128
+            o[#o + 1] = char(128 + lo)
+            val = (val - lo) / 128
+        end
+        o[#o + 1] = char(floor(val))
+    end
+    local function bwStr(w) bwAlign(w); return concat(w.out) end
+    local function vlen(val) if val < 128 then return 1 elseif val < 16384 then return 2 else return 3 end end
+    local function varintStr(val) local w = bwNew(); bwVarint(w, val); return bwStr(w) end
+    local function w16(val) val = floor(val); return char(floor(val / 256) % 256, val % 256) end
+
+    local function brNew(s, pos, lim) return { s = s, pos = pos or 1, bit = 0, lim = lim or #s } end
+    local function brGet(r, nbits)
+        local val = 0
+        while nbits > 0 do
+            if r.pos > r.lim then error("eof", 0) end
+            local b = byte(r.s, r.pos)
+            local avail = 8 - r.bit
+            local take = avail
+            if take > nbits then take = nbits end
+            local x = floor(b / POW2[avail - take]) % POW2[take]
+            val = val * POW2[take] + x
+            r.bit = r.bit + take
+            nbits = nbits - take
+            if r.bit == 8 then r.bit = 0; r.pos = r.pos + 1 end
+        end
+        return floor(val)
+    end
+    local function brAlign(r) if r.bit > 0 then r.bit = 0; r.pos = r.pos + 1 end end
+    local function brRaw(r, n)
+        brAlign(r)
+        if n < 0 then error("eof", 0) end
+        if n == 0 then
+            if r.pos > r.lim + 1 then error("eof", 0) end
+            return ""
+        end
+        if r.pos + n - 1 > r.lim then error("eof", 0) end
+        local s = sub(r.s, r.pos, r.pos + n - 1)
+        r.pos = r.pos + n
+        return s
+    end
+    local function brVarint(r)
+        brAlign(r)
+        local val, mul = 0, 1
+        for _ = 1, 3 do
+            if r.pos > r.lim then error("eof", 0) end
+            local b = byte(r.s, r.pos)
+            r.pos = r.pos + 1
+            if b < 128 then return floor(val + b * mul) end
+            val = val + (b - 128) * mul
+            mul = mul * 128
+        end
+        error("varint", 0)
+    end
+
+    -- 5-bit Author Name codec (lossless for ASCII Title-case, digits, Latin-1 UTF-8, and raw bytes)
+    local SYM_END, SYM_SP, SYM_FLIP, SYM_DIG, SYM_C3, SYM_RAW = 0, 27, 28, 29, 30, 31
+    local function putName(w, name)
+        local i, n, wordStart = 1, #name, true
+        while i <= n do
+            local c = byte(name, i)
+            if c >= 97 and c <= 122 then
+                if wordStart then bwPut(w, SYM_FLIP, 5) end
+                bwPut(w, c - 96, 5); wordStart = false
+            elseif c >= 65 and c <= 90 then
+                if not wordStart then bwPut(w, SYM_FLIP, 5) end
+                bwPut(w, c - 64, 5); wordStart = false
+            elseif c == 32 then
+                bwPut(w, SYM_SP, 5); wordStart = true
+            elseif c >= 48 and c <= 57 then
+                bwPut(w, SYM_DIG, 5); bwPut(w, c - 48, 4); wordStart = false
+            elseif c == 0xC3 and i < n and byte(name, i + 1) >= 0x80 and byte(name, i + 1) <= 0xBF then
+                bwPut(w, SYM_C3, 5); bwPut(w, byte(name, i + 1) - 0x80, 6); i = i + 1; wordStart = false
+            else
+                bwPut(w, SYM_RAW, 5); bwPut(w, c, 8); wordStart = false
+            end
+            i = i + 1
+        end
+        bwPut(w, SYM_END, 5)
+    end
+    local function getName(r)
+        local out, len, wordStart, flip = {}, 0, true, false
+        local maxAuthor = (A.LIMITS and A.LIMITS.MAX_AUTHOR_LEN) or 48
+        for _ = 1, W.MAX_NAME_SYMS do
+            local s = brGet(r, 5)
+            if s == SYM_END then
+                if flip or len == 0 then error("name", 0) end
+                local sOut = concat(out)
+                if A.NormalizeAuthor(sOut) ~= sOut then error("name", 0) end
+                return sOut
+            elseif s >= 1 and s <= 26 then
+                local upper = wordStart
+                if flip then upper = not upper end
+                out[#out + 1] = char((upper and 64 or 96) + s)
+                len = len + 1
+                wordStart, flip = false, false
+            else
+                if flip then error("name", 0) end
+                if s == SYM_SP then
+                    out[#out + 1] = " "; len = len + 1; wordStart = true
+                elseif s == SYM_FLIP then
+                    flip = true
+                elseif s == SYM_DIG then
+                    local d = brGet(r, 4)
+                    if d > 9 then error("name", 0) end
+                    out[#out + 1] = char(48 + d); len = len + 1; wordStart = false
+                elseif s == SYM_C3 then
+                    out[#out + 1] = "\195" .. char(0x80 + brGet(r, 6)); len = len + 2; wordStart = false
+                else
+                    local rb = brGet(r, 8)
+                    if rb == 0 then error("name", 0) end
+                    out[#out + 1] = char(rb); len = len + 1; wordStart = false
+                end
+            end
+            if len > maxAuthor then error("name", 0) end
+        end
+        error("name", 0)
+    end
+
+    local B64, UNB64 = A.B64Encode, A.B64Decode
+    local function idToRaw(id)
+        if type(id) ~= "string" or #id ~= 12 or not find(id, "^[%w_%-]+$") then return nil end
+        local raw = UNB64(id)
+        if not raw or #raw ~= 9 or B64(raw) ~= id then return nil end
+        return raw
+    end
+    W.IdToRaw = idToRaw
+
+    local function cleanAppSlug(slug)
+        if type(slug) ~= "string" or slug == "" or slug == "__unscoped__" then return nil end
+        local maxApp = (A.LIMITS and A.LIMITS.MAX_APP_LEN) or 16
+        local c = A.SanitizeSlug(slug, maxApp)
+        if c == "" or c ~= slug or #slug > maxApp then return nil end
+        return slug
+    end
+
+    local KIND = { P = 0, R = 1, V = 2, D = 3 }
+    local KINDS = { [0] = "P", [1] = "R", [2] = "V", [3] = "D" }
+    local VAL2 = { [0] = 0, [1] = 1, [-1] = 2 }
+    local VALOF = { [0] = 0, [1] = 1, [2] = -1 }
+    local M21 = POW2[21]
+
+    local function sameKey(a, b)
+        return a.author == b.author and a.pub ~= nil and a.pub == b.pub
+    end
+    local function stPush(st, it)
+        st.ids[#st.ids + 1] = it
+        st.prev = it
+        if it.app ~= nil then st.prevApp = it.app end
+    end
+    function W.NewFrameState() return { ids = {}, prev = nil, prevApp = nil } end
+
+    local function textEncode(tab, fields, key)
+        if not (A.AzText and type(A.AzText.Encode) == "function" and tab and tab.M) then return nil end
+        local ck = tostring(tab.id) .. "\0" .. key
+        local c = v2.tcache[ck]
+        if c ~= nil then return c or nil end
+        local s = A.AzText.Encode(tab.M, fields)
+        if v2.tcacheN > 4096 then v2.tcache, v2.tcacheN = {}, 0 end
+        v2.tcache[ck] = s or false
+        v2.tcacheN = v2.tcacheN + 1
+        return s
+    end
+
+    local function resolveTsFromBase(mode, rawV, delta, refWall)
+        local baseTs
+        if mode == 0 then
+            local b = floor(refWall) + W.TS_FUTURE - 1
+            baseTs = b - ((b - rawV) % M21)
+        else
+            local b = floor(refWall) + 256
+            baseTs = b - ((b - rawV) % 1024)
+        end
+        return floor(baseTs + (delta or 0))
+    end
+    v2.resolveTsFromBase = resolveTsFromBase
+
+    function W.EncodeItem(it, ctx, st)
+        if type(it) ~= "table" or type(ctx) ~= "table" then return nil, "args" end
+        st = st or W.NewFrameState()
+        local k = KIND[it.kind]
+        if not k or (it.sigv and it.sigv ~= 2) then return nil, "kind" end
+        if type(it.pub) ~= "string" or #it.pub ~= 24 or type(it.e16) ~= "string" or #it.e16 ~= 16 or type(it.s) ~= "string" or #it.s ~= 16 then
+            return nil, "crypto"
+        end
+        if type(it.author) ~= "string" or it.author == "" or #it.author > ((A.LIMITS and A.LIMITS.MAX_AUTHOR_LEN) or 48) then
+            return nil, "author"
+        end
+        local scName = it.scope or "realm"
+        local scCode = SCOPE_CODE[scName]
+        if scCode == nil then return nil, "scope" end
+        local now = A.Num(ctx.now) and floor(ctx.now) or nil
+        if not now then return nil, "now" end
+        local itTs = A.Num(it.ts) and floor(it.ts) or nil
+        if not itTs or itTs < 0 or itTs >= POW2[32] then return nil, "ts" end
+
+        local w = bwNew()
+        local I, J = 0, nil
+        local prev = st.prev
+        if prev and sameKey(prev, it) then
+            I = 2
+        else
+            for j = 1, min(#st.ids, 16) do
+                if sameKey(st.ids[j], it) then I, J = 3, j - 1; break end
+            end
+            if I == 0 and ctx.sender and ctx.sender == it.author then I = 1 end
+        end
+
+        local T, tsBits, tsVal
+        if prev and prev.ts == itTs then
+            T, tsBits, tsVal = 1, 0, 0
+        elseif itTs >= now - W.TS10_BACK and itTs <= now + W.TS10_FWD then
+            T, tsBits, tsVal = 3, 10, itTs % 1024
+        elseif prev and itTs - prev.ts >= -128 and itTs - prev.ts <= 127 then
+            T, tsBits, tsVal = 2, 8, (itTs - prev.ts) % 256
+        elseif itTs >= now - M21 + W.TS_FUTURE + W.TS_MARGIN and itTs <= now + W.TS_FUTURE - W.TS_MARGIN then
+            T, tsBits, tsVal = 0, 21, itTs % M21
+        else
+            return nil, "ts outside window"
+        end
+
+        bwPut(w, k, 3)
+        bwPut(w, I, 2)
+        bwPut(w, 0, 1) -- S = 0 (v2T canonical signature)
+        bwPut(w, T, 2)
+        if I == 3 then bwPut(w, J, 4) end
+        if tsBits > 0 then bwPut(w, tsVal, tsBits) end
+        bwPut(w, scCode, 2)
+
+        local appExt = false
+        local appVal = it.app
+        if appVal == nil or appVal == "" or appVal == "__unscoped__" then
+            if it.kind == "P" or it.kind == "R" then return nil, "app" end
+            bwPut(w, 6, 3)
+        else
+            local cleanApp = cleanAppSlug(appVal)
+            if not cleanApp then return nil, "app" end
+            appVal = cleanApp
+            local code = APPIDX[appVal]
+            local pa = st.prevApp
+            local same = (pa ~= nil and pa == appVal) or (pa == nil and code == 1)
+            if same then bwPut(w, 0, 3)
+            elseif code and code <= 5 then bwPut(w, code, 3)
+            else bwPut(w, 7, 3); appExt = true end
+            if it.kind == "V" or it.kind == "D" then
+                bwPut(w, it.appSigned and 1 or 0, 1)
+            end
+        end
+
+        local maxCap = min(W.TEXT_CAP or 1400, (A.LIMITS and A.LIMITS.MAX_BODY_WIRE_INGEST) or 1400, 1400)
+        local titleCap = min(W.TITLE_CAP or 400, maxCap)
+        local scopeTailLen = (scName ~= "realm") and (3 + #scName) or 0
+        local coded, tab = nil, (W.FEAT_AZTEXT and ctx.text) or nil
+        if (it.kind == "P" or it.kind == "R") and tab and type(tab.id) == "number" and tab.id >= 0 and tab.id <= 15 and tab.id % 1 == 0 then
+            local lit, c
+            if it.kind == "P" then
+                if type(it.title) ~= "string" or type(it.body) ~= "string" then return nil, "text" end
+                lit = vlen(#it.title) + #it.title + vlen(#it.body) + #it.body
+                c = textEncode(tab, { 1, it.title, 2, it.body }, "P" .. it.title .. "\0" .. it.body)
+            else
+                if type(it.body) ~= "string" then return nil, "text" end
+                lit = vlen(#it.body) + #it.body
+                c = textEncode(tab, { 3, it.body }, "R" .. it.body)
+            end
+            local maxF = (it.kind == "P") and max(#it.title, #it.body) or #it.body
+            if c and #c > 0 and #c <= maxCap and not find(c, NUL, 1, true) and vlen(#c) + #c + 1 < lit and maxF <= W.TEXT_RATIO * #c + 32 then
+                coded = c
+            end
+        end
+
+        local pow, powLit, boardMode, boardExt = nil, nil, nil, nil
+        if it.kind == "P" then
+            local maxBd = (A.LIMITS and A.LIMITS.MAX_BOARD_LEN) or 20
+            if type(it.board) ~= "string" or it.board == "" or #it.board > maxBd or A.SanitizeSlug(it.board, maxBd) ~= it.board then
+                return nil, "board"
+            end
+            local bd, bdExt = 0, nil
+            if it.board == "tavern" then bd = 0
+            elseif BOARDIDX[it.board] then bd, bdExt = 1, BOARDIDX[it.board]
+            else bd, bdExt = 2, it.board end
+            bwPut(w, bd, 2)
+            bwPut(w, (it.tags ~= nil and it.tags ~= "") and 1 or 0, 1)
+            boardMode, boardExt = bd, bdExt
+        elseif it.kind == "R" then
+            if type(it.root) ~= "string" or #it.root ~= 9 or type(it.parent) ~= "string" or #it.parent ~= 9 then return nil, "id" end
+            bwPut(w, (it.parent == it.root) and 1 or 0, 1)
+        elseif it.kind == "V" then
+            if type(it.target) ~= "string" or #it.target ~= 9 then return nil, "target" end
+            local vv = VAL2[it.val]
+            if vv == nil then return nil, "val" end
+            bwPut(w, vv, 2)
+        elseif it.kind == "D" then
+            if type(it.target) ~= "string" or #it.target ~= 9 then return nil, "target" end
+        end
+
+        if it.kind == "P" or it.kind == "R" then
+            local pStr = it.pow or "A"
+            local n = A.DecodeInt(pStr)
+            if n and n < 16384 and A.EncodeInt(n) == pStr then
+                pow = floor(n)
+                bwPut(w, 0, 1)
+            else
+                powLit = pStr
+                bwPut(w, 1, 1)
+            end
+            bwPut(w, coded and 1 or 0, 1)              -- 1-bit Tx hook (0 = literal PackText, 1 = AzText)
+            if coded then bwPut(w, floor(tab.id), 4) end -- 4-bit table id hook
+        end
+
+        if appExt then
+            bwPut(w, #appVal, 8)
+            for i = 1, #appVal do bwPut(w, byte(appVal, i), 8) end
+        end
+        if it.kind == "P" then
+            if boardMode == 1 then
+                bwPut(w, boardExt, 8)
+            elseif boardMode == 2 then
+                local s = boardExt or ""
+                bwPut(w, #s, 8)
+                for i = 1, #s do bwPut(w, byte(s, i), 8) end
+            end
+        end
+        if I == 0 then putName(w, it.author) end
+
+        if I <= 1 then bwRaw(w, it.pub) end
+        bwRaw(w, it.e16)
+        bwRaw(w, it.s)
+
+        if pow ~= nil then bwVarint(w, pow) end
+        if powLit ~= nil then
+            if #powLit == 0 or #powLit > 16 or find(powLit, "[\0\t\n\r]", 1) then return nil, "pow" end
+            bwVarint(w, #powLit)
+            bwRaw(w, powLit)
+        end
+
+        if it.kind == "P" then
+            local tgs = it.tags or ""
+            if type(it.title) ~= "string" or type(it.body) ~= "string" or type(tgs) ~= "string" then return nil, "text" end
+            local wireLen = #appVal + 1 + #it.board + 1 + #it.title + 1 + #it.body + 1 + #tgs + scopeTailLen
+            if #it.title > titleCap or (#it.title + #it.body) > maxCap or wireLen > maxCap
+                or find(it.title, "[\0\t]", 1) or find(it.body, "[\0\t]", 1) or find(tgs, "[\0\t]", 1) then
+                return nil, "textcap"
+            end
+            if coded then
+                bwVarint(w, #coded); bwRaw(w, coded)
+            else
+                bwVarint(w, #it.title); bwRaw(w, it.title)
+                bwVarint(w, #it.body); bwRaw(w, it.body)
+            end
+            if tgs ~= "" then
+                if #tgs > (W.TAGS_CAP or 140) then return nil, "textcap" end
+                bwVarint(w, #tgs); bwRaw(w, tgs)
+            end
+        elseif it.kind == "R" then
+            if type(it.body) ~= "string" then return nil, "text" end
+            local wireLen = #appVal + 1 + 12 + 1 + 12 + 1 + #it.body + scopeTailLen
+            if #it.body > maxCap or wireLen > maxCap or find(it.body, "[\0\t]", 1) then return nil, "textcap" end
+            bwRaw(w, it.root)
+            if it.parent ~= it.root then bwRaw(w, it.parent) end
+            if coded then bwVarint(w, #coded); bwRaw(w, coded) else bwVarint(w, #it.body); bwRaw(w, it.body) end
+        elseif it.kind == "V" or it.kind == "D" then
+            bwRaw(w, it.target)
+        end
+
+        return bwStr(w), I, T, coded ~= nil
+    end
+
+    local function decodeItem(r, ctx, st, k)
+        if k > 3 then error("kind", 0) end
+        local it = { kind = KINDS[k], sigv = 2 }
+        local I = brGet(r, 2)
+        local v3 = brGet(r, 1) == 1
+        if v3 then error("sigv", 0) end
+        local T = brGet(r, 2)
+        local ref = nil
+        if I == 3 then
+            ref = st.ids[brGet(r, 4) + 1]
+            if not ref then error("ref", 0) end
+        elseif I == 2 then
+            ref = st.prev
+            if not ref then error("ref", 0) end
+        end
+
+        local prev = st.prev
+        local refNow = ctx and A.Num(ctx.now) and floor(ctx.now) or nil
+        if T == 0 then
+            local v = brGet(r, 21)
+            it._tsMode, it._tsRaw, it._tsDelta = 0, v, 0
+            if refNow then it.ts = resolveTsFromBase(0, v, 0, refNow) elseif not (ctx and ctx.deferTs) then error("now", 0) end
+        elseif T == 1 then
+            if not prev then error("ts", 0) end
+            it._tsMode, it._tsRaw, it._tsDelta = prev._tsMode, prev._tsRaw, prev._tsDelta
+            it.ts = prev.ts
+        elseif T == 2 then
+            if not prev then error("ts", 0) end
+            local d = brGet(r, 8)
+            if d >= 128 then d = d - 256 end
+            it._tsMode, it._tsRaw, it._tsDelta = prev._tsMode, prev._tsRaw, (prev._tsDelta or 0) + d
+            if prev.ts then it.ts = floor(prev.ts + d) end
+        else
+            local v = brGet(r, 10)
+            it._tsMode, it._tsRaw, it._tsDelta = 3, v, 0
+            if refNow then it.ts = resolveTsFromBase(3, v, 0, refNow) elseif not (ctx and ctx.deferTs) then error("now", 0) end
+        end
+
+        local scCode = brGet(r, 2)
+        it.scope = CODE_SCOPE[scCode] or error("scope", 0)
+
+        local acode = brGet(r, 3)
+        local appSigned = false
+        if acode ~= 6 and (it.kind == "V" or it.kind == "D") then
+            appSigned = (brGet(r, 1) == 1)
+        elseif acode == 6 and (it.kind == "P" or it.kind == "R") then
+            error("app6", 0)
+        end
+
+        local bd, tagsOn, powEsc, prOn, tx, tid
+        if it.kind == "P" then
+            bd = brGet(r, 2)
+            tagsOn = brGet(r, 1) == 1
+        elseif it.kind == "R" then
+            prOn = brGet(r, 1) == 1
+        elseif it.kind == "V" then
+            local vv = brGet(r, 2)
+            if vv == 3 then error("val", 0) end
+            it.val = VALOF[vv]
+        end
+        if it.kind == "P" or it.kind == "R" then
+            powEsc = brGet(r, 1) == 1
+            tx = brGet(r, 1) == 1
+            if tx then tid = brGet(r, 4) end
+        end
+
+        if acode == 6 then
+            it.app = nil
+            it.appSigned = false
+        elseif acode == 0 then
+            it.app = st.prevApp or W.APPS[1]
+            it.appSigned = appSigned
+        elseif acode <= 5 then
+            it.app = W.APPS[acode]
+            it.appSigned = appSigned
+        elseif acode == 7 then
+            local n = brGet(r, 8)
+            local maxApp = (A.LIMITS and A.LIMITS.MAX_APP_LEN) or 16
+            if n == 0 or n > maxApp then error("app", 0) end
+            local t = {}
+            for i = 1, n do t[i] = char(brGet(r, 8)) end
+            local slug = cleanAppSlug(concat(t))
+            if not slug then error("app", 0) end
+            it.app = slug
+            it.appSigned = appSigned
+        end
+
+        if it.kind == "P" then
+            if bd == 0 then
+                it.board = "tavern"
+            elseif bd == 1 then
+                it.board = W.BOARDS[brGet(r, 8)] or error("board", 0)
+            elseif bd == 2 then
+                local n = brGet(r, 8)
+                local maxBd = (A.LIMITS and A.LIMITS.MAX_BOARD_LEN) or 20
+                if n == 0 or n > maxBd then error("board", 0) end
+                local t = {}
+                for i = 1, n do t[i] = char(brGet(r, 8)) end
+                local bs = concat(t)
+                if A.SanitizeSlug(bs, maxBd) ~= bs then error("board", 0) end
+                it.board = bs
+            else
+                error("board", 0)
+            end
+        end
+
+        if I == 0 then
+            it.author = getName(r)
+        elseif I == 1 then
+            if not (ctx and ctx.sender) then error("sender", 0) end
+            it.author = ctx.sender
+        else
+            it.author = ref.author
+        end
+
+        if I <= 1 then it.pub = brRaw(r, 24) else it.pub = ref.pub end
+        it.e16 = brRaw(r, 16)
+        it.s = brRaw(r, 16)
+
+        if it.kind == "P" or it.kind == "R" then
+            if powEsc then
+                local n = brVarint(r)
+                if n == 0 or n > 16 then error("pow", 0) end
+                it.pow = brRaw(r, n)
+                if find(it.pow, "[\0\t\n\r]", 1) then error("pow", 0) end
+            else
+                it.pow = A.EncodeInt(brVarint(r))
+            end
+        end
+
+        local maxCap = min(W.TEXT_CAP or 1400, (A.LIMITS and A.LIMITS.MAX_BODY_WIRE_INGEST) or 1400, 1400)
+        local titleCap = min(W.TITLE_CAP or 400, maxCap)
+        local function decodeText(markers, caps)
+            local M = W.FEAT_AZTEXT and W.TextModels[tid] or nil
+            if not (M and A.AzText and type(A.AzText.Decode) == "function") then error("texttable", 0) end
+            local cLen = brVarint(r)
+            if cLen == 0 or cLen > maxCap then error("textcap", 0) end
+            local s = brRaw(r, cLen)
+            if find(s, NUL, 1, true) then error("textnul", 0) end
+            local cc = {}
+            for i = 1, #caps do cc[i] = min(caps[i], W.TEXT_RATIO * #s + 32) end
+            local res = A.AzText.Decode(M, s, markers, cc)
+            if not res then error("textdecode", 0) end
+            return res
+        end
+
+        local scopeTailLen = (it.scope ~= "realm") and (3 + #it.scope) or 0
+        if it.kind == "P" then
+            if tx then
+                local res = decodeText({ 1, 2 }, { titleCap, maxCap })
+                if type(res[1]) ~= "string" or type(res[2]) ~= "string" then error("textdecode", 0) end
+                it.title, it.body = res[1], res[2]
+            else
+                local tLen = brVarint(r)
+                if tLen > titleCap then error("textcap", 0) end
+                it.title = brRaw(r, tLen)
+                local bLen = brVarint(r)
+                if tLen + bLen > maxCap then error("textcap", 0) end
+                it.body = brRaw(r, bLen)
+            end
+            if #it.title + #it.body > maxCap then error("textcap", 0) end
+            if tagsOn then
+                local tgLen = brVarint(r)
+                if tgLen == 0 or tgLen > (W.TAGS_CAP or 140) then error("textcap", 0) end
+                it.tags = brRaw(r, tgLen)
+            else
+                it.tags = ""
+            end
+            local wireLen = #it.app + 1 + #it.board + 1 + #it.title + 1 + #it.body + 1 + #it.tags + scopeTailLen
+            if wireLen > maxCap or find(it.title, "[\0\t]", 1) or find(it.body, "[\0\t]", 1) or find(it.tags, "[\0\t]", 1) then
+                error("textcap", 0)
+            end
+            it.textCoded = tx
+        elseif it.kind == "R" then
+            it.root = brRaw(r, 9)
+            it.parent = prOn and it.root or brRaw(r, 9)
+            if tx then
+                local res = decodeText({ 3 }, { maxCap })
+                if type(res[1]) ~= "string" then error("textdecode", 0) end
+                it.body = res[1]
+            else
+                local bLen = brVarint(r)
+                if bLen > maxCap then error("textcap", 0) end
+                it.body = brRaw(r, bLen)
+            end
+            local wireLen = #it.app + 1 + 12 + 1 + 12 + 1 + #it.body + scopeTailLen
+            if wireLen > maxCap or find(it.body, "[\0\t]", 1) then error("textcap", 0) end
+            it.textCoded = tx
+        elseif it.kind == "V" or it.kind == "D" then
+            it.target = brRaw(r, 9)
+        end
+
+        brAlign(r)
+        return it
+    end
+
+    -- Control items (K = 7) and Class-coded E0 ephemeral items (K = 5, class = 0)
+    local X_EXT, X_CHUNK_END, X_LEGACY, X_HOP, X_CHUNK_LEN = 0, 1, 2, 3, 4
+    local function ctlByte(subt) return char(7 * 32 + subt) end
+    function W.EncodeControl(subt, body) return ctlByte(subt) .. varintStr(#body) .. body end
+    function W.EncodeLegacy(payload) return W.EncodeControl(X_LEGACY, payload) end
+    function W.EncodeChunk(msgId, idx, tot, slice, toEnd)
+        local h = w16((floor(msgId) % 1024) * 64 + (floor(idx) - 1) * 8 + (floor(tot) - 1))
+        if toEnd then return ctlByte(X_CHUNK_END) .. h .. slice end
+        return W.EncodeControl(X_CHUNK_LEN, h .. slice)
+    end
+
+    function W.EncodeEphemeralV2(line)
+        if type(line) ~= "string" or sub(line, 1, 2) ~= "X\t" then return nil end
+        local verS, rScope, scChar, seqS, rest = string.match(line, "^X\t(%d+)(%u%d)\t([gpfr])\t([%w_%-]+)\t(.+)$")
+        if verS ~= tostring(A.VERSION) or not rScope or not scChar or not seqS or not rest then return nil end
+        local rIdx = RULEIDX[sub(rScope, 1, 1)]
+        local reg = tonumber(sub(rScope, 2, 2))
+        local scIdx = EPHEM_CODE_SCOPE[scChar]
+        local seqN = A.DecodeInt(seqS)
+        if rIdx == nil or reg == nil or scIdx == nil or not seqN or seqN >= 262144 or A.EncodeInt(seqN) ~= seqS then return nil end
+        local body = char(rIdx * 32 + reg) .. varintStr(seqN) .. rest
+        return char(5 * 32 + 0 * 4 + scIdx) .. varintStr(#body) .. body
+    end
+
+    local function decodeEphemBody(scIdx, body)
+        if #body < 3 then return nil end
+        local f1 = byte(body, 1)
+        local rCode = W.RULESETS[floor(f1 / 32) + 1]
+        local reg = f1 % 32
+        local scChar = EPHEM_SCOPE_CHAR[scIdx]
+        if not rCode or reg > 9 or not scChar then return nil end
+        local r = brNew(body, 2, #body)
+        local ok, seqN = pcall(brVarint, r)
+        if not ok or seqN >= 262144 or r.pos > #body then return nil end
+        local rest = sub(body, r.pos)
+        if rest == "" then return nil end
+        return "X\t" .. tostring(A.VERSION) .. rCode .. tostring(reg) .. "\t" .. scChar .. "\t" .. A.EncodeInt(seqN) .. "\t" .. rest
+    end
+
+    -- Frame bundle decoder: enforces MAX_ENTRIES = 128 and clears pendingExt on EVERY item in the bundle.
+    function W.DecodeRaw(raw, ctx)
+        if type(raw) ~= "string" then return nil, "type" end
+        if type(ctx) ~= "table" then ctx = {} end
+        local st = W.NewFrameState()
+        local out = {}
+        local r = brNew(raw, 1, #raw)
+        local pendingExt = nil
+        while r.pos <= r.lim do
+            if #out >= W.MAX_ENTRIES then return out, "entries" end
+            local extForThis = pendingExt
+            pendingExt = nil -- HARD INVARIANT: pendingExt is cleared unconditionally on EVERY item!
+            local okp, err = pcall(function()
+                local k = brGet(r, 3)
+                if k <= 4 then
+                    local it = decodeItem(r, ctx, st, k)
+                    if extForThis ~= nil then
+                        if it.sigv == 2 then it.invalid = "ext on v2T" else it.ext = extForThis end
+                    end
+                    stPush(st, it)
+                    out[#out + 1] = { t = "item", it = it }
+                elseif k == 7 then
+                    local subt = brGet(r, 5)
+                    if subt == X_CHUNK_END then
+                        local h = brGet(r, 16)
+                        local slice = brRaw(r, r.lim - r.pos + 1)
+                        if #slice == 0 then error("chunk", 0) end
+                        out[#out + 1] = { t = "chunk", msgId = floor(h / 64), idx = floor(h / 8) % 8 + 1, tot = h % 8 + 1, slice = slice }
+                    else
+                        local bodyLen = brVarint(r)
+                        local body = brRaw(r, bodyLen)
+                        if subt == X_EXT then
+                            if extForThis ~= nil then error("ext", 0) end
+                            pendingExt = body
+                        elseif subt == X_LEGACY then
+                            if #body == 0 or #body > W.TEXT_CAP + 256 or find(body, NUL, 1, true) then error("legacy", 0) end
+                            out[#out + 1] = { t = "legacy", payload = body }
+                        elseif subt == X_CHUNK_LEN then
+                            if #body < 3 then error("chunk", 0) end
+                            local h = byte(body, 1) * 256 + byte(body, 2)
+                            out[#out + 1] = { t = "chunk", msgId = floor(h / 64), idx = floor(h / 8) % 8 + 1, tot = h % 8 + 1, slice = sub(body, 3) }
+                        else
+                            out[#out + 1] = { t = "skip", sub = subt, len = #body }
+                        end
+                    end
+                elseif k == 5 then
+                    local clsByte = brGet(r, 5)
+                    local cls = floor(clsByte / 4)
+                    local scIdx = clsByte % 4
+                    local body = brRaw(r, brVarint(r))
+                    if cls == 0 then
+                        local eLine = decodeEphemBody(scIdx, body)
+                        if eLine then
+                            out[#out + 1] = { t = "ephem", payload = eLine, scope = CODE_SCOPE[scIdx] }
+                        else
+                            out[#out + 1] = { t = "skip", kind = k, cls = clsByte, len = #body }
+                        end
+                    else
+                        out[#out + 1] = { t = "skip", kind = k, cls = clsByte, len = #body }
+                    end
+                else
+                    local cls = brGet(r, 5)
+                    local n = brVarint(r)
+                    brRaw(r, n)
+                    out[#out + 1] = { t = "skip", kind = k, cls = cls, len = n }
+                end
+            end)
+            if not okp then return out, err end
+        end
+        return out
+    end
+
+    -- Top-level safe dissector: returns { v1 = true } for v1 frames, entries for v2 frames, or nil + reason. Never raises.
+    function W.DecodeFrame(frame, ctx)
+        if type(frame) ~= "string" or #frame == 0 or #frame > (W.MAX_FRAME or 250) then return nil, "size" end
+        local raw, why = W.Unmask(frame)
+        if not raw then
+            if why == "v1" then return { v1 = true } end
+            return nil, why
+        end
+        local ok, ents, err = pcall(W.DecodeRaw, raw, ctx)
+        if not ok then return nil, "internal:" .. tostring(ents) end
+        return ents, err
+    end
+
+    -- Lossless v1 <-> v2T envelope transcoding
+    local function splitTabs(s)
+        local t, pos = {}, 1
+        while true do
+            local i = find(s, "\t", pos, true)
+            if not i then t[#t + 1] = sub(s, pos); return t end
+            t[#t + 1] = sub(s, pos, i - 1)
+            pos = i + 1
+        end
+    end
+
+    function W.ToV1(it, wallAt)
+        if type(it) ~= "table" or it.invalid then return nil end
+        local ts = it.ts
+        if ts == nil and wallAt and it._tsMode ~= nil then
+            ts = resolveTsFromBase(it._tsMode, it._tsRaw, it._tsDelta, wallAt)
+        end
+        if type(ts) ~= "number" then return nil end
+        ts = floor(ts)
+        local pubB64 = B64(it.pub or "")
+        local sigB64 = B64((it.e16 or "") .. (it.s or ""))
+        local kid = (#(it.pub or "") == 24) and keyIdOf(pubB64) or nil
+        local sc = it.scope or "realm"
+        local wire, pow
+        if it.kind == "P" then
+            pow = it.pow or "A"
+            wire = concat({ it.app, it.board, it.title, it.body, it.tags or "" }, "\t")
+            if sc ~= "realm" then wire = wire .. "\ts=" .. sc end
+        elseif it.kind == "R" then
+            pow = it.pow or "A"
+            wire = concat({ it.app, B64(it.root), B64(it.parent), it.body }, "\t")
+            if sc ~= "realm" then wire = wire .. "\ts=" .. sc end
+        elseif it.kind == "V" then
+            pow = "A"
+            local iv = floor(it.val == 0 and 0 or it.val)
+            wire = B64(it.target) .. "\t" .. tostring(iv)
+            if sc ~= "realm" then wire = wire .. "\ts=" .. sc end
+            if it.appSigned and it.app then wire = wire .. "\ta=" .. it.app end
+        elseif it.kind == "D" then
+            pow = "A"
+            wire = B64(it.target)
+            if sc ~= "realm" then wire = wire .. "\ts=" .. sc end
+            if it.appSigned and it.app then wire = wire .. "\ta=" .. it.app end
+        else
+            return nil
+        end
+        local maxCap = min(W.TEXT_CAP or 1400, (A.LIMITS and A.LIMITS.MAX_BODY_WIRE_INGEST) or 1400, 1400)
+        if #wire > maxCap then return nil end
+        return {
+            kind = it.kind,
+            scope = sc,
+            app = it.app,
+            author = it.author,
+            kid = kid,
+            pub = pubB64,
+            ts = ts,
+            pow = pow,
+            sig = sigB64,
+            wire = wire,
+        }
+    end
+
+    function W.FromV1(env, appHint)
+        if type(env) == "string" then env = W.DecodeEnvelope(env) end
+        if type(env) ~= "table" then return nil end
+        local pubB64 = env.pub
+        if not pubB64 and A.Store and env.author and env.kid then
+            local c = A.Store.GetCert(env.author, env.kid)
+            pubB64 = c and c.pub
+        end
+        local pub = UNB64(pubB64 or "")
+        local sig = UNB64(env.sig or "")
+        if not pub or #pub ~= 24 or B64(pub) ~= pubB64 or not sig or #sig ~= 32 or B64(sig) ~= env.sig then return nil end
+        if type(env.ts) ~= "number" or env.ts < 0 or env.ts >= POW2[32] or env.ts % 1 ~= 0 then return nil end
+        if type(env.author) ~= "string" or env.author == "" or #env.author > ((A.LIMITS and A.LIMITS.MAX_AUTHOR_LEN) or 48) then return nil end
+        if A.NormalizeAuthor(env.author) ~= env.author then return nil end
+        if type(env.wire) ~= "string" or #env.wire > (W.TEXT_CAP or 1400) then return nil end
+
+        local it = {
+            kind = env.kind,
+            sigv = 2,
+            author = env.author,
+            ts = floor(env.ts),
+            pow = env.pow or "A",
+            pub = pub,
+            e16 = sub(sig, 1, 16),
+            s = sub(sig, 17, 32),
+            scope = "realm",
+        }
+        local f = splitTabs(env.wire)
+        local function parseTrailingV2(startIdx, allowApp)
+            local sc, wApp = "realm", nil
+            for idxF = startIdx, #f do
+                local fld = f[idxF]
+                if sub(fld, 1, 2) == "s=" then
+                    local v = sub(fld, 3)
+                    if sc ~= "realm" or v == "realm" or not (A.VALID_SCOPES and A.VALID_SCOPES[v]) then return nil end
+                    sc = v
+                elseif allowApp and sub(fld, 1, 2) == "a=" then
+                    local v = cleanAppSlug(sub(fld, 3))
+                    if not v or wApp ~= nil then return nil end
+                    wApp = v
+                else
+                    return nil
+                end
+            end
+            return sc, wApp
+        end
+
+        if env.kind == "P" then
+            if #f < 5 or #f > 6 then return nil end
+            local sc = parseTrailingV2(6, false)
+            if not sc then return nil end
+            local app = cleanAppSlug(f[1])
+            local maxBd = (A.LIMITS and A.LIMITS.MAX_BOARD_LEN) or 20
+            local bd = f[2]
+            if not app or bd == "" or #bd > maxBd or A.SanitizeSlug(bd, maxBd) ~= bd then return nil end
+            if #f[3] > W.TITLE_CAP or (#f[3] + #f[4]) > W.TEXT_CAP or #f[5] > W.TAGS_CAP then return nil end
+            it.app, it.board, it.title, it.body, it.tags, it.scope = app, bd, f[3], f[4], f[5], sc
+        elseif env.kind == "R" then
+            if #f < 4 or #f > 5 then return nil end
+            local sc = parseTrailingV2(5, false)
+            if not sc then return nil end
+            local app = cleanAppSlug(f[1])
+            local root, parent = idToRaw(f[2]), idToRaw(f[3])
+            if not (app and root and parent) or #f[4] > W.TEXT_CAP then return nil end
+            it.app, it.root, it.parent, it.body, it.scope = app, root, parent, f[4], sc
+        elseif env.kind == "V" then
+            if #f < 2 or #f > 4 then return nil end
+            if it.pow ~= "A" then return nil end
+            local target = idToRaw(f[1])
+            local val = ({ ["0"] = 0, ["1"] = 1, ["-1"] = -1 })[f[2]]
+            if not target or val == nil then return nil end
+            local sc, wApp = parseTrailingV2(3, true)
+            if not sc then return nil end
+            it.target, it.val, it.scope, it.pow = target, val, sc, nil
+            if wApp then
+                it.app, it.appSigned = wApp, true
+            else
+                local hint = cleanAppSlug(appHint) or cleanAppSlug(env.app)
+                    or (A.Store and A.Store.EnvApp and cleanAppSlug(A.Store.EnvApp(env))) or nil
+                it.app, it.appSigned = hint, false
+            end
+        elseif env.kind == "D" then
+            if #f < 1 or #f > 3 then return nil end
+            if it.pow ~= "A" then return nil end
+            local target = idToRaw(f[1])
+            if not target then return nil end
+            local sc, wApp = parseTrailingV2(2, true)
+            if not sc then return nil end
+            it.target, it.scope, it.pow = target, sc, nil
+            if wApp then
+                it.app, it.appSigned = wApp, true
+            else
+                local hint = cleanAppSlug(appHint) or cleanAppSlug(env.app)
+                    or (A.Store and A.Store.EnvApp and cleanAppSlug(A.Store.EnvApp(env))) or nil
+                it.app, it.appSigned = hint, false
+            end
+        else
+            return nil
+        end
+
+        -- Exactness bijection guard: guarantee byte-identical canonical reconstruction before accepting as v2T
+        local expScope = env.scope or (A.Store and A.Store.EnvScope and A.Store.EnvScope(env)) or it.scope
+        local check = W.ToV1(it)
+        if not check or check.wire ~= env.wire or check.pub ~= pubB64 or check.sig ~= env.sig
+            or (check.pow or "A") ~= (env.pow or "A") or check.scope ~= expScope then
+            return nil
+        end
+        return it
+    end
+
+    -- Split a single encoded v2 item > MAX_RAW (or 249 B nomask) into CHUNK frames + tail info
+    local function splitV2ItemBytes(bytes, maxFrame)
+        v2.msgSeq = (v2.msgSeq + 1) % 1024
+        local mid = v2.msgSeq
+        local fLim = min(maxFrame or W.MAX_FRAME or 250, W.MAX_FRAME or 250, 250)
+        local sliceCap = max(8, min(W.V2_SLICE or 246, fLim - 4))
+        local maxCh = W.MAX_CHUNKS or 8
+        local tot = max(2, floor((#bytes + sliceCap - 1) / sliceCap))
+        while tot <= maxCh do
+            local pos, out, okAll = 1, {}, true
+            for i = 1, tot - 1 do
+                local s = sub(bytes, pos, pos + sliceCap - 1)
+                if #s == 0 then okAll = false; break end
+                local f = W.Mask(W.EncodeChunk(mid, i, tot, s, true))
+                if not f or #f > fLim then
+                    s = sub(bytes, pos, pos + sliceCap - 2)
+                    f = (#s > 0) and W.Mask(W.EncodeChunk(mid, i, tot, s, true)) or nil
+                    if not f or #f > fLim then okAll = false; break end
+                end
+                out[#out + 1] = f
+                pos = pos + #s
+            end
+            local tailSlice = sub(bytes, pos)
+            if okAll and #tailSlice > 0 and #tailSlice <= sliceCap - 2 then
+                local tailEndRaw = W.EncodeChunk(mid, tot, tot, tailSlice, true)
+                local tailEndFrame = W.Mask(tailEndRaw)
+                if tailEndFrame and #tailEndFrame <= fLim then
+                    out[#out + 1] = tailEndFrame
+                    return out, { mid = mid, idx = tot, tot = tot, slice = tailSlice, endRaw = tailEndRaw }
+                end
+            end
+            tot = tot + 1
+        end
+        return nil, "payload exceeds max chunks"
+    end
+    v2.splitV2ItemBytes = splitV2ItemBytes
+
+    -- Standalone multi-item bundle packer (compatible with prototype W2.Pack + hardened <= 248 B mask rule)
+    function W.Pack(parts, ctx0, opts)
+        opts = opts or {}
+        ctx0 = ctx0 or {}
+        local window = opts.window or 1e18
+        local stats = opts.stats or {}
+        local frames, meta = {}, {}
+        local ctx = { sender = ctx0.sender, text = ctx0.text, now = ctx0.now or A.Now() }
+        local cur
+        local function newCur() cur = { bytes = {}, len = 0, members = {}, tail = nil, tailM = nil, st = W.NewFrameState() } end
+        local function encodePart(p, st)
+            if p.it then return W.EncodeItem(p.it, ctx, st) end
+            if type(p.ctl) == "string" and #p.ctl > 0 then return p.ctl end
+            if p.ephem then return W.EncodeEphemeralV2(p.ephem) or W.EncodeLegacy(p.ephem) end
+            if type(p.legacy) == "string" then return W.EncodeLegacy(p.legacy) end
+            return nil, "part"
+        end
+        local function add(p, b, role)
+            cur.bytes[#cur.bytes + 1] = b
+            cur.len = cur.len + #b
+            cur.members[#cur.members + 1] = { p = p, n = #b, role = role or "item" }
+            if p.it and role ~= "tail" then stPush(cur.st, p.it) end
+        end
+        local function emit(raw, members)
+            local f, why = W.Mask(raw)
+            if not f then return nil, why end
+            frames[#frames + 1] = f
+            meta[#meta + 1] = members
+            return true
+        end
+        local function flushCur()
+            if cur.len == 0 then return true end
+            local function rawAndMembers()
+                local m = {}
+                for idxM = 1, #cur.members do m[idxM] = cur.members[idxM] end
+                if cur.tailM then m[#m + 1] = cur.tailM end
+                return concat(cur.bytes) .. (cur.tail or ""), m
+            end
+            local raw, m = rawAndMembers()
+            if emit(raw, m) then return true end
+            stats.maskSplit = (stats.maskSplit or 0) + 1
+            if cur.tail then
+                local savedTailM = cur.tailM
+                local savedTailRaw = cur.tail
+                cur.len = cur.len - #savedTailRaw
+                cur.tail, cur.tailM = nil, nil
+                raw, m = rawAndMembers()
+                if cur.len > 0 and emit(raw, m) then
+                    newCur()
+                    cur.tail = savedTailRaw
+                    cur.tailM = savedTailM
+                    cur.len = #savedTailRaw
+                    raw, m = rawAndMembers()
+                    emit(raw, m)
+                    return true
+                end
+            end
+            local last = remove(cur.members)
+            local lastB = remove(cur.bytes)
+            cur.len = cur.len - #lastB
+            raw, m = rawAndMembers()
+            if not emit(raw, m) then return nil, "nomask" end
+            return false, last.p
+        end
+        local function placeTail(p, tInfo)
+            local asEnd = tInfo.endRaw
+            if not cur.tail and cur.len + #asEnd <= W.MAX_RAW then
+                cur.tail = asEnd
+                cur.tailM = { p = p, n = #asEnd, role = "tail" }
+                cur.len = cur.len + #asEnd
+                return true
+            end
+            local asLen = W.EncodeChunk(tInfo.mid, tInfo.idx, tInfo.tot, tInfo.slice, false)
+            if cur.len + #asLen <= W.MAX_RAW then
+                add(p, asLen, "tail")
+                return true
+            end
+            return false
+        end
+
+        local queue, used = {}, {}
+        for idxP = 1, #parts do queue[idxP] = parts[idxP] end
+        local i = 1
+        while i <= #queue do
+            if not used[i] then
+                used[i] = true
+                local head = queue[i]
+                ctx.now = head.now or ctx0.now or A.Now()
+                newCur()
+                local b, err = encodePart(head, cur.st)
+                if not b then return nil, err end
+                if #b < W.MAX_RAW or (#b == W.MAX_RAW and W.Mask(b)) then
+                    add(head, b)
+                else
+                    local chFrames, tInfo = splitV2ItemBytes(b)
+                    if not chFrames then return nil, tInfo end
+                    for cIdx = 1, #chFrames - 1 do
+                        frames[#frames + 1] = chFrames[cIdx]
+                        meta[#meta + 1] = { { p = head, n = #chFrames[cIdx] - 4, role = "chunk" } }
+                    end
+                    if not placeTail(head, tInfo) then return nil, "tail" end
+                end
+                for j = i + 1, #queue do
+                    local q = queue[j]
+                    if (q.t or 0) > (head.t or 0) + window then break end
+                    if not used[j] and cur.len < W.MAX_RAW - 1 then
+                        local snapLen, snapPrev, snapApp = #cur.st.ids, cur.st.prev, cur.st.prevApp
+                        local bq = encodePart(q, cur.st)
+                        if bq and cur.len + #bq <= W.MAX_RAW then
+                            add(q, bq)
+                            used[j] = true
+                            q._slot = j
+                        else
+                            while #cur.st.ids > snapLen do cur.st.ids[#cur.st.ids] = nil end
+                            cur.st.prev, cur.st.prevApp = snapPrev, snapApp
+                        end
+                    end
+                end
+                local ok, back = flushCur()
+                if ok == nil then return nil, back end
+                if not ok and back and back._slot then used[back._slot] = false end
+            end
+            i = i + 1
+            if i > #queue then
+                for j = 1, #queue do
+                    if not used[j] then i = j; break end
+                end
+            end
+        end
+        return frames, meta
+    end
+
+    -- Chunk reassembler with 45 s TTL, <= 3 concurrent open per sender, and <= MAX_CHUNKS slices
+    function W.NewReassembly()
+        return { _items = {} }
+    end
+    v2.reassembly = W.NewReassembly()
+
+    local function pruneReTable(re, now)
+        local items = re and re._items
+        if not items then return end
+        local ttl = W.REASSEMBLY_TTL or 45
+        for k, entry in pairs(items) do
+            if now - entry.at > ttl then items[k] = nil end
+        end
+    end
+    v2.pruneReTable = pruneReTable
+
+    function W.Feed(re, senderKey, ch, now, wallAt)
+        if type(re) == "string" then
+            return W.ReceiveFrame(re, senderKey, ch, now)
+        end
+        if type(re) ~= "table" or type(senderKey) ~= "string" or senderKey == "" or type(ch) ~= "table" then
+            return nil, "chunk"
+        end
+        local mNow = A.Num(now) or A.MonoTime()
+        local wNow = A.Num(wallAt) or A.Now()
+        local idx, tot, mid, slice = ch.idx, ch.tot, ch.msgId, ch.slice
+        if type(idx) ~= "number" or type(tot) ~= "number" or type(mid) ~= "number" or type(slice) ~= "string" then
+            return nil, "chunk"
+        end
+        idx, tot, mid = floor(idx), floor(tot), floor(mid)
+        if idx < 1 or idx > tot or tot < 2 or tot > W.MAX_CHUNKS or #slice == 0 or #slice > W.MAX_RAW then
+            return nil, "chunk"
+        end
+        if not re._items then re._items = {} end
+        local items = re._items
+        local ttl = W.REASSEMBLY_TTL or 45
+        local sPrefix = senderKey .. "\0"
+        local openForSender = 0
+        for k, entry in pairs(items) do
+            if mNow - entry.at > ttl then
+                items[k] = nil
+            elseif sub(k, 1, #sPrefix) == sPrefix then
+                openForSender = openForSender + 1
+            end
+        end
+        local key = sPrefix .. tostring(mid) .. ":" .. tostring(tot)
+        local r = items[key]
+        if not r then
+            if openForSender >= 3 then return nil, "open" end
+            r = { tot = tot, got = 0, parts = {}, at = mNow, wallAt = wNow }
+            items[key] = r
+        end
+        if not r.parts[idx] then
+            r.parts[idx] = slice
+            r.got = r.got + 1
+            r.at = mNow
+        end
+        if r.got == r.tot then
+            items[key] = nil
+            local assembled = concat(r.parts)
+            if #assembled > W.MAX_CHUNKS * W.MAX_RAW then return nil, "size" end
+            return assembled, r.wallAt
+        end
+        return nil
+    end
+
+    local function isPreMaskedV2(entry)
+        if not entry or entry.v2Ctl then return false end
+        local p = entry.rawPayload or (entry.frames and entry.frames[1]) or ""
+        if #p < 2 or #p > (W.MAX_FRAME or 250) or find(p, NUL, 1, true) then return false end
+        local fb = byte(p, 1)
+        return fb >= 128 or fb == W.FRAME_ESC
+    end
+    v2.isPreMaskedV2 = isPreMaskedV2
+
+    -- Encode a queued Wire entry as v2 item bytes at send time (Flush)
+    local function encodeQueuedEntryV2(entry, ctx, st)
+        local p = entry.rawPayload or (entry.frames and entry.frames[1]) or ""
+        if p == "" then return nil end
+        if entry.v2Ctl then return p, nil end
+        if isPreMaskedV2(entry) then return nil end
+        if sub(p, 1, 2) == "E\t" then
+            local it = W.FromV1(p, entry.app)
+            if it then
+                local b = W.EncodeItem(it, ctx, st)
+                if b then return b, it end
+            end
+            return W.EncodeLegacy(p), nil
+        end
+        if sub(p, 1, 2) == "X\t" then
+            local eb = W.EncodeEphemeralV2(p)
+            if eb then return eb, nil end
+        end
+        return W.EncodeLegacy(p), nil
+    end
+    v2.encodeQueuedEntryV2 = encodeQueuedEntryV2
+    v2.stPush = stPush
 end
 
 -------------------------------------------------------------------------------
@@ -261,9 +1645,16 @@ local function splitFrames(payload, maxFrame)
     return frames
 end
 
-function W.FrameCount(payload, chatType)
+function W.FrameCount(payload, chatType, target)
     if type(payload) ~= "string" or payload == "" then return 0 end
     local limit = (chatType == "BNET") and W.MAX_BNET_FRAME or W.MAX_FRAME
+    if W.IsV2Dest(chatType, target) then
+        local v2Lim = min(limit, W.MAX_FRAME or 250, 250)
+        local rawMax = min(W.MAX_RAW or 249, v2Lim - 1)
+        local slice = max(8, min(W.V2_SLICE or 246, v2Lim - 4))
+        if #payload <= rawMax then return 1 end
+        return floor((#payload + slice - 1) / slice)
+    end
     if #payload <= limit then return 1 end
     return floor((#payload + W.CHUNK_SLICE - 1) / W.CHUNK_SLICE)
 end
@@ -462,6 +1853,9 @@ function W.Enqueue(payload, chatType, target, priority, dedupKey, serve, meta)
                 replacedExisting = true
             else
                 old.frames = frames
+                old.rawPayload = payload
+                old.v2Ready, old.v2Chunked, old.v2Tail = nil, nil, nil
+                old.v2Ctl = (m and m.v2Ctl == true) or nil
                 old.at = A.MonoTime()
                 old.serve = serve
                 if resolvedApp ~= nil then old.app = resolvedApp elseif hasAppMeta then old.app = m.app end
@@ -487,6 +1881,9 @@ function W.Enqueue(payload, chatType, target, priority, dedupKey, serve, meta)
                     replacedExisting = true
                 else
                     old.frames = frames
+                    old.rawPayload = payload
+                    old.v2Ready, old.v2Chunked, old.v2Tail = nil, nil, nil
+                    old.v2Ctl = (m and m.v2Ctl == true) or nil
                     old.ts = mTs
                     old.sig = mSig
                     old.wire = mWire
@@ -516,8 +1913,9 @@ function W.Enqueue(payload, chatType, target, priority, dedupKey, serve, meta)
     local pri = drr.ctl[priority] and priority or W.PRI_NORMAL
     drr.seq = drr.seq + 1
     local entry = {
-        frames = frames, idx = 1, chatType = chatType, target = target, key = key, dedupKey = dedupKey,
+        frames = frames, rawPayload = payload, idx = 1, chatType = chatType, target = target, key = key, dedupKey = dedupKey,
         at = now, serve = serve, ts = mTs, sig = mSig, wire = mWire, priority = pri, seq = drr.seq,
+        v2Ctl = (m and m.v2Ctl == true) or nil,
         app = resolvedApp or (m and m.app or nil), from = m and m.from or nil, interactive = m and m.interactive or nil,
     }
     if not isEnv and not hasAppMeta then
@@ -1162,6 +2560,83 @@ local function collectPacked(head, headFrame, limit)
     return packed
 end
 
+local function collectV2Packed(head, headBytesRaw, headItem, st, ctx, maxTotalFrame)
+    local curRawLen = #headBytesRaw
+    local rawCap = min(W.MAX_RAW or 249, maxTotalFrame - 1)
+    if curRawLen >= rawCap then return nil, nil end
+    if headItem then v2.stPush(st, headItem) end
+    local packed = {}
+    local function tryAddV2(arr)
+        for k = 1, min(#arr, 128) do
+            local it = arr[k]
+            if it ~= head and it.idx == 1 and not it.v2Chunked and not v2.isPreMaskedV2(it) and it.chatType == head.chatType and it.target == head.target then
+                if curRawLen < rawCap then
+                    local snapLen, snapPrev, snapApp = #st.ids, st.prev, st.prevApp
+                    local bCand, candItem = v2.encodeQueuedEntryV2(it, ctx, st)
+                    if bCand and (curRawLen + #bCand <= rawCap) then
+                        curRawLen = curRawLen + #bCand
+                        if candItem then v2.stPush(st, candItem) end
+                        packed[#packed + 1] = { entry = it, bytes = bCand, len = #bCand }
+                    else
+                        while #st.ids > snapLen do st.ids[#st.ids] = nil end
+                        st.prev, st.prevApp = snapPrev, snapApp
+                    end
+                end
+            end
+        end
+    end
+    local function tryAddAppsV2(skipCh)
+        for pass = 1, 2 do
+            local wantForeign = (pass == 2)
+            for i = 1, #drr.appOrder do
+                local ch = drr.apps[drr.appOrder[i]]
+                if ch and ch ~= skipCh and (ch.isForeign == wantForeign) then
+                    tryAddV2(ch.intQ)
+                    for j = 1, #ch.slugOrder do
+                        local sl = ch.slugs[ch.slugOrder[j]]
+                        if sl then
+                            for k = 1, #sl.fromOrder do
+                                local fr = sl.byFrom[sl.fromOrder[k]]
+                                if fr then tryAddV2(fr.items) end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if head._lane == "CONTROL" then
+        for p = W.PRI_HIGH, W.PRI_LOW do tryAddV2(drr.ctl[p]) end
+        tryAddAppsV2(nil)
+    else
+        local headCh = head._child
+        if headCh then
+            tryAddV2(headCh.intQ)
+            for j = 1, #headCh.slugOrder do
+                local sl = headCh.slugs[headCh.slugOrder[j]]
+                if sl then
+                    for k = 1, #sl.fromOrder do
+                        local fr = sl.byFrom[sl.fromOrder[k]]
+                        if fr then tryAddV2(fr.items) end
+                    end
+                end
+            end
+        end
+        tryAddAppsV2(headCh)
+        for p = W.PRI_HIGH, W.PRI_LOW do tryAddV2(drr.ctl[p]) end
+    end
+    while #packed > 0 do
+        local parts = { headBytesRaw }
+        for i = 1, #packed do parts[i + 1] = packed[i].bytes end
+        local candFrame = W.Mask(concat(parts))
+        if candFrame and #candFrame <= maxTotalFrame then
+            return packed, candFrame
+        end
+        remove(packed)
+    end
+    return nil, nil
+end
+
 local lockdownHoldUntil = nil
 function W.SetLockdownHold(untilMono)
     lockdownHoldUntil = untilMono
@@ -1222,116 +2697,231 @@ function W.Flush(now)
             head = nil
         end
         if head then
-            local headFrame = head.frames[head.idx]
-            if bucket.tokens < #headFrame + W.MSG_OVERHEAD then
-                rollbackPick(pick)
-                return
-            end
-            local frameText = headFrame
-            local packed = nil
             local limit = (head.chatType == "BNET") and W.MAX_BNET_FRAME or W.MAX_FRAME
-            local packLimit = min(limit, floor(bucket.tokens - W.MSG_OVERHEAD))
-            if W.PACK and head.idx == 1 and #head.frames == 1 and packLimit > #headFrame then
-                packed = collectPacked(head, headFrame, packLimit)
-                if packed then
-                    local parts = { "M\t", #headFrame, ":", headFrame }
-                    for _, it in ipairs(packed) do
-                        local f = it.frames[1]
-                        parts[#parts + 1] = "\t" .. #f .. ":" .. f
-                    end
-                    local candText = concat(parts)
-                    if #candText + W.MSG_OVERHEAD <= bucket.tokens then
-                        frameText = candText
-                    else
-                        packed = nil
+            local useV2, v2Choice = W.IsV2Dest(head.chatType, head.target)
+            local headPartLen = nil
+            local frameText = nil
+            local packed = nil
+            local packedIsV2 = false
+            local pendingChFrames, pendingTail = nil, nil
+
+            if not head.v2Chunked and (not useV2 or head.idx > 1) then
+                local headFrame = head.frames[head.idx]
+                if bucket.tokens < #headFrame + W.MSG_OVERHEAD then
+                    rollbackPick(pick)
+                    return
+                end
+                frameText = headFrame
+                headPartLen = #headFrame
+                local packLimit = min(limit, floor(bucket.tokens - W.MSG_OVERHEAD))
+                if W.PACK and head.idx == 1 and #head.frames == 1 and packLimit > #headFrame then
+                    packed = collectPacked(head, headFrame, packLimit)
+                    if packed then
+                        local parts = { "M\t", #headFrame, ":", headFrame }
+                        for _, it in ipairs(packed) do
+                            local f = it.frames[1]
+                            parts[#parts + 1] = "\t" .. #f .. ":" .. f
+                        end
+                        local candText = concat(parts)
+                        if #candText + W.MSG_OVERHEAD <= bucket.tokens then
+                            frameText = candText
+                        else
+                            packed = nil
+                        end
                     end
                 end
-            end
-            local cost = #frameText + W.MSG_OVERHEAD
-            if bucket.tokens < cost then
-                rollbackPick(pick)
-                return
-            end
-            local ok, reason = rawSend(frameText, head.chatType, head.target)
-            if not ok and reason == "throttle" then
-                rollbackPick(pick)
-                bucket.tokens = 0
-                if head.chatType == "BNET" then
-                    msgBucket.bnet.tokens = 0
-                end
-                return
-            end
-            -- Send succeeded or permanent non-throttle error: spend budget and commit DRR accounting
-            bucket.tokens = bucket.tokens - cost
-            spendMsgBudget(head.chatType, head.target, instanced, now)
-            sentThisTick = sentThisTick + 1
-            local Q = baseQuantum(head.chatType)
-            local sumParts = #headFrame
-            if packed then
-                for _, it in ipairs(packed) do sumParts = sumParts + #it.frames[1] end
-            end
-            local overhead = (#frameText - sumParts) + (W.MSG_OVERHEAD or 40)
-            local headLen = #headFrame
-            local headBytes = packed and (headLen + overhead * (headLen / sumParts)) or cost
-            local headShare = packed and (headLen / sumParts) or 1
-            if pick.lane == "CONTROL" then
-                drr.ctlFloor.starving = false
-                if appWork then spendCtlBudget(head.chatType, headBytes, instanced, headShare) end
             else
-                local headCost = frameCost(headBytes, head.chatType, headShare)
-                local ch = pick.child
-                if pick.isInt then
-                    ch.deficit = max(-ch.weight * Q, ch.deficit - headCost)
-                    drr.appCursor = pick.nextAppCursor
-                else
-                    ch.deficit = ch.deficit - headCost
-                    pick.fr.deficit = pick.fr.deficit - headCost
-                    if pick.fr.deficit <= 0 then
-                        pick.sl.fromCursor = (pick.fromIdx % #pick.sl.fromOrder) + 1
+                local v2Lim = min(limit, W.MAX_FRAME or 250, 250)
+                local v2Ctx = {
+                    now = A.Now(),
+                    sender = (head.chatType ~= "BNET") and A.PlayerFullName() or nil,
+                    text = (W.FEAT_AZTEXT and v2Choice and v2Choice.text and W.TextModels[v2Choice.text])
+                        and { id = v2Choice.text, M = W.TextModels[v2Choice.text] } or nil,
+                }
+                if head.idx == 1 and not head.v2Ready then
+                    if v2.isPreMaskedV2(head) then
+                        local pm = head.rawPayload or (head.frames and head.frames[1]) or ""
+                        if #pm == 0 or #pm > v2Lim then
+                            rollbackPick(pick)
+                            removeEntry(head, pick.arrIdx)
+                            head = nil
+                        elseif bucket.tokens < #pm + W.MSG_OVERHEAD then
+                            rollbackPick(pick)
+                            return
+                        else
+                            frameText = pm
+                            headPartLen = max(1, #pm - 1)
+                        end
                     else
-                        pick.sl.fromCursor = pick.fromIdx
-                    end
-                    ch.slugCursor = (pick.slugIdx % #ch.slugOrder) + 1
-                    if ch.deficit <= 0 then
-                        drr.appCursor = (pick.childIdx % #drr.appOrder) + 1
-                    else
-                        drr.appCursor = pick.childIdx
-                    end
-                end
-            end
-            if packed then
-                for _, it in ipairs(packed) do
-                    local fLen = #it.frames[1]
-                    local bytesX = fLen + overhead * (fLen / sumParts)
-                    local shareX = fLen / sumParts
-                    if it._lane == "CONTROL" then
-                        if appWork then spendCtlBudget(head.chatType, bytesX, instanced, shareX) end
-                    else
-                        local costX = frameCost(bytesX, head.chatType, shareX)
-                        local pch = it._child
-                        if pch then
-                            if it._isInt then
-                                pch.deficit = max(-pch.weight * Q, pch.deficit - costX)
+                        local st = W.NewFrameState()
+                        local headRaw, headIt = v2.encodeQueuedEntryV2(head, v2Ctx, st)
+                        if not headRaw then
+                            rollbackPick(pick)
+                            removeEntry(head, pick.arrIdx)
+                            head = nil
+                        else
+                            local singleMasked = (#headRaw <= W.MAX_RAW) and W.Mask(headRaw) or nil
+                            if singleMasked and #singleMasked <= v2Lim then
+                                if bucket.tokens < #singleMasked + W.MSG_OVERHEAD then
+                                    rollbackPick(pick)
+                                    return
+                                end
+                                frameText = singleMasked
+                                headPartLen = #headRaw
+                                local maxTotal = min(v2Lim, floor(bucket.tokens - W.MSG_OVERHEAD))
+                                if W.PACK and maxTotal > #singleMasked then
+                                    local v2Pack, v2Frame = collectV2Packed(head, headRaw, headIt, st, v2Ctx, maxTotal)
+                                    if v2Pack and v2Frame then
+                                        packed = v2Pack
+                                        packedIsV2 = true
+                                        frameText = v2Frame
+                                    end
+                                end
                             else
-                                pch.deficit = pch.deficit - costX
-                                if it._fromRec then it._fromRec.deficit = it._fromRec.deficit - costX end
+                                local chFrames, tInfo = v2.splitV2ItemBytes(headRaw, v2Lim)
+                                if not chFrames then
+                                    rollbackPick(pick)
+                                    removeEntry(head, pick.arrIdx)
+                                    head = nil
+                                else
+                                    local c1 = chFrames[1]
+                                    if bucket.tokens < #c1 + W.MSG_OVERHEAD then
+                                        rollbackPick(pick)
+                                        return
+                                    end
+                                    pendingChFrames, pendingTail = chFrames, tInfo
+                                    frameText = c1
+                                    headPartLen = max(1, #c1 - 1)
+                                end
+                            end
+                        end
+                    end
+                elseif head and head.v2Chunked then
+                    local headFrame = head.frames[head.idx]
+                    if bucket.tokens < #headFrame + W.MSG_OVERHEAD then
+                        rollbackPick(pick)
+                        return
+                    end
+                    frameText = headFrame
+                    headPartLen = max(1, #headFrame - 1)
+                    if W.PACK and head.idx == #head.frames and head.v2Tail then
+                        local maxTotal = min(v2Lim, floor(bucket.tokens - W.MSG_OVERHEAD))
+                        local cpBytes = W.EncodeChunk(head.v2Tail.mid, head.v2Tail.idx, head.v2Tail.tot, head.v2Tail.slice, false)
+                        if #cpBytes + 2 <= maxTotal then
+                            local st = W.NewFrameState()
+                            local v2Pack, v2Frame = collectV2Packed(head, cpBytes, nil, st, v2Ctx, maxTotal)
+                            if v2Pack and v2Frame then
+                                packed = v2Pack
+                                packedIsV2 = true
+                                frameText = v2Frame
+                                headPartLen = #cpBytes
                             end
                         end
                     end
                 end
             end
-            if not ok then
-                removeEntry(head, pick.arrIdx)
-            else
-                head.idx = head.idx + 1
-                if head.idx > #head.frames then
-                    removeEntry(head, pick.arrIdx)
+
+            if head and frameText then
+                local cost = #frameText + W.MSG_OVERHEAD
+                if bucket.tokens < cost then
+                    rollbackPick(pick)
+                    return
                 end
+                local ok, reason = rawSend(frameText, head.chatType, head.target)
+                if not ok and reason == "throttle" then
+                    rollbackPick(pick)
+                    bucket.tokens = 0
+                    if head.chatType == "BNET" then
+                        msgBucket.bnet.tokens = 0
+                    end
+                    return
+                end
+                -- Send succeeded or permanent non-throttle error: spend budget and commit DRR accounting
+                bucket.tokens = bucket.tokens - cost
+                spendMsgBudget(head.chatType, head.target, instanced, now)
+                sentThisTick = sentThisTick + 1
+                local Q = baseQuantum(head.chatType)
+                local sumParts = headPartLen
                 if packed then
-                    for _, it in ipairs(packed) do
-                        removeEntry(it)
+                    if packedIsV2 then
+                        for _, rec in ipairs(packed) do sumParts = sumParts + rec.len end
+                    else
+                        for _, it in ipairs(packed) do sumParts = sumParts + #it.frames[1] end
                     end
                 end
+                local overhead = (#frameText - sumParts) + (W.MSG_OVERHEAD or 40)
+                local headLen = headPartLen
+                local headBytes = packed and (headLen + overhead * (headLen / sumParts)) or cost
+                local headShare = packed and (headLen / sumParts) or 1
+                if pick.lane == "CONTROL" then
+                    drr.ctlFloor.starving = false
+                    if appWork then spendCtlBudget(head.chatType, headBytes, instanced, headShare) end
+                else
+                    local headCost = frameCost(headBytes, head.chatType, headShare)
+                    local ch = pick.child
+                    if pick.isInt then
+                        ch.deficit = max(-ch.weight * Q, ch.deficit - headCost)
+                        drr.appCursor = pick.nextAppCursor
+                    else
+                        ch.deficit = ch.deficit - headCost
+                        pick.fr.deficit = pick.fr.deficit - headCost
+                        if pick.fr.deficit <= 0 then
+                            pick.sl.fromCursor = (pick.fromIdx % #pick.sl.fromOrder) + 1
+                        else
+                            pick.sl.fromCursor = pick.fromIdx
+                        end
+                        ch.slugCursor = (pick.slugIdx % #ch.slugOrder) + 1
+                        if ch.deficit <= 0 then
+                            drr.appCursor = (pick.childIdx % #drr.appOrder) + 1
+                        else
+                            drr.appCursor = pick.childIdx
+                        end
+                    end
+                end
+                if packed then
+                    for _, elem in ipairs(packed) do
+                        local it = packedIsV2 and elem.entry or elem
+                        local fLen = packedIsV2 and elem.len or #it.frames[1]
+                        local bytesX = fLen + overhead * (fLen / sumParts)
+                        local shareX = fLen / sumParts
+                        if it._lane == "CONTROL" then
+                            if appWork then spendCtlBudget(head.chatType, bytesX, instanced, shareX) end
+                        else
+                            local costX = frameCost(bytesX, head.chatType, shareX)
+                            local pch = it._child
+                            if pch then
+                                if it._isInt then
+                                    pch.deficit = max(-pch.weight * Q, pch.deficit - costX)
+                                else
+                                    pch.deficit = pch.deficit - costX
+                                    if it._fromRec then it._fromRec.deficit = it._fromRec.deficit - costX end
+                                end
+                            end
+                        end
+                    end
+                end
+                if not ok then
+                    removeEntry(head, pick.arrIdx)
+                else
+                    if pendingChFrames then
+                        head.frames = pendingChFrames
+                        head.v2Ready = true
+                        head.v2Chunked = true
+                        head.v2Tail = pendingTail
+                    end
+                    head.idx = head.idx + 1
+                    if head.idx > #head.frames then
+                        removeEntry(head, pick.arrIdx)
+                    end
+                    if packed then
+                        for _, elem in ipairs(packed) do
+                            removeEntry(packedIsV2 and elem.entry or elem)
+                        end
+                    end
+                end
+            elseif head then
+                rollbackPick(pick)
+                return
             end
         end
     end
@@ -1356,6 +2946,28 @@ local MAX_VERIFY_MS_PER_FRAME = (A.LIMITS and A.LIMITS.MAX_VERIFY_MS_PER_FRAME) 
 
 function W.DeferredCount()
     return deferredTotal
+end
+
+function W.PeekDeferred()
+    local out = {}
+    for i = 1, #deferredOrder do
+        local s = deferredOrder[i]
+        local q = deferredBySender[s]
+        if q then
+            for j = 1, #q do
+                local e = q[j]
+                out[#out + 1] = {
+                    sender = e.sender,
+                    chan = e.chan,
+                    at = e.at,
+                    wallAt = e.wallAt,
+                    tier = e.tier,
+                    isV2 = (e.v2Item ~= nil),
+                }
+            end
+        end
+    end
+    return out
 end
 
 local function profMs()
@@ -1452,58 +3064,116 @@ local function evictExcessForeignDeferred()
     return false
 end
 
-local function deliverBounded(payload, chan, fullSender)
+local function peekV2ItemTier(it)
+    if not (type(A.HasRegisteredApps) == "function" and A.HasRegisteredApps() == true) then return 1 end
+    local app = it.app
+    if (not app or app == "" or app == "__unscoped__") and (it.kind == "V" or it.kind == "D") and it.target then
+        app = (A.Store and type(A.Store.TargetApp) == "function") and A.Store.TargetApp(A.B64Encode(it.target)) or nil
+    end
+    if not app or app == "" or app == "__unscoped__" then return 1 end
+    return (type(A.IsAppRegistered) == "function" and A.IsAppRegistered(app) == true) and 1 or 0
+end
+
+local function enqueueDeferredEntry(fullSender, entry)
+    local tier = entry.tier or 1
+    if deferredTotal < DEFERRED_IN_MAX then
+        pushDeferred(fullSender, entry)
+    elseif tier >= 1 and deferredForeignCount > DEFERRED_FOREIGN_SOFT_MAX and evictExcessForeignDeferred() then
+        W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
+        pushDeferred(fullSender, entry)
+    elseif tier == 0 and deferredForeignCount >= DEFERRED_FOREIGN_SOFT_MAX then
+        W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
+    else
+        local myCnt = deferredBySender[fullSender] and #deferredBySender[fullSender] or 0
+        if myCnt < DEFERRED_PER_SENDER_FAIR then
+            local victim, victimLen = nil, DEFERRED_PER_SENDER_FAIR
+            for i = 1, #deferredOrder do
+                local s = deferredOrder[i]
+                local sq = deferredBySender[s]
+                if sq and #sq > victimLen then
+                    victim = s
+                    victimLen = #sq
+                end
+            end
+            if victim then
+                local vq = deferredBySender[victim]
+                local vIdx = #vq
+                for j = #vq, 1, -1 do
+                    if vq[j].tier == 0 then vIdx = j; break end
+                end
+                popDeferredAt(victim, vIdx)
+                W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
+                pushDeferred(fullSender, entry)
+            elseif tier >= 1 and deferredForeignCount > 0 and evictExcessForeignDeferred() then
+                W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
+                pushDeferred(fullSender, entry)
+            else
+                W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
+            end
+        else
+            W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
+        end
+    end
+end
+
+local function dispatchV2ItemNow(it, chan, fullSender, arrivedMono, refWall)
+    local env = W.ToV1(it, refWall)
+    if not env then return end
+    local line = W.EncodeEnvelope(env)
+    v2.curEnv = env
+    v2.curLine = line
+    local ok, err = pcall(onPayloadFn, line, chan, fullSender, arrivedMono)
+    v2.curEnv, v2.curLine = nil, nil
+    if not ok then error(err, 0) end
+end
+
+-- HARD INVARIANT: deferredIn entries strictly keep `at = A.MonoTime()` (required by Sync.lua pruneServingPeers)
+-- while storing a separate `wallAt = A.Now()` arrival timestamp for `ts10` reconstruction!
+local function deliverBounded(payload, chan, fullSender, arrivalWall)
     if not onPayloadFn then return end
     local mNow = A.MonoTime()
+    local wNow = A.Num(arrivalWall) or A.Now()
     if mNow ~= frameBudget.monoAt then
         frameBudget.monoAt = mNow
         frameBudget.spentMs = 0
     end
     if A.InLockdown() or frameBudget.spentMs >= MAX_VERIFY_MS_PER_FRAME then
         local tier = peekInboundTier(payload)
-        local entry = { payload = payload, chan = chan, sender = fullSender, at = mNow, tier = tier }
-        if deferredTotal < DEFERRED_IN_MAX then
-            pushDeferred(fullSender, entry)
-        elseif tier >= 1 and deferredForeignCount > DEFERRED_FOREIGN_SOFT_MAX and evictExcessForeignDeferred() then
-            W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
-            pushDeferred(fullSender, entry)
-        elseif tier == 0 and deferredForeignCount >= DEFERRED_FOREIGN_SOFT_MAX then
-            W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
-        else
-            local myCnt = deferredBySender[fullSender] and #deferredBySender[fullSender] or 0
-            if myCnt < DEFERRED_PER_SENDER_FAIR then
-                local victim, victimLen = nil, DEFERRED_PER_SENDER_FAIR
-                for i = 1, #deferredOrder do
-                    local s = deferredOrder[i]
-                    local sq = deferredBySender[s]
-                    if sq and #sq > victimLen then
-                        victim = s
-                        victimLen = #sq
-                    end
-                end
-                if victim then
-                    local vq = deferredBySender[victim]
-                    local vIdx = #vq
-                    for j = #vq, 1, -1 do
-                        if vq[j].tier == 0 then vIdx = j; break end
-                    end
-                    popDeferredAt(victim, vIdx)
-                    W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
-                    pushDeferred(fullSender, entry)
-                elseif tier >= 1 and deferredForeignCount > 0 and evictExcessForeignDeferred() then
-                    W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
-                    pushDeferred(fullSender, entry)
-                else
-                    W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
-                end
-            else
-                W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
-            end
-        end
+        enqueueDeferredEntry(fullSender, {
+            payload = payload,
+            chan = chan,
+            sender = fullSender,
+            at = mNow,
+            wallAt = wNow,
+            tier = tier,
+        })
         return
     end
     local t0 = profMs()
     onPayloadFn(payload, chan, fullSender)
+    frameBudget.spentMs = frameBudget.spentMs + max(0, profMs() - t0)
+end
+
+local function deliverV2ItemBounded(it, chan, fullSender, mNow, wNow)
+    if not onPayloadFn or not it or it.invalid then return end
+    if mNow ~= frameBudget.monoAt then
+        frameBudget.monoAt = mNow
+        frameBudget.spentMs = 0
+    end
+    if A.InLockdown() or frameBudget.spentMs >= MAX_VERIFY_MS_PER_FRAME then
+        it.ts = nil -- force DrainDeferred to reconstruct ts10/ts21 from entry.wallAt!
+        enqueueDeferredEntry(fullSender, {
+            v2Item = it,
+            chan = chan,
+            sender = fullSender,
+            at = mNow,
+            wallAt = wNow,
+            tier = peekV2ItemTier(it),
+        })
+        return
+    end
+    local t0 = profMs()
+    dispatchV2ItemNow(it, chan, fullSender, nil, wNow)
     frameBudget.spentMs = frameBudget.spentMs + max(0, profMs() - t0)
 end
 
@@ -1537,7 +3207,11 @@ function W.DrainDeferred()
             else
                 deferredCursor = (deferredCursor % #deferredOrder) + 1
             end
-            onPayloadFn(item.payload, item.chan, item.sender, item.at)
+            if item.v2Item then
+                dispatchV2ItemNow(item.v2Item, item.chan, item.sender, item.at, item.wallAt)
+            else
+                onPayloadFn(item.payload, item.chan, item.sender, item.at)
+            end
             if profMs() - startMs >= MAX_VERIFY_MS_PER_FRAME then break end
         end
     end
@@ -1546,9 +3220,11 @@ end
 
 function W.PruneReassembly(now)
     now = now or A.MonoTime()
+    local ttl = W.REASSEMBLY_TTL or 45
     for k, r in pairs(reassembly) do
-        if now - r.at > 45 then reassembly[k] = nil end
+        if now - r.at > ttl then reassembly[k] = nil end
     end
+    v2.pruneReTable(v2.reassembly, now)
 end
 
 function W.ReceiveFrame(prefix, text, chan, sender)
@@ -1556,7 +3232,7 @@ function W.ReceiveFrame(prefix, text, chan, sender)
         W.stats.droppedSecret = W.stats.droppedSecret + 1
         return
     end
-    if prefix ~= A.PREFIX or type(text) ~= "string" or type(sender) ~= "string" then return end
+    if prefix ~= A.PREFIX or type(text) ~= "string" or type(chan) ~= "string" or chan == "" or type(sender) ~= "string" or sender == "" then return end
     if (A.IsEnabled and not A.IsEnabled()) or (not A.IsEnabled and not A.DB().cfg.enabled) then return end
     local maxAllowed = (chan == "BNET") and 4096 or 260
     if #text == 0 or #text > maxAllowed then return end
@@ -1566,6 +3242,7 @@ function W.ReceiveFrame(prefix, text, chan, sender)
 
     -- Per-sender inbound flood rate limiter (2,500 B / 10 s leaky bucket)
     local mNow = A.MonoTime()
+    local wNow = A.Now()
     local ir = inboundRate[fullSender]
     if not ir then
         ir = { lastAt = mNow, bytes = 0 }
@@ -1584,20 +3261,75 @@ function W.ReceiveFrame(prefix, text, chan, sender)
     W.stats.framesRecv = W.stats.framesRecv + 1
     W.stats.bytesRecv = W.stats.bytesRecv + #text
 
+    -- Distinguish Wire-v2 (first byte 0x80..0xFF or 0x02) vs reserved (0x01, 0x03..0x08) vs Wire-v1 (0x09..0x7F)
+    local fb = byte(text, 1)
+    if fb < 9 or fb >= 128 then
+        local v2Lim = min((chan == "BNET") and W.MAX_BNET_FRAME or W.MAX_FRAME, W.MAX_FRAME or 250, 250)
+        if #text > v2Lim then return end
+        local raw = W.Unmask(text)
+        if not raw then return end
+        local authSender = (chan ~= "BNET") and fullSender or nil
+        local okD, ents = pcall(W.DecodeRaw, raw, { now = wNow, sender = authSender, deferTs = true })
+        if not okD or type(ents) ~= "table" then return end
+        for idxE = 1, #ents do
+            local ent = ents[idxE]
+            if ent.t == "item" then
+                if not ent.it.invalid then
+                    deliverV2ItemBounded(ent.it, chan, fullSender, mNow, wNow)
+                end
+            elseif ent.t == "legacy" or ent.t == "ephem" then
+                local pl = ent.payload
+                local pb = byte(pl, 1)
+                if pb and pb >= 9 and pb <= 127 and not find(pl, NUL, 1, true) and sub(pl, 1, 2) ~= "C\t" and sub(pl, 1, 2) ~= "M\t" then
+                    deliverBounded(pl, chan, fullSender, wNow)
+                end
+            elseif ent.t == "chunk" then
+                local assembled, chWall = W.Feed(v2.reassembly, fullSender, ent, mNow, wNow)
+                if assembled then
+                    W.stats.chunksReassembled = W.stats.chunksReassembled + 1
+                    local useWall = chWall or wNow
+                    local okR, rEnts = pcall(W.DecodeRaw, assembled, { now = useWall, sender = authSender, deferTs = true })
+                    if okR and type(rEnts) == "table" and #rEnts == 1 then
+                        local rEnt = rEnts[1]
+                        if rEnt.t == "item" and not rEnt.it.invalid then
+                            deliverV2ItemBounded(rEnt.it, chan, fullSender, mNow, useWall)
+                        elseif rEnt.t == "legacy" or rEnt.t == "ephem" then
+                            local pl = rEnt.payload
+                            local pb = byte(pl, 1)
+                            if pb and pb >= 9 and pb <= 127 and not find(pl, NUL, 1, true) and sub(pl, 1, 2) ~= "C\t" and sub(pl, 1, 2) ~= "M\t" then
+                                deliverBounded(pl, chan, fullSender, useWall)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return
+    end
+
     if sub(text, 1, 2) == "C\t" then
         local mid, idxS, totS, slice = string.match(text, "^C\t([%w_%-]+)\t(%d+)\t(%d+)\t(.*)$")
         local i, tot = tonumber(idxS), tonumber(totS)
-        if not (mid and i and tot and slice) or i < 1 or tot < 2 or tot > W.MAX_CHUNKS or i > tot then return end
+        if not (mid and i and tot and slice) or #mid > 16 or #slice == 0 or #slice > maxAllowed or i < 1 or tot < 2 or tot > W.MAX_CHUNKS or i > tot then return end
+        local ttl = W.REASSEMBLY_TTL or 45
         local rk = fullSender .. ":" .. mid
         local r = reassembly[rk]
+        if r and (mNow - r.at > ttl) then
+            reassembly[rk] = nil
+            r = nil
+        end
         if not r then
-            -- Cap concurrent open reassemblies per sender to 3
+            -- Cap concurrent open reassemblies per sender to 3 (pruning stale > 45 s entries first)
             local openForSender = 0
-            for k in pairs(reassembly) do
-                if sub(k, 1, #fullSender + 1) == fullSender .. ":" then openForSender = openForSender + 1 end
+            for k, entry in pairs(reassembly) do
+                if mNow - entry.at > ttl then
+                    reassembly[k] = nil
+                elseif sub(k, 1, #fullSender + 1) == fullSender .. ":" then
+                    openForSender = openForSender + 1
+                end
             end
             if openForSender >= 3 then return end
-            r = { tot = tot, got = 0, parts = {}, at = mNow }
+            r = { tot = tot, got = 0, parts = {}, at = mNow, wallAt = wNow }
             reassembly[rk] = r
         end
         if r.tot ~= tot then reassembly[rk] = nil; return end
@@ -1610,7 +3342,7 @@ function W.ReceiveFrame(prefix, text, chan, sender)
             reassembly[rk] = nil
             local assembled = concat(r.parts)
             W.stats.chunksReassembled = W.stats.chunksReassembled + 1
-            deliverBounded(assembled, chan, fullSender)
+            deliverBounded(assembled, chan, fullSender, r.wallAt)
         end
         return
     end
@@ -1628,10 +3360,10 @@ function W.ReceiveFrame(prefix, text, chan, sender)
             if not len or len < 1 or len > 260 or colon + len > n then break end
             local part = sub(text, colon + 1, colon + len)
             if #part ~= len then break end
-            deliverBounded(part, chan, fullSender)
+            deliverBounded(part, chan, fullSender, wNow)
             pos = colon + len + 1
         end
         return
     end
-    deliverBounded(text, chan, fullSender)
+    deliverBounded(text, chan, fullSender, wNow)
 end

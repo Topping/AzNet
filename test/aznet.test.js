@@ -1454,3 +1454,253 @@ test('21. Slice 2 Receive-side soft quotas (spare vs pressured + deferredIn) and
   const wFrame = bus.wireLog.slice(wMark).find(f => f.from === 'Bob Forever' && f.text.includes('W\t'));
   assert.ok(wFrame && wFrame.text.includes(m13.scId1), 'W missing-key slice prioritizes registered app ID ahead of 10 noisy IDs');
 });
+
+test('22. Slice 3 Wire-v2 mask framing (0x00/0x01/|/\\n/\\r/high-byte safety & <=248B escape cap) and v2T P/R/V/D + E0 round-trip across scopes', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: 'G1' });
+  const bob = bus.addNode('Bob', { guild: 'G1' });
+  for (const n of [alice, bob]) {
+    n.party = 'P1';
+    const peerName = n === alice ? 'Bob Forever' : 'Alice Forever';
+    n.exec(`function IsInGroup(cat) return cat ~= 2 end
+      C_FriendList = { GetNumFriends = function() return 1 end,
+        GetFriendInfoByIndex = function() return { name = ${JSON.stringify(peerName)}, connected = true, mobile = false } end,
+        GetFriendInfo = function() return { name = ${JSON.stringify(peerName)}, connected = true, mobile = false } end }`);
+  }
+  const maskRes = alice.json(`(function()
+    local W = AzNet.Wire
+    local nasty = "\\0\\1|\\n\\r\\t~\\127\\128\\255hello\\0world|Tbad|t"
+    local mf = assert(W.Mask(nasty))
+    local hi = {}; for v = 128, 255 do hi[#hi + 1] = string.char(v) end; hi = table.concat(hi)
+    local r249, r248 = hi .. string.rep("a", 249 - 128), hi .. string.rep("a", 248 - 128)
+    local f249, why249 = W.Mask(r249)
+    local f248 = assert(W.Mask(r248))
+    local p1 = W.EncodeControl(W.X.GREASE, hi)
+    local p2 = W.EncodeControl(W.X.GREASE, string.rep("z", 249 - #p1 - 2))
+    local st = {}
+    local splitFrames = assert(W.Pack({ { ctl = p1, t = 0 }, { ctl = p2, t = 0 } }, { now = AzNet.Now() }, { stats = st }))
+    local lone249 = W.EncodeControl(W.X.GREASE, hi .. string.rep("q", 249 - 128 - 3))
+    local chFrames = assert(W.Pack({ { ctl = lone249, t = 0 } }, { now = AzNet.Now() }, {}))
+    local re, reOut = W.NewReassembly(), nil
+    for _, cf in ipairs(chFrames) do
+      for _, e in ipairs(assert(W.DecodeFrame(cf, { now = AzNet.Now() }))) do if e.t == "chunk" then reOut = W.Feed(re, "S", e, 10) or reOut end end
+    end
+    return {
+      nastyOk = (W.Unmask(mf) == nasty) and not mf:find("\\0", 1, true) and mf:byte(1) >= 128 and #mf == #nasty + 1,
+      f249Nil = (f249 == nil and why249 == "nomask"),
+      f248Ok = (#f248 == 250 and f248:byte(1) == 2 and not f248:find("\\0", 1, true) and W.Unmask(f248) == r248),
+      splitCnt = #splitFrames, maskSplit = st.maskSplit, splitMax = math.max(#splitFrames[1], #splitFrames[2]),
+      chCnt = #chFrames, reMatch = (reOut == lone249),
+      resDrop = (select(2, W.DecodeFrame("\\1abc", { now = AzNet.Now() })) == "reserved") and (select(2, W.DecodeFrame("\\7abc", { now = AzNet.Now() })) == "reserved") and (select(2, W.DecodeFrame("\\0abc", { now = AzNet.Now() })) == "nul"),
+    }
+  end)()`);
+  assert.deepEqual([maskRes.nastyOk, maskRes.f249Nil, maskRes.f248Ok, maskRes.splitCnt, maskRes.maskSplit, maskRes.chCnt, maskRes.reMatch, maskRes.resDrop],
+    [true, true, true, 2, 1, 2, true, true]);
+  assert.ok(maskRes.splitMax <= 250);
+  alice.exec('local W = AzNet.Wire; W.PACK = true; W.SetChannelV2("GUILD", true); W.SetChannelV2("PARTY", true); W.SetPeerFeatures("Bob Forever", W.FEAT_V2)');
+  bob.exec('__ephem = {}; AzNet.OnEphemeral(function(e) __ephem[#__ephem + 1] = e end)');
+  const mark = bus.wireLog.length;
+  const rt = alice.json(`(function()
+    local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
+    local customApp = assert(AzNet.RegisterApp({ id = "raidloot" }))
+    local ids = {}
+    for _, sc in ipairs({ "realm", "guild", "group", "friends" }) do
+      local p = assert(customApp.PublishPost({ scope = sc, board = "raid", title = "T_" .. sc, body = "Pipe | and \\n line " .. sc, tags = { "v2" } }))
+      local r = assert(customApp.PublishReply({ scope = sc, root = p.id, body = "Reply " .. sc }))
+      assert(customApp.Vote(p.id, 1, { scope = sc, signApp = (sc == "guild" or sc == "friends") }))
+      local pDel = assert(AzNet.PublishPost({ app = "scrolls", scope = sc, board = "tavern", title = "Del_" .. sc, body = "gone" }))
+      assert(AzNet.Delete(pDel.id, { scope = sc, app = "scrolls", signApp = (sc == "group") }))
+      ids[sc] = { p = p.id, r = r.id, d = pDel.id }
+    end
+    local ghostId = C.HashId("ghost-target-99", 12)
+    assert(customApp.Vote(ghostId, -1))
+    assert(AzNet.SendEphemeral("raidloot", "guild", "boss pull now", { key = "pull" }))
+    local pr, pu, ki = C.GenerateKeyPair("mcd")
+    local auth, ts = "McDonald2 \\195\\137lowen AbCdEfGhIjKlMnOpQrStUvWx", AzNet.Now()
+    local pw = S.BuildBodyWire("P", { app = "lfg", board = "custom_bd", title = "Hook", body = "Body" })
+    local pow = C.MintPoW(S.EnvStem("P", auth, ki, ts, pw), 6)
+    local sig = C.Sign(pr, pu, S.EnvSignString("P", auth, ki, ts, pow, pw))
+    local it = assert(W.FromV1({ kind = "P", scope = "realm", author = auth, kid = ki, pub = pu, ts = ts, pow = pow, sig = sig, wire = pw }))
+    W.FEAT_AZTEXT = true; W.TextModels[5] = { mock = true }
+    AzNet.AzText = { Encode = function(_, f) if f[2] == "Hook" then return nil end return "\\2\\3" end, Decode = function() return nil end }
+    local bFallback, _, _, wasCoded = assert(W.EncodeItem(it, { now = ts, text = { id = 5, M = W.TextModels[5] } }, W.NewFrameState()))
+    W.FEAT_AZTEXT = false; W.TextModels[5] = nil; AzNet.AzText = nil
+    local decFallback = assert(W.DecodeFrame(assert(W.Mask(bFallback)), { now = ts }))[1].it
+    return { ids = ids, ghostId = ghostId, wasCoded = wasCoded, nameRt = (decFallback.author == auth and W.ToV1(decFallback).wire == pw) }
+  end)()`);
+  bus.tickAll(16, 0.3);
+
+  const v2Sent = bus.wireLog.slice(mark).filter(f => f.from === 'Alice Forever');
+  assert.ok(v2Sent.length > 0 && v2Sent.every(f => (f.text.charCodeAt(0) >= 128 || f.text.charCodeAt(0) === 2) && f.text.length <= 250 && !f.text.includes('\0')),
+    'All frames on v2 links use mask framing <= 250B with zero NULs');
+  assert.deepEqual([rt.wasCoded, rt.nameRt], [false, true]);
+
+  const bobState = bob.json(`(function()
+    local S, okScopes = AzNet.Store, {}
+    local map = { realm = { ${luaStr(rt.ids.realm.p)}, ${luaStr(rt.ids.realm.r)}, ${luaStr(rt.ids.realm.d)} },
+      guild = { ${luaStr(rt.ids.guild.p)}, ${luaStr(rt.ids.guild.r)}, ${luaStr(rt.ids.guild.d)} },
+      group = { ${luaStr(rt.ids.group.p)}, ${luaStr(rt.ids.group.r)}, ${luaStr(rt.ids.group.d)} },
+      friends = { ${luaStr(rt.ids.friends.p)}, ${luaStr(rt.ids.friends.r)}, ${luaStr(rt.ids.friends.d)} } }
+    for sc, ids in pairs(map) do
+      local p, r = AzNet.GetPost(ids[1]), AzNet.GetReply(ids[2])
+      okScopes[sc] = (p ~= nil and p.scope == sc and r ~= nil and r.scope == sc and AzNet.GetPost(ids[3]) == nil and AzNet.GetScore(ids[1]).up == 1)
+    end
+    local ghostSlot = S.MakeEnvId("V", "Alice Forever", ${JSON.stringify(alice.json('AzNet.Identity().kid'))}, 0, ${luaStr(rt.ghostId + '\t-1')})
+    return { okScopes = okScopes, ghostApp = S.EnvApp(S.RawEnvelope(ghostSlot)), ephemApp = __ephem[1] and __ephem[1].app, rejSig = S.stats.rejectedSig }
+  end)()`);
+  assert.deepEqual(bobState, { okScopes: { realm: true, guild: true, group: true, friends: true }, ghostApp: 'raidloot', ephemApp: 'raidloot', rejSig: 0 });
+});
+
+test('23. Slice 3 ts10 + deferredIn wallAt vs MonoTime skew safety, encode-at-send freshness, and 45s Feed reassembly TTL', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: 'G1' });
+  const bob = bus.addNode('Bob', { guild: 'G1' });
+  alice.exec('AzNet.Wire.SetChannelV2("GUILD", true); AzNet.Wire.SetPeerFeatures("Bob Forever", AzNet.Wire.FEAT_V2)');
+  bob.exec('__wallOffset = 0; function GetServerTime() return math.floor(__mock.t) + 1700000000 + __wallOffset end');
+
+  const frameInfo = alice.json(`(function()
+    local S, W = AzNet.Store, AzNet.Wire
+    local p = assert(S.CreateSigned("P", { app = "scrolls", board = "tavern", title = "LockdownTs10", body = "Skew safe" }))
+    local b, _, T = assert(W.EncodeItem(assert(W.FromV1(p)), { now = AzNet.Now(), sender = "Alice Forever" }, W.NewFrameState()))
+    return { id = p.id, ts = p.ts, T = T, frame = W.Mask(b) }
+  end)()`);
+  assert.equal(frameInfo.T, 3, 'Fresh post uses 10-bit ts10 encoding (T=3)');
+
+  bob.exec('__node.combat = true');
+  bob.deliverAddon('AzNet1', frameInfo.frame, 'GUILD', 'Alice Forever');
+  const peeked = bob.json('AzNet.Wire.PeekDeferred()');
+  assert.ok(peeked.length === 1 && peeked[0].at < 10000 && peeked[0].wallAt >= 1700000000, 'deferredIn keeps at=MonoTime() and separate wallAt=Now()');
+
+  bob.exec('__mock.t = __mock.t + 4; __wallOffset = 1900; __node.combat = false; AzNet.Wire.DrainDeferred()');
+  assert.deepEqual(bob.json(`(function() local p = AzNet.GetPost(${luaStr(frameInfo.id)}); return { got = p ~= nil, ts = p and p.ts, rej = AzNet.Store.stats.rejectedSig } end)()`),
+    { got: true, ts: frameInfo.ts, rej: 0 });
+
+  alice.exec('__node.combat = true; __postQueued = assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "Queued800", body = string.rep(" WaitInQueueChunk ", 16) })).id');
+  bob.exec('__mock.t = __mock.t + 796; __wallOffset = 0');
+  alice.exec('__mock.t = __mock.t + 800; __node.combat = false; AzNet.Wire.SetLockdownHold(nil); AzNet.Wire.Flush()'); bus.tickAll(4, 0.3);
+  assert.equal(bob.json(`AzNet.GetPost(${luaStr(alice.json('__postQueued'))}) ~= nil`), true, 'Queued chunked item flushed 800s later encodes as ts21 at send time');
+
+  const ttlRes = bob.json(`(function()
+    local W, re = AzNet.Wire, AzNet.Wire.NewReassembly()
+    assert(W.Feed(re, "PeerA", { msgId = 10, idx = 1, tot = 2, slice = "part1" }, 100, 1700000100) == nil)
+    local expOut = W.Feed(re, "PeerA", { msgId = 10, idx = 2, tot = 2, slice = "part2" }, 146, 1700000146)
+    for m = 1, 3 do W.Feed(re, "PeerB", { msgId = m, idx = 1, tot = 2, slice = "stale" }, 200, 1700000200) end
+    local c1 = W.Feed(re, "PeerB", { msgId = 99, idx = 1, tot = 2, slice = "freshA" }, 246, 1700000246)
+    local c2 = W.Feed(re, "PeerB", { msgId = 99, idx = 2, tot = 2, slice = "freshB" }, 280, 1700000280)
+    return { expNil = (expOut == nil), freshOk = (c1 == nil and c2 == "freshAfreshB") }
+  end)()`);
+  assert.deepEqual(ttlRes, { expNil: true, freshOk: true });
+});
+
+test('24. Slice 3 Self-delimiting multi-item bundles, CHUNK+ tail packing, TEXT_CAP <= 1400, and pendingExt per-item clearing', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: 'G1' });
+  const bob = bus.addNode('Bob', { guild: 'G1' });
+  alice.exec('local W = AzNet.Wire; W.PACK = true; W.SetPeerFeatures("Bob Forever", W.FEAT_V2)');
+
+  const mark = bus.wireLog.length;
+  const packInfo = alice.json(`(function()
+    local C, S, W, now = AzNet.Crypto, AzNet.Store, AzNet.Wire, AzNet.Now()
+    local pLong = assert(S.CreateSigned("P", { app = "scrolls", board = "tavern", title = "LongChunkedPostTitle", body = string.rep(" UniqueChunkTokenX9 ", 11) }))
+    local v1 = assert(S.CreateSigned("V", { target = pLong.id, val = 1, app = "scrolls" }))
+    W.Enqueue(W.EncodeEnvelope(pLong), "WHISPER", "Bob Forever", W.PRI_LOW, pLong.id, true)
+    W.Enqueue(W.EncodeEnvelope(v1), "WHISPER", "Bob Forever", W.PRI_LOW, v1.id, true)
+    W.Flush()
+    local dParts, sParts = {}, {}
+    local sPr, sPu, sKi = C.GenerateKeyPair("sameV")
+    for i = 1, 5 do
+      local vw = C.HashId("tgt" .. i, 12) .. "\\t1"
+      local sv = { kind = "V", author = "SameVoter Forever", kid = sKi, pub = sPu, ts = now, pow = "A", sig = C.Sign(sPr, sPu, S.EnvSignString("V", "SameVoter Forever", sKi, now, "A", vw)), wire = vw, app = "scrolls" }
+      sParts[i] = { it = assert(W.FromV1(sv)), t = 0, now = now }
+      if i <= 3 then
+        local pr, pu, ki = C.GenerateKeyPair("dv" .. i)
+        local a = "Voter" .. i .. " Forever"
+        local dv = { kind = "V", author = a, kid = ki, pub = pu, ts = now, pow = "A", sig = C.Sign(pr, pu, S.EnvSignString("V", a, ki, now, "A", vw)), wire = vw, app = "scrolls" }
+        dParts[i] = { it = assert(W.FromV1(dv)), t = 0, now = now }
+      end
+    end
+    return { pId = pLong.id, distFrames = #assert(W.Pack(dParts, { now = now }, {})), sameFrames = #assert(W.Pack(sParts, { now = now, sender = "SameVoter Forever" }, {})) }
+  end)()`);
+  const whisperSent = bus.wireLog.slice(mark).filter(f => f.from === 'Alice Forever' && f.chatType === 'WHISPER');
+  assert.equal(whisperSent.length, 2, '2-chunk post + companion vote packed into 2 frames (CHUNK + [CHUNK+, V]) instead of 3');
+  assert.deepEqual([packInfo.distFrames, packInfo.sameFrames], [1, 1]);
+  assert.equal(bob.json(`AzNet.GetPost(${luaStr(packInfo.pId)}) ~= nil and AzNet.GetScore(${luaStr(packInfo.pId)}).up == 1`), true);
+
+  const guardRes = bob.json(`(function()
+    local S, W, now = AzNet.Store, AzNet.Wire, AzNet.Now()
+    local b1 = assert(W.EncodeItem(assert(W.FromV1(S.CreateSigned("P", { app = "scrolls", board = "tavern", title = "Valid1", body = "Body1" }))), { now = now }, W.NewFrameState()))
+    local p2 = S.CreateSigned("P", { app = "scrolls", board = "tavern", title = "Valid2", body = "Body2" })
+    local p3 = S.CreateSigned("P", { app = "scrolls", board = "tavern", title = "Valid3", body = "Body3" })
+    local b2 = assert(W.EncodeItem(assert(W.FromV1(p2)), { now = now }, W.NewFrameState()))
+    local b3 = assert(W.EncodeItem(assert(W.FromV1(p3)), { now = now }, W.NewFrameState()))
+    local overEnts, overErr = W.DecodeRaw(b1:sub(1, #b1 - 13) .. "\\144\\003" .. string.rep("T", 400) .. "\\154\\008" .. string.rep("B", 1050), { now = now })
+    local extItem, grease = W.EncodeControl(W.X.EXT, "\\001\\001x"), W.EncodeControl(W.X.GREASE, "zz")
+    local entsA, entsB = assert(W.DecodeRaw(extItem .. b1 .. b2, { now = now })), assert(W.DecodeRaw(extItem .. grease .. b3, { now = now }))
+    local entsC, errC = W.DecodeRaw(extItem .. extItem .. b1, { now = now })
+    return {
+      overRejected = (#overEnts == 0 and overErr == "textcap"), a1Invalid = (entsA[1].it.invalid == "ext on v2T"),
+      a2Clean = (entsA[2].it.invalid == nil and W.ToV1(entsA[2].it).wire == p2.wire),
+      b3Clean = (entsB[2].it.invalid == nil and W.ToV1(entsB[2].it).wire == p3.wire),
+      dblExtRejected = (#entsC == 0 and errC == "ext"),
+    }
+  end)()`);
+  assert.deepEqual(guardRes, { overRejected: true, a1Invalid: true, a2Clean: true, b3Clean: true, dblExtRejected: true });
+});
+
+test('25. Slice 3 Mixed v1 <-> v2 peer interoperability and deterministic malformed/fuzz sanity (zero Lua errors)', () => {
+  const bus = createMeshBus();
+  const v2Alice = bus.addNode('Alice', { guild: null });
+  const bridgeBob = bus.addNode('Bob', { guild: 'MixedG' });
+  const v1Carol = bus.addNode('Carol', { guild: 'MixedG' });
+  for (const [me, fr] of [[v2Alice, 'Bob Forever'], [bridgeBob, 'Alice Forever']]) {
+    me.exec(`C_FriendList = { GetNumFriends = function() return 1 end,
+      GetFriendInfoByIndex = function() return { name = ${JSON.stringify(fr)}, connected = true, mobile = false } end,
+      GetFriendInfo = function() return { name = ${JSON.stringify(fr)}, connected = true, mobile = false } end }`);
+  }
+  v2Alice.exec('AzNet.Wire.PACK = true; AzNet.Wire.SetPeerFeatures("Bob Forever", AzNet.Wire.FEAT_V2)');
+  bridgeBob.exec('AzNet.Wire.PACK = true; AzNet.Wire.SetPeerFeatures("Alice Forever", AzNet.Wire.FEAT_V2)');
+
+  const pAlice = v2Alice.json('assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "FromV2", body = "Bridged to v1" }))');
+  const pCarol = v1Carol.json('assert(AzNet.PublishPost({ app = "scrolls", board = "tavern", title = "FromV1", body = "Bridged to v2" }))');
+  v2Alice.exec(`assert(AzNet.Vote(${luaStr(pAlice.id)}, 1, { app = "scrolls", signApp = true }))`);
+  for (let r = 0; r < 45; r++) {
+    if (r % 10 === 0) { v2Alice.exec('AzNet.SyncNow()'); bridgeBob.exec('AzNet.SyncNow()'); v1Carol.exec('AzNet.SyncNow()'); }
+    bus.tickAll(4, 0.5);
+    const dA = v2Alice.json('AzNet.Store.Digest()');
+    if (dA === bridgeBob.json('AzNet.Store.Digest()') && dA === v1Carol.json('AzNet.Store.Digest()')) break;
+  }
+  const dAlice = v2Alice.json('AzNet.Store.Digest()');
+  assert.equal(bridgeBob.json('AzNet.Store.Digest()'), dAlice);
+  assert.equal(v1Carol.json('AzNet.Store.Digest()'), dAlice);
+  assert.equal(v1Carol.json(`AzNet.GetScore(${luaStr(pAlice.id)}).up`), 1);
+  assert.equal(v2Alice.json(`AzNet.GetPost(${luaStr(pCarol.id)}) ~= nil`), true);
+
+  const fuzzRes = v2Alice.json(`(function()
+    local W, S = AzNet.Wire, AzNet.Store
+    local preAcc, seed = S.stats.accepted, 1337
+    W.INBOUND_MAX_BYTES = 1e9
+    local function rnd(n) seed = (seed * 1103515245 + 12345) % 2147483648; return (math.floor(seed / 65536) % n) + 1 end
+    local baseBytes = assert(W.EncodeItem(assert(W.FromV1(S.RawEnvelope(${luaStr(pAlice.id)}))), { now = AzNet.Now() }, W.NewFrameState()))
+    for _, nf in ipairs({
+      W.Mask(W.EncodeLegacy(W.Mask(baseBytes))),
+      W.Mask(W.EncodeChunk(7, 1, 2, W.EncodeChunk(8, 1, 2, "x", true), true)),
+      W.Mask(string.char(5 * 32 + 28, 3) .. "abc" .. string.char(6 * 32 + 3, 2) .. "xy"),
+      W.Mask(string.char(7 * 32 + 2, 255, 255, 127) .. "short"),
+    }) do if nf then W.DecodeFrame(nf, { now = AzNet.Now() }); W.ReceiveFrame("AzNet1", nf, "WHISPER", "Fuzzer Forever") end end
+    for i = 1, 600 do
+      local m, raw = i % 6, nil
+      if m == 0 then local t = {}; for j = 1, rnd(248) do t[j] = string.char(rnd(256) - 1) end; raw = table.concat(t)
+      elseif m == 1 then raw = baseBytes:sub(1, rnd(#baseBytes))
+      elseif m == 2 then local pos = rnd(#baseBytes); raw = baseBytes:sub(1, pos - 1) .. string.char((baseBytes:byte(pos) + rnd(255)) % 256) .. baseBytes:sub(pos + 1)
+      elseif m == 3 then local t = {}; for j = 1, rnd(120) do t[j] = string.char(127 + rnd(128)) end; raw = table.concat(t)
+      elseif m == 4 then local rf = string.char(rnd(8)) .. "res"; W.DecodeFrame(rf, { now = AzNet.Now() }); W.ReceiveFrame("AzNet1", rf, "WHISPER", "Fuzzer Forever")
+      else raw = W.EncodeControl(rnd(31), string.rep("x", rnd(40))) .. baseBytes:sub(1, rnd(30)) end
+      local mf = (raw and #raw > 0 and #raw <= 249) and W.Mask(raw) or nil
+      if mf then W.DecodeFrame(mf, { now = AzNet.Now() }); W.ReceiveFrame("AzNet1", mf, "WHISPER", "Fuzzer Forever") end
+    end
+    local fails = 0; for _ in pairs(AzNet.failures) do fails = fails + 1 end
+    return { acceptedDelta = S.stats.accepted - preAcc, fails = fails }
+  end)()`);
+  assert.deepEqual(fuzzRes, { acceptedDelta: 0, fails: 0 });
+});
+
