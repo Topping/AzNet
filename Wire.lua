@@ -306,8 +306,8 @@ do
     W.FEAT_LEGACY = 1
     W.FEAT_V2 = 2
     W.FEAT_GCS = 8
-    W.FEAT_AZTEXT = false
-    A.FEAT_LEGACY, A.FEAT_V2, A.FEAT_GCS, A.FEAT_AZTEXT = 1, 2, 8, false
+    W.FEAT_AZTEXT = true
+    A.FEAT_LEGACY, A.FEAT_V2, A.FEAT_GCS, A.FEAT_AZTEXT = 1, 2, 8, true
     W.FORCE_V2 = false
     W.TextModels = {}
     if A.AzText and type(A.AzText.Models) == "table" then

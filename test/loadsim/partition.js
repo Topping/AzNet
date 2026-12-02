@@ -98,10 +98,33 @@ function limitProfile(name) {
   return { name: key, ...p, unverified };
 }
 
+const { LuaEngine } = require('../sim/lib/engine-lua');
+const V2_TAG_TYPE = ['B', 'S', 'W', 'K', 'E:P', 'E:R', 'E:V', 'E:D', 'C:cont'];
+
+function v2UnmaskHex(u8) {
+  const n = u8.length;
+  if (n < 2) return '';
+  let off = 1, mask = u8[0];
+  if (mask === 2) {
+    if (n < 3) return '';
+    mask = 0; off = 2;
+  }
+  const lim = Math.min(n, off + 40);
+  let out = '';
+  for (let i = off; i < lim; i++) out += ((u8[i] ^ mask) & 255).toString(16).padStart(2, '0');
+  return out;
+}
+
 // Frame type of a wire frame (Uint8Array): first tab-separated field, envelopes split by kind.
 const TAB = 9;
 function frameType(text) {
   const c = text[0];
+  if (c >= 128 || c === 2) {
+    const ents = LuaEngine.dissectV2(latin1(text));
+    if (ents && ents.length === 1) return V2_TAG_TYPE[ents[0].tag] || 'C:cont';
+    if (ents && ents.length > 1) return 'M';
+    return 'C:cont';
+  }
   if (text[1] === TAB) {
     if (c === 69) return 'E:' + String.fromCharCode(text[2]);            // E \t kind \t ...
     if (c === 66 || c === 83 || c === 87 || c === 75) return String.fromCharCode(c); // B S W K
@@ -133,6 +156,24 @@ function latin1(u8) {
 // envelopes (one key per envelope VERSION - a changed vote is a new item), 'K|author:kid|0' for certs.
 function itemKey(text, type) {
   const len = text.length;
+  if (text[0] >= 128 || text[0] === 2) {
+    const ents = LuaEngine.dissectV2(latin1(text));
+    if (!ents || !ents.length) return null;
+    for (let k = 0; k < ents.length; k++) {
+      const e = ents[k];
+      if (e.legacy) {
+        const lu8 = Buffer.from(e.legacy, 'latin1');
+        const lt = frameType(lu8);
+        const lk = itemKey(lu8, lt);
+        if (lk) return lk;
+      } else if (e.tag >= 4 && e.tag <= 7) {
+        const kind = 'PRVD'[e.tag - 4];
+        const est = (kind === 'P' || kind === 'R') ? Math.max(24, Math.round((len - 64) * 1.8)) : 16;
+        return kind + '|v2:' + v2UnmaskHex(text) + '|' + est;
+      }
+    }
+    return null;
+  }
   if (type.charCodeAt(0) === 69 && type.length === 3) {   // E \t kind \t author \t kid \t ts \t pow \t sig \t wire
     let tabs = 0, s6 = -1;
     for (let i = 0; i < len; i++) {

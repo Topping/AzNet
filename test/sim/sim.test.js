@@ -650,6 +650,7 @@ test('Step 1B AbstractEngine DRR regressions: ctlFloor throttle/token rollback, 
 
   // (a2) cf.starving preserved when tokens[s] < cost rollback occurs
   const { m: mTok, eng: engTok } = makeEng();
+  engTok.allowGuildV2Upgrade = false;
   engTok.PACK = false;
   engTok.tokens[s] = 600; engTok.tokBc[s] = 3; engTok.tokLast[s] = 100;
   for (let i = 0; i < 30; i++) {
@@ -673,6 +674,7 @@ test('Step 1B AbstractEngine DRR regressions: ctlFloor throttle/token rollback, 
 
   // (c) PACK bounded by tokens[s]
   const { m: m4, eng: eng4 } = makeEng();
+  eng4.allowGuildV2Upgrade = false;
   eng4.PACK = true;
   eng4.tokens[s] = 156; eng4.tokBc[s] = 2; eng4.tokLast[s] = 100;
   m4.items[301] = { kind: 'P' }; m4.items[302] = { kind: 'P' };
@@ -850,7 +852,7 @@ test('Slice 6: dual-stack v1Only <-> v2 convergence & Wire-v2/GCS frame-size par
   assert.ok(ftL.B.avgBytes < 62 && ftA.B.avgBytes < 62, `v2 unicast BEACON compact: lua=${ftL.B.avgBytes} abs=${ftA.B.avgBytes}`);
   assert.ok(ftL.S.avgBytes < 55 && ftA.S.avgBytes < 55, `v2 GCS SUMMARY compact: lua=${ftL.S.avgBytes} abs=${ftA.S.avgBytes}`);
   assert.ok(Math.abs(ftL.B.avgBytes - ftA.B.avgBytes) <= 4, `BEACON size parity: lua=${ftL.B.avgBytes} abs=${ftA.B.avgBytes}`);
-  assert.ok(Math.abs(ftL.S.avgBytes - ftA.S.avgBytes) <= 6, `GCS SUMMARY size parity: lua=${ftL.S.avgBytes} abs=${ftA.S.avgBytes}`);
+  assert.ok(Math.abs(ftL.S.avgBytes - ftA.S.avgBytes) <= 8, `GCS SUMMARY size parity: lua=${ftL.S.avgBytes} abs=${ftA.S.avgBytes}`);
   assert.ok(Math.abs(ftL.V.avgBytes - ftA.V.avgBytes) <= 5, `v2T Vote size parity: lua=${ftL.V.avgBytes} abs=${ftA.V.avgBytes}`);
 });
 

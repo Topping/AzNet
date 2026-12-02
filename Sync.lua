@@ -641,7 +641,7 @@ end
 -------------------------------------------------------------------------------
 --  Beacon, Bloom Sync & Crowd-Safe Gossip Broadcasts
 -------------------------------------------------------------------------------
-Y.ALLOW_GUILD_V2_UPGRADE = false
+Y.ALLOW_GUILD_V2_UPGRADE = true
 
 function Y.MakeBeacon(forLegacyV1, featWord)
     local id = Store.EnsureIdentity()
@@ -680,9 +680,9 @@ end
 -- Dual-stack link capability resolver:
 --   * Explicit SetChannelV2 override wins (for direct Wire tests).
 --   * Point-to-point (WHISPER / BNET): uses target peer's negotiated feature word (conservative v1 until heard).
---   * Broadcast GUILD: conservative v1 fallback by default so silent/Trickle-suppressed, newly logged-in, roster-lagged,
---     or Trial/Veteran v1 guildmates are never stranded; when ALLOW_GUILD_V2_UPGRADE is enabled, upgrades ONLY if the
---     live online guild roster has >= 1 peer and 100% of online members have confirmed FEAT_V2 in this session.
+--   * Broadcast GUILD: when ALLOW_GUILD_V2_UPGRADE is enabled (pre-release default), uses v2 by default unless a v1
+--     peer has spoken or is known on the guild roster (in which case guildHasV1Peer / peerIsV1 immediately falls back
+--     to conservative v1); when active guild peers have spoken, intersects their advertised features via FeatOfAudience.
 local function resolveLinkFeat(chatType, target)
     local explicit = Wire.GetChannelV2(chatType)
     if explicit and explicit ~= Wire.FEAT_LEGACY then
@@ -697,29 +697,24 @@ local function resolveLinkFeat(chatType, target)
         return Wire.GetPeerFeatures(peerName)
     end
     if chatType == "GUILD" and Y.ALLOW_GUILD_V2_UPGRADE == true and isInGuild() then
-        refreshGuildOnline()
-        local fullSet = state.guildOnlineFull
-        local gCnt = state.guildOnlineCount or 0
-        if not fullSet or gCnt < 1 then
+        if state.guildHasV1Peer == true then
             return Wire.FEAT_LEGACY
         end
+        refreshGuildOnline()
+        local fullSet = state.guildOnlineFull
         for p in pairs(state.peerIsV1) do
-            if state.guildSessionPeers[p] or fullSet[p] then
+            if state.guildSessionPeers[p] or (fullSet and fullSet[p]) then
                 return Wire.FEAT_LEGACY
             end
         end
         local feats = {}
-        for member in pairs(fullSet) do
-            if not state.guildSessionPeers[member] or state.peerIsV1[member] then
-                return Wire.FEAT_LEGACY
-            end
-            local fw = state.guildPeerFeat[member] or Wire.GetPeerFeatures(member)
-            if not Wire.HasFeat(fw, Wire.FEAT_V2) then
+        for member, fw in pairs(state.guildPeerFeat) do
+            if state.peerIsV1[member] or not Wire.HasFeat(fw, Wire.FEAT_V2) then
                 return Wire.FEAT_LEGACY
             end
             feats[#feats + 1] = fw
         end
-        if #feats == 0 then return Wire.FEAT_LEGACY end
+        if #feats == 0 then return Wire.LocalFeatures() end
         return Wire.FeatOfAudience(feats)
     end
     return Wire.FEAT_LEGACY
@@ -833,9 +828,9 @@ local function buildV2BeaconForCtx(ctx, peerHint)
 
     if chatType == "GUILD" then
         if not isInGuild() then return nil end
-        local curOn = state.guildOnlineCount or 0
-        local seq = state.guildV2BeaconSeq or 1
-        local needFull = (seq <= 1) or (seq % 4 == 1) or (curOn ~= (state.guildLastOnlineCnt or 0))
+        -- Always include pub on GUILD broadcast beacons so cold-joining guildmates can pin the sender's key
+        -- immediately on the first beacon (matches engine-abstract.js needFull = true on CH.GUILD).
+        local needFull = true
         local gDig, gCnt = Store.GuildDigest()
         local gParts = (gCnt > 0) and Store.PartitionDigests("guild") or nil
         return Wire.EncodeBeacon({
@@ -2124,6 +2119,7 @@ local function processGuildBeaconState(sender, peerGDig, peerGCnt, peerGParts, c
             local gAt = mNow + 0.35 + random() * min(3.0, 0.6 + gCrowd * 0.08)
             if Wire.IsV2Dest("GUILD", nil) then
                 state.nextGuildBeacon = min(state.nextGuildBeacon or gAt, gAt)
+                return true
             else
                 state.nextGuildScopeBeacon = min(state.nextGuildScopeBeacon or gAt, gAt)
             end
@@ -2131,7 +2127,7 @@ local function processGuildBeaconState(sender, peerGDig, peerGCnt, peerGParts, c
     end
 end
 
-local function processAuthenticatedBeacon(chan, sender, kid, rawDigest, peerCount, peerBuckets, isLegacyV1, crowd, mNow, arrivedAt)
+local function processAuthenticatedBeacon(chan, sender, kid, rawDigest, peerCount, peerBuckets, isLegacyV1, crowd, mNow, arrivedAt, needGuildV2Reply)
     local myDigest, myCount = Store.Digest()
     local digest = rawDigest
     if isLegacyV1 then
@@ -2166,6 +2162,7 @@ local function processAuthenticatedBeacon(chan, sender, kid, rawDigest, peerCoun
                 local gAt = mNow + 0.35 + random() * 1.2
                 if Wire.IsV2Dest("GUILD", nil) then
                     state.nextGuildBeacon = min(state.nextGuildBeacon or gAt, gAt)
+                    needGuildV2Reply = true
                 else
                     state.nextGuildScopeBeacon = min(state.nextGuildScopeBeacon or gAt, gAt)
                 end
@@ -2217,7 +2214,9 @@ local function processAuthenticatedBeacon(chan, sender, kid, rawDigest, peerCoun
         state.slottedSync[sender] = nil
         state.peerFollowUp[sender] = nil
         state.peerStalePair[sender] = nil
-        suppressChannelTimer(chan, mNow, true)
+        if not (chan == "GUILD" and needGuildV2Reply) then
+            suppressChannelTimer(chan, mNow, true)
+        end
         return
     end
 
@@ -2487,10 +2486,11 @@ local function handleV2Control(ent, chan, sender, arrivedAt)
         rememberPeerParts(state.peerParts, "peerPartsCount", sender, b.digest, b.parts)
         local peerBuckets = (b.count > 0 and b.bSum and b.bCnt) and { sums = b.bSum, cnts = b.bCnt } or nil
         -- HARD SCOPE INVARIANT: guild digests & guild D1 partitions ONLY accepted on GUILD!
+        local needGuildV2Reply = false
         if chan == "GUILD" and isInGuild() and b.guildDigest then
-            processGuildBeaconState(sender, b.guildDigest, b.guildCount or 0, b.guildParts, crowd, mNow, false)
+            needGuildV2Reply = processGuildBeaconState(sender, b.guildDigest, b.guildCount or 0, b.guildParts, crowd, mNow, false) == true
         end
-        processAuthenticatedBeacon(chan, sender, kid, b.digest, b.count or 0, peerBuckets, false, crowd, mNow, arrivedAt)
+        processAuthenticatedBeacon(chan, sender, kid, b.digest, b.count or 0, peerBuckets, false, crowd, mNow, arrivedAt, needGuildV2Reply)
         return
     end
 

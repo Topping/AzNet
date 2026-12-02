@@ -1075,6 +1075,7 @@ function createConformanceWorld(isSuite = false) {
       if (!opts.realBudget) {
         exec('local W = AzNet.Wire; W.RATE_BYTES_PER_SEC = 600; W.BURST_BYTES = 1200; W.MSG_BURST = 10; W.MSG_PER_SEC = 10; W.WHISPER_TARGETS_PER_MIN = 50; W.PACK = false');
       }
+      exec('AzNet.Sync.ALLOW_GUILD_V2_UPGRADE = false');
 
       node.login = () => exec('__fire("PLAYER_LOGIN")');
       if (!opts.skipLogin) {

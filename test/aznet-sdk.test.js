@@ -4311,6 +4311,7 @@ describe('Step 1B Regression Tests (S1-11b M1-M3 DRR)', () => {
     // 1. CONTROL strict priority up to 70% cap vs backlogged APPS, plus 100% work conservation when APPS is empty
     const alice = w.addNode('Alice', { guild: 'G1', fastSig: true, realBudget: true });
     alice.exec(`
+      AzNet.Sync.ALLOW_GUILD_V2_UPGRADE = false
       assert(AzNet.RegisterApp({ id = "noisy" }))
       assert(AzNet.RegisterApp({ id = "scrolls" }))
       for i = 1, 25 do
@@ -4349,6 +4350,7 @@ describe('Step 1B Regression Tests (S1-11b M1-M3 DRR)', () => {
     // 2. Installed w=2 vs __foreign__ (multiple unregistered slugs + __unscoped__) w=1
     const bob = w.addNode('Bob', { guild: 'G1', realBudget: true });
     bob.exec(`
+      AzNet.Sync.ALLOW_GUILD_V2_UPGRADE = false
       assert(AzNet.RegisterApp({ id = "scrolls" }))
       local W = AzNet.Wire
       for i = 1, 16 do
@@ -4369,6 +4371,7 @@ describe('Step 1B Regression Tests (S1-11b M1-M3 DRR)', () => {
     // 3. Sole active app gets 100% of APPS bandwidth even with 5 apps registered
     const carol = w.addNode('Carol', { guild: 'G1', realBudget: true });
     carol.exec(`
+      AzNet.Sync.ALLOW_GUILD_V2_UPGRADE = false
       for i = 1, 5 do assert(AzNet.RegisterApp({ id = "app" .. i })) end
       for i = 1, 10 do
         AzNet.Wire.Enqueue("E\\tP\\tsole_" .. i .. "_" .. string.rep("a", 120), "GUILD", nil, AzNet.Wire.PRI_LOW, "sole_" .. i, true, { app = "app2", from = "P1" })
@@ -4386,6 +4389,7 @@ describe('Step 1B Regression Tests (S1-11b M1-M3 DRR)', () => {
 
     // 1. Per-neighbour M2 DRR fairness
     alice.exec(`
+      AzNet.Sync.ALLOW_GUILD_V2_UPGRADE = false
       assert(AzNet.RegisterApp({ id = "scrolls" }))
       local W = AzNet.Wire
       for i = 1, 20 do
@@ -4453,6 +4457,7 @@ describe('Step 1B Regression Tests (S1-11b M1-M3 DRR)', () => {
     const alice = w.addNode('Alice', { guild: 'G1', fastSig: true, realBudget: true });
 
     alice.exec(`
+      AzNet.Sync.ALLOW_GUILD_V2_UPGRADE = false
       assert(AzNet.RegisterApp({ id = "noisy" }))
       assert(AzNet.RegisterApp({ id = "scrolls" }))
       for i = 1, 8 do
@@ -4531,6 +4536,7 @@ describe('Step 1B Regression Tests (S1-11b M1-M3 DRR)', () => {
     // (a1) ctlFloor.starving preserved across SendAddonMessage throttle (3)
     const nThrottle = w.addNode('ThrottleCtl', { guild: 'G1', realBudget: true });
     nThrottle.exec(`
+      AzNet.Sync.ALLOW_GUILD_V2_UPGRADE = false
       assert(AzNet.RegisterApp({ id = "noisy" }))
       local W = AzNet.Wire
       W.PACK = false
@@ -4570,6 +4576,7 @@ describe('Step 1B Regression Tests (S1-11b M1-M3 DRR)', () => {
     const nPeer = w.addNode('PeerTok', { guild: 'G1', realBudget: true });
     w.linkCharFriend(nTokens, nPeer);
     nTokens.exec(`
+      AzNet.Sync.ALLOW_GUILD_V2_UPGRADE = false
       assert(AzNet.RegisterApp({ id = "noisy" }))
       local W = AzNet.Wire
       W.PACK = false
@@ -4611,6 +4618,7 @@ describe('Step 1B Regression Tests (S1-11b M1-M3 DRR)', () => {
     const nPri = w.addNode('MultiInt', { guild: 'G1', realBudget: true });
     w.linkCharFriend(nPri, nPeer);
     nPri.exec(`
+      AzNet.Sync.ALLOW_GUILD_V2_UPGRADE = false
       assert(AzNet.RegisterApp({ id = "appa" }))
       assert(AzNet.RegisterApp({ id = "appb" }))
       local W = AzNet.Wire
@@ -4632,6 +4640,7 @@ describe('Step 1B Regression Tests (S1-11b M1-M3 DRR)', () => {
     // (c) W.PACK bounded by bucket.tokens: send head unpacked when head fits bucket.tokens even if head+second exceeds bucket.tokens
     const nPack = w.addNode('PackBound', { guild: 'G1', realBudget: true });
     nPack.exec(`
+      AzNet.Sync.ALLOW_GUILD_V2_UPGRADE = false
       assert(AzNet.RegisterApp({ id = "scrolls" }))
       local W = AzNet.Wire
       W.PACK = true
@@ -4851,8 +4860,19 @@ describe('Phase 4 Slice 1 — Scoping & Ephemeral (E0) Class', () => {
     `);
     w.tickAll(8, 0.25);
 
-    const xGuildFrames = w.wireLog.filter(f => f.from === 'Alice Forever' && f.chatType === 'GUILD' && f.text.startsWith('X\t'));
-    assert.equal(xGuildFrames.length, 4, `23 E0 calls (burst + 6 key rotations + lfg + realm) coalesced into 4 GUILD X frames (got ${xGuildFrames.length})`);
+    const guildFrames = w.wireLog.filter(f => f.from === 'Alice Forever' && f.chatType === 'GUILD');
+    let ephemEntries = 0;
+    for (const f of guildFrames) {
+      if (f.text.startsWith('X\t')) { ephemEntries++; continue; }
+      const nEp = bob.json(`(function()
+        local ents = AzNet.Wire.DecodeFrame(${luaStr(f.text)}, { now = AzNet.Now(), sender = "Alice Forever" })
+        local n = 0
+        if ents then for i = 1, #ents do if ents[i].t == "ephem" then n = n + 1 end end end
+        return n
+      end)()`);
+      ephemEntries += nEp;
+    }
+    assert.equal(ephemEntries, 4, `23 E0 calls (burst + 6 key rotations + lfg + realm) coalesced into 4 GUILD E0 entries (got ${ephemEntries})`);
 
     const bobEvs = bob.json('__ephem');
     assert.equal(bobEvs.filter(e => e.app === 'pos' && e.key === 'loc').pop().payload, 'x=15');

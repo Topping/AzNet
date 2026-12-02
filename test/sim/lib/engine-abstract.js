@@ -133,8 +133,8 @@ class AbstractEngine {
     this.EPHEM_COALESCE_SEC = 1.0;                           // Sync.EPHEMERAL_COALESCE_SEC
     this.INSTALLED_RESERVE_RATIO = 0.70;                     // Store.INSTALLED_RESERVE_RATIO
     this.SOFT_QUOTA_PRESSURE = 0.80;                         // Store.SOFT_QUOTA_PRESSURE
-    this.azText = !!(P.azText);                              // Wire.FEAT_AZTEXT (default false)
-    this.allowGuildV2Upgrade = !!(P.allowGuildV2Upgrade);    // Sync.ALLOW_GUILD_V2_UPGRADE (default false)
+    this.azText = P.azText != null ? !!P.azText : true;      // Wire.FEAT_AZTEXT (default true)
+    this.allowGuildV2Upgrade = P.allowGuildV2Upgrade != null ? !!P.allowGuildV2Upgrade : true; // Sync.ALLOW_GUILD_V2_UPGRADE (default true)
     this._now = 0;
 
     const n = this.n = world.nAdopters;
@@ -786,7 +786,7 @@ class AbstractEngine {
 
   _localFeat(s) {
     if (this._isV1Only(s)) return 1;
-    return 11 | (this.azText ? 16 : 0);
+    return 11 | (this.azText ? 32 : 0);
   }
 
   _isV2Dest(s, p, chan, to) {
@@ -800,13 +800,11 @@ class AbstractEngine {
       if (!this.allowGuildV2Upgrade || this.guildHasV1[s]) return false;
       const g = this.world.guild[p];
       if (g < 0) return false;
-      const on = this.world.guildOn[g], gpf = this.guildPeerFeat[s];
-      if (!on || on.length <= 1 || !gpf) return false;
-      for (let k = 0; k < on.length; k++) {
-        const mp = on[k];
-        if (mp === p) continue;
-        const ft = gpf.get(mp) || 0;
-        if (!(ft & 2)) return false;
+      const gpf = this.guildPeerFeat[s];
+      if (gpf) {
+        for (const ft of gpf.values()) {
+          if (!(ft & 2)) return false;
+        }
       }
       return true;
     }
@@ -885,7 +883,7 @@ class AbstractEngine {
   _v2ItemBytes(s, p, item, chan, st) {
     if (this.itemExt[item]) {
       const v1Len = this.itemLen[item];
-      return 1 + vlen(v1Len) + v1Len; // X_LEGACY fallback
+      return { bytes: 1 + vlen(v1Len) + v1Len, hintApp: null }; // X_LEGACY fallback
     }
     const it = this.m.items[item], k = it.kind, author = it.author;
     const ts = it.t >= 0 ? Math.floor(it.t) : 0;
@@ -931,7 +929,7 @@ class AbstractEngine {
 
     if (k === 'P') {
       if (useAz) {
-        const cLen = Math.max(4, Math.round(0.56 * (this.itemTitleLen[item] + this.itemBodyLen[item])));
+        const cLen = Math.max(4, Math.round(0.40 * (this.itemTitleLen[item] + this.itemBodyLen[item])));
         bytes += vlen(cLen) + cLen;
       } else {
         const tLen = Math.round(this.cal.P_ratio * this.itemTitleLen[item]);
@@ -940,7 +938,7 @@ class AbstractEngine {
       }
     } else if (k === 'R') {
       bytes += 9; // root (parent == root in sim)
-      const bLen = Math.round((useAz ? 0.58 : this.cal.R_ratio) * this.itemBodyLen[item]);
+      const bLen = Math.round((useAz ? 0.50 : this.cal.R_ratio) * this.itemBodyLen[item]);
       bytes += vlen(bLen) + bLen;
     } else {
       bytes += 9; // target
@@ -2696,11 +2694,12 @@ class AbstractEngine {
         const gAt = now + 0.35 + this._rnd(rs) * Math.min(3.0, 0.6 + fullCrowd * 0.08);
         if (this._isV2Dest(rs, r, CH.GUILD, -1)) {
           if (!(this.nextGuild[rs] <= gAt)) this.nextGuild[rs] = gAt;
+          return true;
         } else if (!(this.nextGuildScope[rs] <= gAt)) {
           this.nextGuildScope[rs] = gAt;
         }
       }
-      return;
+      return false;
     }
     if (!this.guildSlot[rs]) {
       const first = myGCnt === 0 && gCnt > 0;
@@ -2805,9 +2804,10 @@ class AbstractEngine {
           }
         }
         if (!unicast) this._cancelEcho(rs, K_CERT, sp, chan);
+        let needGuildV2Reply = false;
         if (chan === CH.GUILD && this.world.guild[r] >= 0) {
           if (e.v2 && e.gCnt > 0) {
-            this._processGuildBeacon(rs, r, sp, e.gD1, e.gD2, e.gCnt, crowdBase, f, now);
+            needGuildV2Reply = this._processGuildBeacon(rs, r, sp, e.gD1, e.gD2, e.gCnt, crowdBase, f, now) === true;
           } else if (this.guildCount[rs] > 0) {
             const ga = this.guildAnnPeers[rs];
             if (!(ga && ga.has(sp)) || now - this.lastGuildScopeAnn[rs] >= this.BG) {
@@ -2815,6 +2815,7 @@ class AbstractEngine {
               const gAt = now + 0.35 + this._rnd(rs) * 1.2;
               if (this._isV2Dest(rs, r, CH.GUILD, -1)) {
                 if (!(this.nextGuild[rs] <= gAt)) this.nextGuild[rs] = gAt;
+                needGuildV2Reply = true;
               } else if (!(this.nextGuildScope[rs] <= gAt)) {
                 this.nextGuildScope[rs] = gAt;
               }
@@ -2852,7 +2853,7 @@ class AbstractEngine {
           this._slotDel(rs, sp);
           this._fuDel(rs, sp);
           if (rec) rec.stTries = 0;
-          this._suppress(rs, chan, now, true);
+          if (!(chan === CH.GUILD && needGuildV2Reply)) this._suppress(rs, chan, now, true);
           return;
         }
         const myCount = this.realmCount[rs], peerCount = e.cnt;

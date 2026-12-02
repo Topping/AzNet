@@ -486,7 +486,7 @@ test('Step 1B BNET DRR fairness across CONTROL, noisy, and scrolls with numeric 
   assert.ok(res.noCount >= 2, `noisy must also make progress (got ${res.noCount})`);
 });
 
-test('Slice 4: Binary BEACON 8-bit bucket %256 peel math & 16-bit feature word (FEAT_AZTEXT=false)', () => {
+test('Slice 4: Binary BEACON 8-bit bucket %256 peel math & 16-bit feature word (FEAT_AZTEXT=true default + kill switch)', () => {
   const world = createWorld();
   const alice = world.addPlayer('Alice', { faction: 'Alliance', guild: null, zone: 'Stormwind' });
   const bob = world.addPlayer('Bob', { faction: 'Alliance', guild: null, zone: 'Ironforge' });
@@ -522,19 +522,23 @@ test('Slice 4: Binary BEACON 8-bit bucket %256 peel math & 16-bit feature word (
     local envs = {}
     for _, e in pairs(A.RealmDB().envs) do envs[#envs + 1] = W.EncodeEnvelope(e) end
     table.sort(envs)
+    assert(A.SetAzTextEnabled(false))
+    local offFeat = W.LocalFeatures()
+    assert(A.SetAzTextEnabled(true))
     return {
       prefix = A.PREFIX, azTextW = W.FEAT_AZTEXT, azTextA = A.FEAT_AZTEXT,
-      localFeat = W.LocalFeatures(), decFeat = dec.feat, holdKey = dec.holdKey,
+      localFeat = W.LocalFeatures(), offFeat = offFeat, decFeat = dec.feat, holdKey = dec.holdKey,
       encLen = #enc, wrapC1 = wrapDec.bCnt[1], wrapC2 = wrapDec.bCnt[2],
       dig = dig, cnt = cnt, envs = envs, cert = W.EncodeCert(S.MyCert()),
     }
   end)()`);
 
   assert.equal(res.prefix, 'AzNet1');
-  assert.equal(res.azTextW, false);
-  assert.equal(res.azTextA, false);
-  assert.equal(res.localFeat, 1 + 2 + 8, 'FEAT_LEGACY(1) | FEAT_V2(2) | FEAT_GCS(8)');
-  assert.equal(res.decFeat, 11);
+  assert.equal(res.azTextW, true);
+  assert.equal(res.azTextA, true);
+  assert.equal(res.localFeat, 1 + 2 + 8 + 32, 'FEAT_LEGACY(1) | FEAT_V2(2) | FEAT_GCS(8) | AzText model 5 (32)');
+  assert.equal(res.offFeat, 1 + 2 + 8, 'SetAzTextEnabled(false) drops FEAT_AZTEXT bit to 11');
+  assert.equal(res.decFeat, 43);
   assert.equal(res.holdKey, true);
   assert.ok(res.encLen <= 80, `Binary full beacon compact (${res.encLen} B)`);
   assert.equal(res.wrapC1, 2, '258 mod 256 preserved as 8-bit count 2 (not 4-bit)');
@@ -666,26 +670,30 @@ test('Slice 4: Wagner zero_set16 collision resistance, D1 (scope,app) partitions
   assert.notEqual(dgTest.bV2, dgTest.buV2, 'Adding zero_set16 changes Store.Digest');
   assert.equal(dgTest.buV2, dgTest.revV2, 'Non-linear digest remains strictly order-independent');
 
-  // 2. Conservative GUILD fallback with silent/v1 roster member vs all-v2 roster upgrade
+  // 2. Default GUILD v2 upgrade (even with non-adopter/silent roster member), instant v1 fallback, & kill switch
+  assert.equal(alice.json('AzNet.Sync.ALLOW_GUILD_V2_UPGRADE'), true, 'ALLOW_GUILD_V2_UPGRADE defaults to true');
   for (const p of [alice, bob]) {
     p.exec(`
-      AzNet.Sync.ALLOW_GUILD_V2_UPGRADE = true
       GetNumGuildMembers = function() return 3 end
       GetGuildRosterInfo = function(i)
         local r = { "Alice Forever", "Bob Forever", "Silent Forever" }
-        return r[i], "", 1, 80, "", "", "", "", not (__silentOff and i == 3)
+        return r[i], "", 1, 80, "", "", "", "", true
       end
     `);
   }
-  silent.exec('AzNet.SetEnabled(false)'); // Silent/Trickle-suppressed or non-adopter guildmate never speaks!
+  silent.exec('AzNet.SetEnabled(false)'); // Non-adopter guildmate never speaks
   alice.exec('AzNet.SyncNow()');
   bob.exec('AzNet.SyncNow()');
   world.tickAll(10, 0.5);
-  assert.equal(alice.json('AzNet.Wire.IsV2Dest("GUILD", nil)'), false, 'GUILD stays conservative v1 while Silent has not announced FEAT_V2');
+  assert.equal(alice.json('AzNet.Wire.IsV2Dest("GUILD", nil)'), true, 'GUILD defaults to v2 when no v1 peer is seen (even with non-adopter online)');
 
-  // When only confirmed v2 peers are online on the guild roster, GUILD upgrades; a v1 beacon immediately reverts it!
-  alice.exec('__silentOff = true; __tick(0.2); AzNet.Sync.ResolveLinkFeatures("GUILD", nil)');
-  assert.equal(alice.json('AzNet.Wire.IsV2Dest("GUILD", nil)'), true, 'GUILD upgrades to v2 when 100% of online roster confirmed FEAT_V2');
+  // Kill switch ALLOW_GUILD_V2_UPGRADE=false forces conservative v1; re-enabling restores v2
+  alice.exec('AzNet.Sync.ALLOW_GUILD_V2_UPGRADE = false');
+  assert.equal(alice.json('AzNet.Wire.IsV2Dest("GUILD", nil)'), false, 'ALLOW_GUILD_V2_UPGRADE=false kill switch forces GUILD to v1');
+  alice.exec('AzNet.Sync.ALLOW_GUILD_V2_UPGRADE = true');
+  assert.equal(alice.json('AzNet.Wire.IsV2Dest("GUILD", nil)'), true, 'Re-enabling ALLOW_GUILD_V2_UPGRADE restores GUILD v2');
+
+  // Inbound v1 beacon immediately pins guildHasV1Peer and reverts GUILD to conservative v1!
   const v1Beacon = bob.exec('return AzNet.Sync.MakeBeacon(true, 1)');
   alice.vm.fire('CHAT_MSG_ADDON', 'AzNet1', v1Beacon, 'GUILD', 'Bob Forever');
   assert.equal(alice.json('AzNet.Wire.IsV2Dest("GUILD", nil)'), false, 'Inbound v1 beacon immediately reverts GUILD to conservative v1');
