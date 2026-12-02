@@ -130,6 +130,8 @@ local state = {
     peerGuildDigest = {},     -- guildPeer -> latest guild-scope digest heard on GUILD
     peerGuildSyncAt = {},     -- guildPeer -> monoTime of last guild-scope S\tQ sent
     peerLastGSQAt = {},       -- guildPeer -> { at, tokens } rate limit on inbound G\tS\tQ
+    peerInterest = {},        -- peer -> { [app] = true } advertised app interest set
+    peerInterestCount = 0,
     slottedGuildSync = nil,   -- { target, gDig, sIdx, sBits, dueAt }
     nextGuildScopeBeacon = nil,
     lastGuildScopeAnnounceAt = -999,
@@ -1237,19 +1239,147 @@ local function sendEnvelopeTo(peer, env, peerHasKey, allowOverflow, frameCap, vi
     return totalFrames, false
 end
 
+local function setPeerInterest(peerName, apps)
+    local norm = A.NormalizeAuthor(peerName)
+    if not norm then return false end
+    if apps == nil then
+        if state.peerInterest[norm] then
+            state.peerInterest[norm] = nil
+            state.peerInterestCount = max(0, state.peerInterestCount - 1)
+        end
+        return true
+    end
+    if type(apps) ~= "table" then return false end
+    local maxLen = (A.LIMITS and A.LIMITS.MAX_APP_LEN) or 16
+    local set, count = {}, 0
+    if #apps > 0 then
+        for i = 1, #apps do
+            if count >= 32 then break end
+            local raw = apps[i]
+            if not A.IsSecret(raw) and type(raw) == "string" and raw ~= "" and raw ~= "__unscoped__" then
+                local clean = A.SanitizeSlug(raw, maxLen)
+                if clean ~= "" and clean == raw and #raw <= maxLen and not set[raw] then
+                    set[raw] = true
+                    count = count + 1
+                end
+            end
+        end
+    else
+        for k, v in pairs(apps) do
+            if count >= 32 then break end
+            if v and not A.IsSecret(k) and type(k) == "string" and k ~= "" and k ~= "__unscoped__" then
+                local clean = A.SanitizeSlug(k, maxLen)
+                if clean ~= "" and clean == k and #k <= maxLen and not set[k] then
+                    set[k] = true
+                    count = count + 1
+                end
+            end
+        end
+    end
+    if count == 0 then
+        if state.peerInterest[norm] then
+            state.peerInterest[norm] = nil
+            state.peerInterestCount = max(0, state.peerInterestCount - 1)
+        end
+        return true
+    end
+    if not state.peerInterest[norm] then
+        if state.peerInterestCount >= 256 then
+            local dropK = next(state.peerInterest)
+            if dropK then
+                state.peerInterest[dropK] = nil
+                state.peerInterestCount = max(0, state.peerInterestCount - 1)
+            end
+        end
+        state.peerInterestCount = state.peerInterestCount + 1
+    end
+    state.peerInterest[norm] = set
+    return true
+end
+Y.SetPeerInterest = setPeerInterest
+
+function Y.GetPeerInterest(peerName)
+    local norm = A.NormalizeAuthor(peerName)
+    return norm and state.peerInterest[norm] or nil
+end
+
+local function parseTrailingInterest(sender, tail)
+    if not tail or tail == "" or not find(tail, "\ti=", 1, true) then return end
+    for tok in gmatch(tail, "[^\t]+") do
+        if sub(tok, 1, 2) == "i=" then
+            local csv = sub(tok, 3)
+            local list = {}
+            for slug in gmatch(csv, "[^,]+") do
+                list[#list + 1] = slug
+                if #list >= 32 then break end
+            end
+            setPeerInterest(sender, list)
+            return
+        end
+    end
+end
+
+local function isPeerInterestedEnv(peerName, env)
+    local app = (Store.EnvApp and Store.EnvApp(env)) or "__unscoped__"
+    if app == "__unscoped__" then return false end
+    if env and env.kind == "D" then
+        local target = env.data and env.data.target or nil
+        local rdb = A.RealmDB()
+        local known = (target and rdb and rdb.envs and rdb.envs[target] ~= nil)
+            or (target and Store.TargetApp and Store.TargetApp(target) ~= nil)
+        if not known then return false end
+    end
+    local pInt = peerName and state.peerInterest[peerName] or nil
+    if pInt then return pInt[app] == true end
+    if type(A.HasRegisteredApps) == "function" and A.HasRegisteredApps() == true then
+        return type(A.IsAppRegistered) == "function" and A.IsAppRegistered(app) == true
+    end
+    return true
+end
+
 -- W \t id,id,... [\t addressee]: on GUILD (the item came in there) only the addressee answers, on GUILD.
 function Y.RequestMissing(targetPeer, ids, viaGuild)
     if not targetPeer or type(ids) ~= "table" or #ids == 0 then return end
+    local hasInst = type(A.HasRegisteredApps) == "function" and A.HasRegisteredApps() == true
+    local ordered = ids
+    if hasInst and #ids > 1 then
+        local fav, oth = {}, {}
+        for i = 1, #ids do
+            local id = ids[i]
+            local ta = (Store.TargetApp and Store.TargetApp(id)) or nil
+            if ta and type(A.IsAppRegistered) == "function" and A.IsAppRegistered(ta) == true then
+                fav[#fav + 1] = id
+            else
+                oth[#oth + 1] = id
+            end
+        end
+        if #fav > 0 and #oth > 0 then
+            ordered = {}
+            for i = 1, #fav do ordered[#ordered + 1] = fav[i] end
+            for i = 1, #oth do ordered[#ordered + 1] = oth[i] end
+        end
+    end
     local slice = {}
-    for i = 1, min(10, #ids) do slice[i] = ids[i] end
+    local allKnownForeign = hasInst
+    for i = 1, min(10, #ordered) do
+        local id = ordered[i]
+        slice[i] = id
+        if allKnownForeign then
+            local ta = (Store.TargetApp and Store.TargetApp(id)) or nil
+            if not ta or (type(A.IsAppRegistered) == "function" and A.IsAppRegistered(ta) == true) then
+                allKnownForeign = false
+            end
+        end
+    end
+    local pri = allKnownForeign and Wire.PRI_LOW or Wire.PRI_NORMAL
     if viaGuild and isInGuild() then
         -- One request per cert / envelope on GUILD: cancelled when it, or another guildmate's request for it, is
         -- heard there (a relayed reply whose root the guild lacks made every guildmate ask at once).
         local dk = (#slice == 1) and ("W" .. slice[1]) or nil
-        Wire.Enqueue("W\t" .. concat(slice, ",") .. "\t" .. targetPeer, "GUILD", nil, Wire.PRI_NORMAL, dk)
+        Wire.Enqueue("W\t" .. concat(slice, ",") .. "\t" .. targetPeer, "GUILD", nil, pri, dk)
         return
     end
-    Y.EnqueueToPeer(targetPeer, "W\t" .. concat(slice, ","), Wire.PRI_NORMAL)
+    Y.EnqueueToPeer(targetPeer, "W\t" .. concat(slice, ","), pri)
 end
 
 -- Friend beacons back off like Trickle: active bridges re-verify at 90 s -> 220 s -> 1200 s -> 2400 s (breaking any
@@ -1534,7 +1664,11 @@ local function handlePayload(line, chan, sender, arrivedAt)
         local verS, scope, kidF, digestF, cntS, maxTs64, pubF, rest =
             string.match(line, "^B\t(%d+)(%u%d)\t([^\t]+)\t([^\t]+)\t(%d+)\t([%w_%-]+)\t([^\t]+)(.*)$")
         if not verS or (rest ~= "" and sub(rest, 1, 1) ~= "\t") then return end
-        local vecF = (rest ~= "") and string.match(rest, "^\t([^\t]*)") or ""
+        local vecF, bTail = "", ""
+        if rest ~= "" then
+            vecF, bTail = string.match(rest, "^\t([^\t]*)(.*)$")
+            vecF, bTail = vecF or "", bTail or ""
+        end
         local kid, digest = Wire.B64FromWire(kidF, Wire.KID_BYTES), Wire.HexFromWire(digestF, 8)
         local pub = Wire.B64FromWire(pubF, Wire.PUB_BYTES)
         if not kid or not digest or not pub then return end
@@ -1546,6 +1680,7 @@ local function handlePayload(line, chan, sender, arrivedAt)
         local peerCount = tonumber(cntS) or 0
         local peerBuckets = (vecF and vecF ~= "") and Store.DecodeBuckets(Wire.Unesc(vecF)) or nil
         if peerBuckets then state.peerBuckets[sender] = { digest = digest, b = peerBuckets } end
+        parseTrailingInterest(sender, bTail)
         notePeerCert(sender, kid)
         if chan == "GUILD" or chan == "PARTY" or chan == "RAID" or chan == "INSTANCE_CHAT" then
             state.certSentAt[certChanKey(chan, nil, kid)] = mNow
@@ -1635,6 +1770,17 @@ local function handlePayload(line, chan, sender, arrivedAt)
                 and state.peerExactDigest[sender] ~= digest then
                 local exact, peerHasExtra = Store.ExactMissingForBuckets(peerBuckets, digest)
                 if exact and #exact > 0 then
+                    if #exact > 1 and (state.peerInterest[sender] ~= nil or (type(A.HasRegisteredApps) == "function" and A.HasRegisteredApps() == true)) then
+                        local fav, oth = {}, {}
+                        for i = 1, #exact do
+                            if isPeerInterestedEnv(sender, exact[i]) then fav[#fav + 1] = exact[i] else oth[#oth + 1] = exact[i] end
+                        end
+                        if #fav > 0 and #oth > 0 then
+                            exact = {}
+                            for i = 1, #fav do exact[#exact + 1] = fav[i] end
+                            for i = 1, #oth do exact[#exact + 1] = oth[i] end
+                        end
+                    end
                     state.peerExactDigest[sender] = digest
                     noteInboundAt(sender, arrivedAt or mNow, mNow)
                     Wire.DropServeTo(chan, chan == "BNET" and stateBNet.byPeer[sender] or sender, "EXACT")
@@ -1706,10 +1852,10 @@ local function handlePayload(line, chan, sender, arrivedAt)
         local sKind, digestF, shard, bfF, rest =
             string.match(line, "^S\t([QA])\t([^\t]+)\t(%d+%.%d+)\t([^\t]+)(.*)$")
         if not sKind or (rest ~= "" and sub(rest, 1, 1) ~= "\t") then return end
-        local addr, svF = "", ""
+        local addr, svF, sTail = "", "", ""
         if rest ~= "" then
-            addr, svF = string.match(rest, "^\t([^\t]*)\t?([^\t]*)")
-            addr, svF = addr or "", svF or ""
+            addr, svF, sTail = string.match(rest, "^\t([^\t]*)\t?([^\t]*)(.*)$")
+            addr, svF, sTail = addr or "", svF or "", sTail or ""
         end
         local peerDigest, bfEnc = Wire.HexFromWire(digestF, 8), Wire.BloomFromWire(bfF)
         if not sKind or not peerDigest or not bfEnc then return end
@@ -1729,6 +1875,7 @@ local function handlePayload(line, chan, sender, arrivedAt)
         if not (sIdx and sBits and sBits >= 0 and sBits <= Store.BLOOM_MAX_BITS and sIdx < (2 ^ sBits)) then return end
         noteInboundAt(sender, arrivedAt or mNow, mNow)
         Y.TouchPeer(sender, nil, chan, peerDigest, nil)
+        parseTrailingInterest(sender, sTail)
         state.slottedSync[sender] = nil
         local myDigest, myCount = Store.Digest()
         if peerDigest == myDigest then
@@ -1769,7 +1916,7 @@ local function handlePayload(line, chan, sender, arrivedAt)
             local uChan, uTarget = Y.PeerChannel(sender)
             Wire.DropServeTo(uChan, uTarget, shard)
         end
-        local missing, peerHasKey, _, commonDigest, remShardSum, remShardCnt = Store.MissingForBloom(bf, Y.SYNC_BATCH_ITEMS, sIdx, sBits)
+        local missing, peerHasKey, _, commonDigest, remShardSum, remShardCnt = Store.MissingForBloom(bf, Y.SYNC_BATCH_ITEMS, sIdx, sBits, state.peerInterest[sender])
         local pRec = A.RealmDB().peers[sender]
         local peerCnt = (pRec and pRec.envCount) or nil
         local shardSubset = (commonDigest == peerDigest) or (peerDigest == "0000000000000000") or (peerCnt == 0)
@@ -1939,7 +2086,7 @@ local function handlePayload(line, chan, sender, arrivedAt)
             end
             local bf = Crypto.BloomDecode(bfEnc)
             if not bf then return end
-            local missing, _, commonGDig = Store.MissingGuildForBloom(bf, Y.SYNC_BATCH_ITEMS, sIdx, sBits)
+            local missing, _, commonGDig = Store.MissingGuildForBloom(bf, Y.SYNC_BATCH_ITEMS, sIdx, sBits, state.peerInterest[sender])
             local wantA = (sKind == "Q" and (sBits > 0 or commonGDig ~= peerGDig) and peerGDig ~= "0000000000000000")
             local budget = wantA and (Y.SYNC_MAX_FRAMES - 1) or Y.SYNC_MAX_FRAMES
             local used, sentN = 0, 0
@@ -2117,31 +2264,48 @@ local function handlePayload(line, chan, sender, arrivedAt)
             Y.TouchPeer(sender, nil, chan, nil, nil)
         end
         local ansViaGuild = viaGuild and guildSyncPreferred(sender, mNow)
-        local sent = 0
+        local envs = {}
+        local scanned = 0
         for id in gmatch(list, "[%w_%-]+") do
-            if sent >= 10 then break end
+            scanned = scanned + 1
+            if scanned > 32 then break end
             if sub(id, 1, 2) ~= "K_" then        -- (certs are no longer requested or sent)
                 local env = Store.RawEnvelope(id)
-                if env then
-                    local envScope = (Store.EnvScope and Store.EnvScope(env)) or "realm"
-                    if envScope == "realm" and not viaGroup then
-                        sendEnvelopeTo(sender, env, nil, nil, nil, ansViaGuild)
-                        sent = sent + 1
-                    elseif envScope == "guild" and viaGuild and isInGuild() and (not Store.IsCurrentGuildEnv or Store.IsCurrentGuildEnv(env)) then
-                        sendEnvelopeTo(sender, env, nil, nil, nil, true)
-                        sent = sent + 1
-                    elseif envScope == "group" and viaGroup and activeGroupChannel() == chan and Store.IsCurrentGroupEnv(env) then
-                        Wire.Enqueue(Wire.EncodeEnvelope(env), chan, nil, Wire.PRI_LOW, env.id, true, {
-                            app = Store.EnvApp and Store.EnvApp(env) or "__unscoped__",
-                            from = (state.itemFrom and state.itemFrom[env.id]) or ((env.author == A.PlayerFullName()) and "self" or sender),
-                            ts = env.ts, sig = env.sig, wire = env.wire, interactive = false,
-                        })
-                        sent = sent + 1
-                    elseif envScope == "friends" and (chan == "WHISPER" or chan == "BNET") and scopeAllowedOut("friends", chan, sender, env.author) then
-                        sendEnvelopeTo(sender, env, nil, nil, nil, false)
-                        sent = sent + 1
-                    end
-                end
+                if env then envs[#envs + 1] = env end
+            end
+        end
+        if #envs > 1 and (state.peerInterest[sender] ~= nil or (type(A.HasRegisteredApps) == "function" and A.HasRegisteredApps() == true)) then
+            local fav, oth = {}, {}
+            for i = 1, #envs do
+                if isPeerInterestedEnv(sender, envs[i]) then fav[#fav + 1] = envs[i] else oth[#oth + 1] = envs[i] end
+            end
+            if #fav > 0 and #oth > 0 then
+                envs = {}
+                for i = 1, #fav do envs[#envs + 1] = fav[i] end
+                for i = 1, #oth do envs[#envs + 1] = oth[i] end
+            end
+        end
+        local sent = 0
+        for i = 1, #envs do
+            if sent >= 10 then break end
+            local env = envs[i]
+            local envScope = (Store.EnvScope and Store.EnvScope(env)) or "realm"
+            if envScope == "realm" and not viaGroup then
+                sendEnvelopeTo(sender, env, nil, nil, nil, ansViaGuild)
+                sent = sent + 1
+            elseif envScope == "guild" and viaGuild and isInGuild() and (not Store.IsCurrentGuildEnv or Store.IsCurrentGuildEnv(env)) then
+                sendEnvelopeTo(sender, env, nil, nil, nil, true)
+                sent = sent + 1
+            elseif envScope == "group" and viaGroup and activeGroupChannel() == chan and Store.IsCurrentGroupEnv(env) then
+                Wire.Enqueue(Wire.EncodeEnvelope(env), chan, nil, Wire.PRI_LOW, env.id, true, {
+                    app = Store.EnvApp and Store.EnvApp(env) or "__unscoped__",
+                    from = (state.itemFrom and state.itemFrom[env.id]) or ((env.author == A.PlayerFullName()) and "self" or sender),
+                    ts = env.ts, sig = env.sig, wire = env.wire, interactive = false,
+                })
+                sent = sent + 1
+            elseif envScope == "friends" and (chan == "WHISPER" or chan == "BNET") and scopeAllowedOut("friends", chan, sender, env.author) then
+                sendEnvelopeTo(sender, env, nil, nil, nil, false)
+                sent = sent + 1
             end
         end
         return
@@ -2293,7 +2457,9 @@ local function handlePayload(line, chan, sender, arrivedAt)
             end
             local sfu = state.peerFollowUp[sender]
             local walkingShards = sfu and not sfu.deferred and (sfu.shardsRemaining or 0) > 0
-            if not state.catchUpUntil and not walkingShards and stored.kind == "R" and stored.data and stored.data.root and not Store.RawEnvelope(stored.data.root) then
+            local rApp = stored.app or (stored.data and stored.data.app) or nil
+            local rFav = rApp and type(A.IsAppRegistered) == "function" and A.IsAppRegistered(rApp) == true
+            if not state.catchUpUntil and (not walkingShards or rFav) and stored.kind == "R" and stored.data and stored.data.root and not Store.RawEnvelope(stored.data.root) then
                 Y.RequestMissing(sender, { stored.data.root }, chan == "GUILD")
             end
         end
@@ -2713,12 +2879,24 @@ function A.OnReady(fn)
 end
 
 local registeredApps = {}
+local registeredAppCount = 0
+
+function A.HasRegisteredApps()
+    return ready and registeredAppCount > 0
+end
 
 function A.IsAppRegistered(app)
     if not ready or A.IsSecret(app) or type(app) ~= "string" or app == "" then
         return false
     end
     return registeredApps[app] ~= nil
+end
+
+function A.RegisteredApps()
+    local out = {}
+    if not ready then return out end
+    for k in pairs(registeredApps) do out[k] = true end
+    return out
 end
 
 local function validateApp(app)
@@ -2774,6 +2952,7 @@ function A.RegisterApp(opts)
         version = (type(opts.version) == "string" or type(opts.version) == "number") and opts.version or nil,
         boards = defaultBoards,
     }
+    registeredAppCount = registeredAppCount + 1
 
     local handle = { id = id }
 
@@ -2800,18 +2979,36 @@ function A.RegisterApp(opts)
     end
 
     function handle.Vote(targetId, val, vOpts)
-        return A.Vote(targetId, val, vOpts)
+        if not ready then return nil, "not_ready" end
+        if vOpts ~= nil and (A.IsSecret(vOpts) or type(vOpts) ~= "table") then
+            return nil, "options table required"
+        end
+        if vOpts and vOpts.app ~= nil and (A.IsSecret(vOpts.app) or vOpts.app ~= id) then
+            return nil, "invalid_app"
+        end
+        local clone = vOpts and cloneShallow(vOpts) or {}
+        clone._appHint = id
+        return A.Vote(targetId, val, clone)
     end
 
     function handle.Delete(targetId, dOpts)
         if not ready then return nil, "not_ready" end
+        if dOpts ~= nil and (A.IsSecret(dOpts) or type(dOpts) ~= "table") then
+            return nil, "options table required"
+        end
+        if dOpts and dOpts.app ~= nil and (A.IsSecret(dOpts.app) or dOpts.app ~= id) then
+            return nil, "invalid_app"
+        end
         if not A.IsSecret(targetId) and type(targetId) == "string" and targetId ~= "" then
             local target = Store.RawEnvelope(targetId)
-            if target and target.data and target.data.app and target.data.app ~= id then
+            local tApp = (target and target.data and target.data.app) or (Store.TargetApp and Store.TargetApp(targetId)) or nil
+            if tApp and tApp ~= id then
                 return nil, "invalid_app"
             end
         end
-        return A.Delete(targetId, dOpts)
+        local clone = dOpts and cloneShallow(dOpts) or {}
+        clone._appHint = id
+        return A.Delete(targetId, clone)
     end
 
     function handle.QueryPosts(qOpts)
@@ -2953,10 +3150,22 @@ function A.Vote(targetId, val, opts)
     if opts ~= nil and (A.IsSecret(opts) or type(opts) ~= "table") then
         return nil, "options table required"
     end
+    local optApp = nil
+    if opts and opts.app ~= nil then
+        local aErr
+        optApp, aErr = validateApp(opts.app)
+        if not optApp then return nil, aErr end
+    end
     local validTarget, targetErr = validateTargetId(targetId)
     if not validTarget then return nil, targetErr end
     local prevDigest = Store.Digest()
-    local env, err = Store.CreateSigned("V", { target = validTarget, val = val, scope = opts and opts.scope or nil })
+    local env, err = Store.CreateSigned("V", {
+        target = validTarget,
+        val = val,
+        scope = opts and opts.scope or nil,
+        app = optApp,
+        _appHint = opts and opts._appHint or nil,
+    })
     if not env then return nil, err end
     local slotId = env.id
     local mNow = A.MonoTime()
@@ -2991,6 +3200,12 @@ function A.Delete(targetId, opts)
     if opts ~= nil and (A.IsSecret(opts) or type(opts) ~= "table") then
         return nil, "options table required"
     end
+    local optApp = nil
+    if opts and opts.app ~= nil then
+        local aErr
+        optApp, aErr = validateApp(opts.app)
+        if not optApp then return nil, aErr end
+    end
     local validTarget, targetErr = validateTargetId(targetId)
     if not validTarget then return nil, targetErr end
     local target = Store.RawEnvelope(validTarget)
@@ -2999,7 +3214,12 @@ function A.Delete(targetId, opts)
         return nil, "only the author can delete this post"
     end
     local prevDigest = Store.Digest()
-    local env, err = Store.CreateSigned("D", { target = validTarget, scope = opts and opts.scope or nil })
+    local env, err = Store.CreateSigned("D", {
+        target = validTarget,
+        scope = opts and opts.scope or nil,
+        app = optApp,
+        _appHint = opts and opts._appHint or nil,
+    })
     if not env then return nil, err end
     Y.BroadcastEnvelope(env, Store.MyCert(), Wire.PRI_HIGH, prevDigest)
     Wire.Flush()
@@ -3335,6 +3555,8 @@ if driver then
             state.peerGuildDigest = {}
             state.peerGuildSyncAt = {}
             state.peerLastGSQAt = {}
+            state.peerInterest = {}
+            state.peerInterestCount = 0
             state.slottedGuildSync = nil
             state.nextGuildScopeBeacon = nil
             state.lastGuildScopeAnnounceAt = -999

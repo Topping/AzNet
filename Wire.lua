@@ -432,22 +432,44 @@ function W.Enqueue(payload, chatType, target, priority, dedupKey, serve, meta)
             mWire = mWire or dec.wire
         end
     end
+    local isEnv = (sub(payload, 1, 2) == "E\t")
+    local hasAppMeta = (m ~= nil and not A.IsSecret(m.app) and type(m.app) == "string" and m.app ~= "")
+    local resolvedApp = (hasAppMeta and m.app ~= "__unscoped__") and m.app or nil
+    if not resolvedApp and isEnv then
+        if dec == nil then dec = W.DecodeEnvelope(payload) end
+        if dec then
+            if type(dec.app) == "string" and dec.app ~= "" and dec.app ~= "__unscoped__" then
+                resolvedApp = dec.app
+            elseif A.Store and type(A.Store.EnvApp) == "function" then
+                resolvedApp = A.Store.EnvApp(dec)
+            end
+        end
+    end
+    if not resolvedApp and hasAppMeta then resolvedApp = m.app end
+    local limit = (chatType == "BNET") and W.MAX_BNET_FRAME or W.MAX_FRAME
+    local preSplitFrames = nil
     local key = dedupKey and (chatType .. ":" .. tostring(target or "") .. ":" .. dedupKey) or nil
+    local replacedExisting = false
     if key and queuedByKey[key] then
         local old = queuedByKey[key]
+        local needRehome = (old._lane == "APPS" and resolvedApp ~= nil and resolvedApp ~= "__unscoped__" and old.app ~= resolvedApp)
         if old.idx == 1 and m and m.replaceInPlace == true then
-            local limit = (chatType == "BNET") and W.MAX_BNET_FRAME or W.MAX_FRAME
             local frames, err = splitFrames(payload, limit)
             if not frames then return false, err end
-            old.frames = frames
-            old.at = A.MonoTime()
-            old.serve = serve
-            if m.app ~= nil then old.app = m.app end
-            if m.from ~= nil then old.from = m.from end
-            if m.interactive ~= nil then old.interactive = m.interactive end
-            return true, "replaced"
-        end
-        if old.idx == 1 and mTs and old.ts then
+            if needRehome then
+                preSplitFrames = frames
+                removeEntry(old)
+                replacedExisting = true
+            else
+                old.frames = frames
+                old.at = A.MonoTime()
+                old.serve = serve
+                if resolvedApp ~= nil then old.app = resolvedApp elseif hasAppMeta then old.app = m.app end
+                if m.from ~= nil then old.from = m.from end
+                if m.interactive ~= nil then old.interactive = m.interactive end
+                return true, "replaced"
+            end
+        elseif old.idx == 1 and mTs and old.ts then
             local oldF1 = old.frames and old.frames[1] or nil
             if (not old.sig or not old.wire) and oldF1 and (sub(oldF1, 1, 4) == "E\tV\t" or sub(oldF1, 1, 4) == "E\tV:") then
                 local decOld = W.DecodeEnvelope(old.frames[1])
@@ -457,53 +479,56 @@ function W.Enqueue(payload, chatType, target, priority, dedupKey, serve, meta)
                 end
             end
             if (mTs > old.ts) or (mTs == old.ts and voteBeatsFields(mTs, mWire, mSig, old.ts, old.wire, old.sig)) then
-                local limit = (chatType == "BNET") and W.MAX_BNET_FRAME or W.MAX_FRAME
                 local frames, err = splitFrames(payload, limit)
                 if not frames then return false, err end
-                old.frames = frames
-                old.ts = mTs
-                old.sig = mSig
-                old.wire = mWire
-                old.at = A.MonoTime()
-                old.serve = serve
-                if m then
-                    if m.app ~= nil then old.app = m.app end
-                    if m.from ~= nil then old.from = m.from end
-                    if m.interactive ~= nil then old.interactive = m.interactive end
+                if needRehome then
+                    preSplitFrames = frames
+                    removeEntry(old)
+                    replacedExisting = true
+                else
+                    old.frames = frames
+                    old.ts = mTs
+                    old.sig = mSig
+                    old.wire = mWire
+                    old.at = A.MonoTime()
+                    old.serve = serve
+                    if m then
+                        if resolvedApp ~= nil then old.app = resolvedApp elseif hasAppMeta then old.app = m.app end
+                        if m.from ~= nil then old.from = m.from end
+                        if m.interactive ~= nil then old.interactive = m.interactive end
+                    end
+                    return true, "replaced"
                 end
-                return true, "replaced"
+            else
+                return true, "already queued"
             end
+        else
+            return true, "already queued"
         end
-        return true, "already queued"
     end
-    local limit = (chatType == "BNET") and W.MAX_BNET_FRAME or W.MAX_FRAME
-    local frames, err = splitFrames(payload, limit)
-    if not frames then return false, err end
+    local frames = preSplitFrames
+    if not frames then
+        local err
+        frames, err = splitFrames(payload, limit)
+        if not frames then return false, err end
+    end
     local now = A.MonoTime()
     local pri = drr.ctl[priority] and priority or W.PRI_NORMAL
     drr.seq = drr.seq + 1
     local entry = {
         frames = frames, idx = 1, chatType = chatType, target = target, key = key, dedupKey = dedupKey,
         at = now, serve = serve, ts = mTs, sig = mSig, wire = mWire, priority = pri, seq = drr.seq,
-        app = m and m.app or nil, from = m and m.from or nil, interactive = m and m.interactive or nil,
+        app = resolvedApp or (m and m.app or nil), from = m and m.from or nil, interactive = m and m.interactive or nil,
     }
-    local isEnv = (sub(payload, 1, 2) == "E\t")
-    local hasAppMeta = (m ~= nil and type(m.app) == "string" and m.app ~= "")
     if not isEnv and not hasAppMeta then
         local q = drr.ctl[pri]
         entry._lane = "CONTROL"
         entry._arr = q
         q[#q + 1] = entry
     else
-        local appSlug = hasAppMeta and m.app or nil
-        if not appSlug then
-            if dec == nil and isEnv then dec = W.DecodeEnvelope(payload) end
-            if dec and A.Store and type(A.Store.EnvApp) == "function" then
-                appSlug = A.Store.EnvApp(dec)
-            end
-            if type(appSlug) ~= "string" or appSlug == "" then
-                appSlug = "__unscoped__"
-            end
+        local appSlug = resolvedApp
+        if type(appSlug) ~= "string" or appSlug == "" then
+            appSlug = "__unscoped__"
         end
         local fromKey = ((chatType == "WHISPER" or chatType == "BNET") and serve) and "self"
             or ((m and type(m.from) == "string" and m.from ~= "") and m.from or "self")
@@ -540,6 +565,7 @@ function W.Enqueue(payload, chatType, target, priority, dedupKey, serve, meta)
     end
     drr.totalCount = drr.totalCount + 1
     if key then queuedByKey[key] = entry end
+    if replacedExisting then return true, "replaced" end
     return true
 end
 
@@ -1086,16 +1112,19 @@ local function collectPacked(head, headFrame, limit)
         end
     end
     local function tryAddApps(skipCh)
-        for i = 1, #drr.appOrder do
-            local ch = drr.apps[drr.appOrder[i]]
-            if ch and ch ~= skipCh then
-                tryAdd(ch.intQ)
-                for j = 1, #ch.slugOrder do
-                    local sl = ch.slugs[ch.slugOrder[j]]
-                    if sl then
-                        for k = 1, #sl.fromOrder do
-                            local fr = sl.byFrom[sl.fromOrder[k]]
-                            if fr then tryAdd(fr.items) end
+        for pass = 1, 2 do
+            local wantForeign = (pass == 2)
+            for i = 1, #drr.appOrder do
+                local ch = drr.apps[drr.appOrder[i]]
+                if ch and ch ~= skipCh and (ch.isForeign == wantForeign) then
+                    tryAdd(ch.intQ)
+                    for j = 1, #ch.slugOrder do
+                        local sl = ch.slugs[ch.slugOrder[j]]
+                        if sl then
+                            for k = 1, #sl.fromOrder do
+                                local fr = sl.byFrom[sl.fromOrder[k]]
+                                if fr then tryAdd(fr.items) end
+                            end
                         end
                     end
                 end
@@ -1317,9 +1346,11 @@ function W.SetHandler(fn) onPayloadFn = fn end
 local deferredBySender = {}
 local deferredOrder = {}
 local deferredTotal = 0
+local deferredForeignCount = 0
 local deferredCursor = 1
 local frameBudget = { monoAt = -1, spentMs = 0 }
 local DEFERRED_IN_MAX = (A.LIMITS and A.LIMITS.DEFERRED_IN_MAX) or 64
+local DEFERRED_FOREIGN_SOFT_MAX = max(4, floor(DEFERRED_IN_MAX * 0.30))
 local DEFERRED_PER_SENDER_FAIR = 8
 local MAX_VERIFY_MS_PER_FRAME = (A.LIMITS and A.LIMITS.MAX_VERIFY_MS_PER_FRAME) or 2.0
 
@@ -1335,6 +1366,41 @@ local function profMs()
     return 0
 end
 
+-- Zero-crypto O(1) envelope app-tier peek for lockdown / CPU-budget deferral (never runs SHA-256 or UnpackText).
+local function peekSingleEnvTier(line)
+    local kind = sub(line, 3, 3)
+    if kind ~= "P" and kind ~= "R" and kind ~= "V" and kind ~= "D" then return 1 end
+    local pos = 3
+    for _ = 1, 6 do
+        pos = find(line, "\t", pos, true)
+        if not pos then return 1 end
+        pos = pos + 1
+    end
+    local tEnd = find(line, "\t", pos, true)
+    local firstField = tEnd and sub(line, pos, tEnd - 1) or sub(line, pos)
+    if firstField == "" then return 1 end
+    if kind == "P" or kind == "R" then
+        return (type(A.IsAppRegistered) == "function" and A.IsAppRegistered(firstField) == true) and 1 or 0
+    end
+    local ta = (A.Store and type(A.Store.TargetApp) == "function") and A.Store.TargetApp(firstField) or nil
+    if not ta and tEnd then
+        local aPos = find(line, "\ta=", tEnd, true)
+        if aPos then
+            local aEnd = find(line, "\t", aPos + 3, true)
+            ta = aEnd and sub(line, aPos + 3, aEnd - 1) or sub(line, aPos + 3)
+        end
+    end
+    if not ta or ta == "" or ta == "__unscoped__" then return 1 end
+    return (type(A.IsAppRegistered) == "function" and A.IsAppRegistered(ta) == true) and 1 or 0
+end
+
+-- Inbound soft-quota tier: 2 = control frame, 1 = installed/unknown app envelope, 0 = known-uninstalled app envelope.
+local function peekInboundTier(payload)
+    if sub(payload, 1, 2) ~= "E\t" then return 2 end
+    if not (type(A.HasRegisteredApps) == "function" and A.HasRegisteredApps() == true) then return 1 end
+    return peekSingleEnvTier(payload)
+end
+
 local function pushDeferred(sender, entry)
     local q = deferredBySender[sender]
     if not q then
@@ -1344,6 +1410,46 @@ local function pushDeferred(sender, entry)
     end
     q[#q + 1] = entry
     deferredTotal = deferredTotal + 1
+    if entry.tier == 0 then deferredForeignCount = deferredForeignCount + 1 end
+end
+
+local function popDeferredAt(sender, idxInQ)
+    local q = deferredBySender[sender]
+    if not q or #q == 0 then return nil end
+    local item = remove(q, idxInQ or #q)
+    if not item then return nil end
+    deferredTotal = max(0, deferredTotal - 1)
+    if item.tier == 0 then deferredForeignCount = max(0, deferredForeignCount - 1) end
+    if #q == 0 then
+        deferredBySender[sender] = nil
+        deferredCursor = removeOrderItem(deferredOrder, deferredCursor, sender)
+    end
+    return item
+end
+
+local function evictExcessForeignDeferred()
+    local bestSender, bestIdx, bestForeignCnt = nil, nil, 0
+    for i = 1, #deferredOrder do
+        local s = deferredOrder[i]
+        local sq = deferredBySender[s]
+        if sq then
+            local fCnt, lastFIdx = 0, nil
+            for j = 1, #sq do
+                if sq[j].tier == 0 then
+                    fCnt = fCnt + 1
+                    lastFIdx = j
+                end
+            end
+            if lastFIdx and fCnt > bestForeignCnt then
+                bestSender, bestIdx, bestForeignCnt = s, lastFIdx, fCnt
+            end
+        end
+    end
+    if bestSender and bestIdx then
+        popDeferredAt(bestSender, bestIdx)
+        return true
+    end
+    return false
 end
 
 local function deliverBounded(payload, chan, fullSender)
@@ -1354,8 +1460,15 @@ local function deliverBounded(payload, chan, fullSender)
         frameBudget.spentMs = 0
     end
     if A.InLockdown() or frameBudget.spentMs >= MAX_VERIFY_MS_PER_FRAME then
+        local tier = peekInboundTier(payload)
+        local entry = { payload = payload, chan = chan, sender = fullSender, at = mNow, tier = tier }
         if deferredTotal < DEFERRED_IN_MAX then
-            pushDeferred(fullSender, { payload = payload, chan = chan, sender = fullSender, at = mNow })
+            pushDeferred(fullSender, entry)
+        elseif tier >= 1 and deferredForeignCount > DEFERRED_FOREIGN_SOFT_MAX and evictExcessForeignDeferred() then
+            W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
+            pushDeferred(fullSender, entry)
+        elseif tier == 0 and deferredForeignCount >= DEFERRED_FOREIGN_SOFT_MAX then
+            W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
         else
             local myCnt = deferredBySender[fullSender] and #deferredBySender[fullSender] or 0
             if myCnt < DEFERRED_PER_SENDER_FAIR then
@@ -1369,10 +1482,17 @@ local function deliverBounded(payload, chan, fullSender)
                     end
                 end
                 if victim then
-                    remove(deferredBySender[victim])
-                    deferredTotal = deferredTotal - 1
+                    local vq = deferredBySender[victim]
+                    local vIdx = #vq
+                    for j = #vq, 1, -1 do
+                        if vq[j].tier == 0 then vIdx = j; break end
+                    end
+                    popDeferredAt(victim, vIdx)
                     W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
-                    pushDeferred(fullSender, { payload = payload, chan = chan, sender = fullSender, at = mNow })
+                    pushDeferred(fullSender, entry)
+                elseif tier >= 1 and deferredForeignCount > 0 and evictExcessForeignDeferred() then
+                    W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
+                    pushDeferred(fullSender, entry)
                 else
                     W.stats.droppedInFlood = (W.stats.droppedInFlood or 0) + 1
                 end
@@ -1401,8 +1521,15 @@ function W.DrainDeferred()
             if sKey then deferredBySender[sKey] = nil end
             remove(deferredOrder, deferredCursor)
         else
-            local item = remove(q, 1)
-            deferredTotal = deferredTotal - 1
+            local pickIdx = 1
+            if (q[1].tier or 1) == 0 then
+                for j = 2, #q do
+                    if (q[j].tier or 1) >= 1 then pickIdx = j; break end
+                end
+            end
+            local item = remove(q, pickIdx)
+            deferredTotal = max(0, deferredTotal - 1)
+            if item and item.tier == 0 then deferredForeignCount = max(0, deferredForeignCount - 1) end
             if #q == 0 then
                 deferredBySender[sKey] = nil
                 remove(deferredOrder, deferredCursor)

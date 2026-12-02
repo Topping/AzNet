@@ -42,7 +42,7 @@ A.Store = S
 
 local floor, max, min = math.floor, math.max, math.min
 local sub, find, gmatch, gsub = string.sub, string.find, string.gmatch, string.gsub
-local concat, sort = table.concat, table.sort
+local concat, sort, remove = table.concat, table.sort, table.remove
 
 local L = A.LIMITS or {}
 local MAX_APP_LEN = L.MAX_APP_LEN or 16
@@ -75,6 +75,9 @@ S.QUOTA_UNATTACHED_VOTE_UNVERIFIED = L.QUOTA_UNATTACHED_VOTE_UNVERIFIED or 20
 S.QUOTA_VERIFIED = S.QUOTA_VERIFIED_PER_APP
 S.QUOTA_UNVERIFIED = S.QUOTA_UNVERIFIED_PER_APP
 S.UNVERIFIED_VOTE_CAP = L.UNVERIFIED_VOTE_CAP or 2
+S.INSTALLED_RESERVE_RATIO = L.INSTALLED_RESERVE_RATIO or 0.70
+S.SOFT_QUOTA_PRESSURE = L.SOFT_QUOTA_PRESSURE or 0.80
+S.TARGET_APP_CACHE_MAX = L.KID_CACHE_MAX or 2000
 
 S.TRUST_GOSSIP = L.TRUST_GOSSIP or 0
 S.TRUST_WITNESSED = L.TRUST_WITNESSED or 1
@@ -82,7 +85,8 @@ S.TRUST_DIRECT = L.TRUST_DIRECT or 2
 
 S.stats = {
     accepted = 0, duplicate = 0, rejectedSig = 0, rejectedPoW = 0,
-    rejectedSkew = 0, rejectedSchema = 0, rejectedQuota = 0, evicted = 0, rejectedCached = 0,
+    rejectedSkew = 0, rejectedSchema = 0, rejectedQuota = 0, rejectedSoftQuota = 0,
+    evicted = 0, rejectedCached = 0,
 }
 
 -- Runtime indexes rebuilt cleanly on load / updated incrementally
@@ -96,6 +100,11 @@ local idx = {
     tombstones = {},   -- targetId -> { [author:kid] = deleteEnv }
     authorCount = {},  -- authorKey -> global count of stored posts + replies
     authorAppCount = {}, -- authorKey -> { [app] = count of stored posts + replies }
+    appEnvCount = {},  -- app -> count of all stored envelopes attributed to app
+    indexedApp = {},   -- envId -> currently indexed app slug in appEnvCount
+    targetApp = {},    -- targetId -> known owning app slug (bounded ring; survives D/GC)
+    targetAppRing = {},
+    targetAppPos = 0,
     deleteCount = {},  -- authorKey -> count of stored D tombstones
     unattachedSet = {}, -- voteEnvId -> authorKey for unattached V envelopes
     unattachedVoteCount = {}, -- authorKey -> count of unattached V envelopes
@@ -578,20 +587,26 @@ function S.IsCurrentGroupEnv(e)
     return e.groupEpoch ~= nil and e.groupEpoch == idx.groupEpoch
 end
 
-local function extractScopeFromTrailing(rest)
-    if not rest or rest == "" then return "realm", true end
-    if sub(rest, 1, 1) ~= "\t" then return nil, false end
-    local foundScope = nil
+local function extractTrailingMeta(rest, allowApp)
+    if not rest or rest == "" then return "realm", true, nil end
+    if sub(rest, 1, 1) ~= "\t" then return nil, false, nil end
+    local foundScope, foundApp = nil, nil
     for field in gmatch(sub(rest, 2) .. "\t", "([^\t]*)\t") do
         if sub(field, 1, 2) == "s=" then
             local val = sub(field, 3)
             if not (A.VALID_SCOPES and A.VALID_SCOPES[val]) or foundScope ~= nil then
-                return nil, false
+                return nil, false, nil
             end
             foundScope = val
+        elseif allowApp and sub(field, 1, 2) == "a=" then
+            local val = validateApp(sub(field, 3))
+            if not val or foundApp ~= nil then
+                return nil, false, nil
+            end
+            foundApp = val
         end
     end
-    return foundScope or "realm", true
+    return foundScope or "realm", true, foundApp
 end
 
 local function parsePayload(kind, bodyWire)
@@ -599,7 +614,7 @@ local function parsePayload(kind, bodyWire)
     if kind == "P" then
         local rawApp, rawBoard, tPack, bPack, tags, rest = string.match(bodyWire, "^([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)(.*)$")
         if not rawApp then return nil end
-        local scope, scOk = extractScopeFromTrailing(rest)
+        local scope, scOk = extractTrailingMeta(rest, false)
         if not scOk then return nil end
         local app = validateApp(rawApp)
         if not app then return nil end
@@ -616,7 +631,7 @@ local function parsePayload(kind, bodyWire)
     elseif kind == "R" then
         local rawApp, root, parent, bPack, rest = string.match(bodyWire, "^([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]*)(.*)$")
         if not rawApp then return nil end
-        local scope, scOk = extractScopeFromTrailing(rest)
+        local scope, scOk = extractTrailingMeta(rest, false)
         if not scOk then return nil end
         local app = validateApp(rawApp)
         if not app or not isValidId(root) or not isValidId(parent) then return nil end
@@ -626,19 +641,19 @@ local function parsePayload(kind, bodyWire)
     elseif kind == "V" then
         local target, vStr, rest = string.match(bodyWire, "^([%w_%-]+)\t([%+%-]?%d)(.*)$")
         if not target then return nil end
-        local scope, scOk = extractScopeFromTrailing(rest)
+        local scope, scOk, wireApp = extractTrailingMeta(rest, true)
         if not scOk then return nil end
         local val = tonumber(vStr)
         if #target > MAX_ID_LEN or (val ~= -1 and val ~= 0 and val ~= 1) then return nil end
         if val == 0 then val = 0 end
-        return { target = target, val = val, scope = scope }
+        return { target = target, val = val, scope = scope, app = wireApp }
     elseif kind == "D" then
         local target, rest = string.match(bodyWire, "^([%w_%-]+)(.*)$")
         if not target then return nil end
-        local scope, scOk = extractScopeFromTrailing(rest)
+        local scope, scOk, wireApp = extractTrailingMeta(rest, true)
         if not scOk then return nil end
         if #target > MAX_ID_LEN then return nil end
-        return { target = target, scope = scope }
+        return { target = target, scope = scope, app = wireApp }
     end
     return nil
 end
@@ -740,6 +755,88 @@ end
 -------------------------------------------------------------------------------
 --  In-Memory Indexing & Trust-Weighted Garbage Collection
 -------------------------------------------------------------------------------
+local function rememberTargetApp(targetId, app)
+    if A.IsSecret(targetId) or type(targetId) ~= "string" or targetId == "" then return end
+    if A.IsSecret(app) or type(app) ~= "string" or app == "" or app == "__unscoped__" then return end
+    if idx.targetApp[targetId] == nil then
+        local cap = S.TARGET_APP_CACHE_MAX or 2000
+        idx.targetAppPos = (idx.targetAppPos % cap) + 1
+        local oldId = idx.targetAppRing[idx.targetAppPos]
+        if oldId and not idx.byId[oldId] then
+            idx.targetApp[oldId] = nil
+        end
+        idx.targetAppRing[idx.targetAppPos] = targetId
+    end
+    idx.targetApp[targetId] = app
+end
+S.RememberTargetApp = rememberTargetApp
+
+local function targetAppOf(targetId, rdb)
+    if A.IsSecret(targetId) or type(targetId) ~= "string" or targetId == "" then return nil end
+    local tgt = idx.byId[targetId]
+    if tgt then
+        local a = (tgt.data and tgt.data.app) or tgt.app
+        if type(a) == "string" and a ~= "" and a ~= "__unscoped__" then return a end
+    end
+    if not rdb and isReady() then rdb = A.RealmDB() end
+    local raw = rdb and rdb.envs and rdb.envs[targetId]
+    if raw then
+        local a = (raw.data and raw.data.app) or raw.app
+        if not a and (raw.kind == "P" or raw.kind == "R") and type(raw.wire) == "string" then
+            local pd = parsePayload(raw.kind, raw.wire)
+            a = pd and pd.app
+        end
+        if type(a) == "string" and a ~= "" and a ~= "__unscoped__" then return a end
+    end
+    local tsMap = idx.tombstones[targetId]
+    if tsMap then
+        for _, dEnv in pairs(tsMap) do
+            if dEnv.targetAppVerified == true then
+                local da = (dEnv.data and dEnv.data.app) or dEnv.app
+                if type(da) == "string" and da ~= "" and da ~= "__unscoped__" then return da end
+            end
+        end
+    end
+    return idx.targetApp[targetId]
+end
+S.TargetApp = targetAppOf
+
+local function envApp(e, rdb)
+    if type(e) ~= "table" then return "__unscoped__" end
+    local d = e.data
+    if not d and type(e.wire) == "string" then
+        d = parsePayload(e.kind, e.wire)
+    end
+    if e.kind == "P" or e.kind == "R" then
+        local a = (d and d.app) or (type(e.app) == "string" and validateApp(e.app)) or nil
+        return a or "__unscoped__"
+    end
+    local target = (d and d.target) or (type(e.target) == "string" and e.target or nil)
+    if target then
+        local ta = targetAppOf(target, rdb)
+        if ta then return ta end
+    end
+    if d and type(d.app) == "string" and validateApp(d.app) then return d.app end
+    if type(e.app) == "string" and validateApp(e.app) then return e.app end
+    return "__unscoped__"
+end
+S.EnvApp = envApp
+
+local function rebindIndexedApp(e, newApp)
+    if not e or type(newApp) ~= "string" or newApp == "" or newApp == "__unscoped__" then return end
+    e.app = newApp
+    if e.data then e.data.app = newApp end
+    local cur = idx.indexedApp[e.id]
+    if idx.byId[e.id] == e and cur ~= newApp then
+        if cur then
+            local oc = (idx.appEnvCount[cur] or 0) - 1
+            idx.appEnvCount[cur] = oc > 0 and oc or nil
+        end
+        idx.appEnvCount[newApp] = (idx.appEnvCount[newApp] or 0) + 1
+        idx.indexedApp[e.id] = newApp
+    end
+end
+
 local function markVoteUnattached(vEnv)
     if not vEnv or idx.unattachedSet[vEnv.id] then return end
     local ak = vEnv.author .. ":" .. vEnv.kid
@@ -770,8 +867,25 @@ local function indexAdd(e)
     local d = e.data or parsePayload(e.kind, e.wire)
     e.data = d
     if d and d.scope then e.scope = d.scope end
+    if (e.kind == "P" or e.kind == "R") and d and d.app then
+        e.app = d.app
+        rememberTargetApp(e.id, d.app)
+    elseif (e.kind == "V" or e.kind == "D") and d and d.target then
+        local authTargetApp = targetAppOf(d.target)
+        local resolved = authTargetApp or (d.app and validateApp(d.app)) or (type(e.app) == "string" and validateApp(e.app)) or nil
+        if resolved then
+            e.app = resolved
+            d.app = resolved
+            if e.kind == "D" and e.targetAppVerified == true then
+                rememberTargetApp(d.target, resolved)
+            end
+        end
+    end
     idx.byId[e.id] = e
     digestAdd(e)
+    local curApp = envApp(e)
+    idx.indexedApp[e.id] = curApp
+    idx.appEnvCount[curApp] = (idx.appEnvCount[curApp] or 0) + 1
     local ak = e.author .. ":" .. e.kid
     if e.kind == "P" or e.kind == "R" then
         idx.authorCount[ak] = (idx.authorCount[ak] or 0) + 1
@@ -782,7 +896,18 @@ local function indexAdd(e)
         end
         local vt = idx.votesByTarget[e.id]
         if vt then
-            for _, vEnv in pairs(vt) do markVoteAttached(vEnv) end
+            for _, vEnv in pairs(vt) do
+                markVoteAttached(vEnv)
+                if d and d.app then rebindIndexedApp(vEnv, d.app) end
+            end
+        end
+        if d and d.app and idx.tombstones[e.id] then
+            for _, dEnv in pairs(idx.tombstones[e.id]) do
+                if dEnv.author == e.author and dEnv.kid == e.kid then
+                    dEnv.targetAppVerified = true
+                    rebindIndexedApp(dEnv, d.app)
+                end
+            end
         end
     elseif e.kind == "D" then
         idx.deleteCount[ak] = (idx.deleteCount[ak] or 0) + 1
@@ -829,9 +954,16 @@ local function indexRemove(e)
     if idx.byId[e.id] ~= e then return end
     idx.byId[e.id] = nil
     digestRemove(e)
+    local prevApp = idx.indexedApp[e.id] or envApp(e)
+    if prevApp then
+        local ac = (idx.appEnvCount[prevApp] or 0) - 1
+        idx.appEnvCount[prevApp] = ac > 0 and ac or nil
+    end
+    idx.indexedApp[e.id] = nil
     local ak = e.author .. ":" .. e.kid
     local d = e.data
     if e.kind == "P" or e.kind == "R" then
+        if d and d.app then rememberTargetApp(e.id, d.app) end
         local c = (idx.authorCount[ak] or 0) - 1
         idx.authorCount[ak] = c > 0 and c or nil
         if d and d.app and idx.authorAppCount[ak] then
@@ -873,6 +1005,7 @@ function S.RebuildIndex()
     idx.groupEpoch = (idx.groupEpoch or 1) + 1
     idx.byId, idx.postsByApp, idx.repliesByRoot, idx.votesByTarget, idx.tombstones = {}, {}, {}, {}, {}
     idx.authorCount, idx.authorAppCount, idx.deleteCount, idx.unattachedSet, idx.unattachedVoteCount = {}, {}, {}, {}, {}
+    idx.appEnvCount, idx.indexedApp, idx.targetApp, idx.targetAppRing, idx.targetAppPos = {}, {}, {}, {}, 0
     idx.hk, idx.dg, idx.envCount, idx.realmCount, idx.maxTs = {}, { 0, 0, 0, 0 }, 0, 0, 0
     idx.gDg, idx.guildCount, idx.friendsCount = { 0, 0, 0, 0 }, 0, 0
     idx.bSum = { 0, 0, 0, 0, 0, 0, 0, 0 }
@@ -890,6 +1023,9 @@ function S.RebuildIndex()
         if type(e) ~= "table" or not e.ts or now - e.ts > S.TTL_SECONDS then
             rdb.envs[id] = nil
         else
+            local savedApp = (type(e.app) == "string" and validateApp(e.app))
+                or (type(e.data) == "table" and type(e.data.app) == "string" and validateApp(e.data.app))
+                or nil
             -- Always re-parse wire on SavedVariables reload so signed scope metadata is restored faithfully
             local parsed = parsePayload(e.kind, e.wire)
             if not parsed then
@@ -899,7 +1035,12 @@ function S.RebuildIndex()
                 or (curGuild and not e.guildName and prevLastGuild and prevLastGuild ~= curGuild)) then
                 rdb.envs[id] = nil
             else
+                if (e.kind == "V" or e.kind == "D") and savedApp and not parsed.app then
+                    parsed.app = savedApp
+                end
+                e.targetAppVerified = (e.kind == "D" and e.targetAppVerified == true and parsed.app ~= nil) and true or nil
                 e.id = id
+                e.app = parsed.app
                 e.data = parsed
                 e.scope = parsed.scope
                 if parsed.scope == "guild" and curGuild and not e.guildName then e.guildName = curGuild end
@@ -997,21 +1138,25 @@ function S.GetScore(targetId)
     }
 end
 
-local function envApp(e, rdb)
-    if type(e) ~= "table" then return "__unscoped__" end
-    local d = e.data
-    if not d and type(e.wire) == "string" then
-        d = parsePayload(e.kind, e.wire)
-    end
-    if e.kind == "P" or e.kind == "R" then
-        return (d and d.app) or "__unscoped__"
-    end
-    if not d or not d.target then return "__unscoped__" end
-    if not rdb and isReady() then rdb = A.RealmDB() end
-    local tgt = rdb and rdb.envs and rdb.envs[d.target]
-    return (tgt and tgt.data and tgt.data.app) or "__unscoped__"
+local function hasInstalledApps()
+    return type(A.HasRegisteredApps) == "function" and A.HasRegisteredApps() == true
 end
-S.EnvApp = envApp
+
+local function isInstalledApp(app)
+    return type(app) == "string" and app ~= "" and app ~= "__unscoped__"
+        and type(A.IsAppRegistered) == "function" and A.IsAppRegistered(app) == true
+end
+
+local function foreignEnvStats()
+    local total, maxApp = 0, 0
+    for app, cnt in pairs(idx.appEnvCount) do
+        if cnt and cnt > 0 and not isInstalledApp(app) then
+            total = total + cnt
+            if cnt > maxApp then maxApp = cnt end
+        end
+    end
+    return total, maxApp
+end
 
 local function retentionPriority(e, now)
     if S.IsMuted(e.author, e.kid) then return -1e12 + (e.ts or 0) end
@@ -1019,6 +1164,142 @@ local function retentionPriority(e, now)
     local sc = (e.kind == "P" or e.kind == "R") and S.GetScore(e.id).score or 0
     local kindBonus = (e.kind == "P" and 7200) or (e.kind == "R" and 3600) or (e.kind == "D" and 5400) or 0
     return trust * 1e8 + sc * 1800 + kindBonus + (e.ts or now)
+end
+
+local function computeAuthorWaterLevel(authorCounts, targetKeep)
+    local arr = {}
+    for _, c in pairs(authorCounts) do
+        if c > 0 then arr[#arr + 1] = c end
+    end
+    if #arr == 0 then return 1 end
+    sort(arr)
+    local rem = max(0, targetKeep)
+    local wAuth = 1
+    local n = #arr
+    for i = 1, n do
+        local left = n - i + 1
+        local share = max(1, floor(rem / left))
+        if arr[i] <= share then
+            rem = rem - arr[i]
+            wAuth = arr[i]
+        else
+            wAuth = share
+            break
+        end
+    end
+    return max(1, wAuth)
+end
+
+local function sortBucketAuthorFair(list, appOf, cmpPrioAsc, isForeignBucket)
+    if #list <= 1 then return end
+    local byAuth, authKeys = {}, {}
+    for i = 1, #list do
+        local e = list[i]
+        local ak = (e.author or "") .. ":" .. (e.kid or "")
+        local ag = byAuth[ak]
+        if not ag then
+            ag = {}
+            byAuth[ak] = ag
+            authKeys[#authKeys + 1] = ak
+        end
+        ag[#ag + 1] = e
+    end
+    local aHeight = {}
+    for i = 1, #authKeys do
+        local ag = byAuth[authKeys[i]]
+        if #ag > 1 then sort(ag, cmpPrioAsc) end
+        local len = #ag
+        for j = 1, len do
+            aHeight[ag[j]] = len - j + 1
+        end
+    end
+    local sHeight = nil
+    if isForeignBucket then
+        sHeight = {}
+        local bySlug, slugKeys = {}, {}
+        for i = 1, #list do
+            local e = list[i]
+            local sl = appOf[e] or "__unscoped__"
+            local sg = bySlug[sl]
+            if not sg then
+                sg = {}
+                bySlug[sl] = sg
+                slugKeys[#slugKeys + 1] = sl
+            end
+            sg[#sg + 1] = e
+        end
+        for i = 1, #slugKeys do
+            local sg = bySlug[slugKeys[i]]
+            if #sg > 1 then sort(sg, cmpPrioAsc) end
+            local len = #sg
+            for j = 1, len do
+                sHeight[sg[j]] = len - j + 1
+            end
+        end
+    end
+    sort(list, function(a, b)
+        local ha, hb = aHeight[a] or 0, aHeight[b] or 0
+        if ha ~= hb then return ha > hb end
+        if sHeight then
+            local sa, sb = sHeight[a] or 0, sHeight[b] or 0
+            if sa ~= sb then return sa > sb end
+        end
+        return cmpPrioAsc(a, b)
+    end)
+end
+
+local function trimForeignSoftPool(dropNeed, protectEnv, rdb, now)
+    if dropNeed <= 0 then return end
+    local muted, unverified = {}, {}
+    local prio, appOf = {}, {}
+    for _, e in pairs(rdb.envs) do
+        if e ~= protectEnv then
+            local a = envApp(e, rdb)
+            if not isInstalledApp(a) then
+                if S.IsMuted(e.author, e.kid) then
+                    prio[e] = retentionPriority(e, now)
+                    appOf[e] = a
+                    muted[#muted + 1] = e
+                elseif max(0, S.AuthorTrust(e.author, e.kid)) < S.TRUST_DIRECT then
+                    prio[e] = retentionPriority(e, now)
+                    appOf[e] = a
+                    unverified[#unverified + 1] = e
+                end
+            end
+        end
+    end
+    local function cmpPrioAsc(a, b)
+        local pa, pb = prio[a], prio[b]
+        if pa ~= pb then return pa < pb end
+        return (a.id or "") < (b.id or "")
+    end
+    local maxTsEvicted = false
+    local function dropFrom(tier, fairSort)
+        if dropNeed <= 0 or #tier == 0 then return end
+        if fairSort then
+            sortBucketAuthorFair(tier, appOf, cmpPrioAsc, true)
+        elseif #tier > 1 then
+            sort(tier, cmpPrioAsc)
+        end
+        local n = min(dropNeed, #tier)
+        for i = 1, n do
+            local e = tier[i]
+            if envScope(e) == "realm" and (e.ts or 0) >= idx.maxTs then maxTsEvicted = true end
+            rdb.envs[e.id] = nil
+            indexRemove(e)
+            S.stats.evicted = S.stats.evicted + 1
+        end
+        dropNeed = dropNeed - n
+    end
+    dropFrom(muted, false)
+    dropFrom(unverified, true)
+    if maxTsEvicted then
+        local newMax = 0
+        for _, e in pairs(rdb.envs) do
+            if envScope(e) == "realm" and (e.ts or 0) > newMax then newMax = e.ts or 0 end
+        end
+        idx.maxTs = newMax
+    end
 end
 
 function S.GarbageCollect()
@@ -1047,19 +1328,35 @@ function S.GarbageCollect()
     if #live > S.MAX_ENVS then
         local gcTarget = max(0, floor(S.MAX_ENVS * 0.95))
         local needDrop = #live - gcTarget
-        local prio = {}
-        local appOf = {}
+        local hasInst = hasInstalledApps()
+        local prio, appOf, bucketOf = {}, {}, {}
         local muted, unverified, direct = {}, {}, {}
+        local authorLiveCnt, authorSlugs, authorSlugCnt = {}, {}, {}
         for i = 1, #live do
             local e = live[i]
             prio[e] = retentionPriority(e, now)
-            appOf[e] = envApp(e, rdb)
+            local app = envApp(e, rdb)
+            appOf[e] = app
+            local bkt = hasInst and (isInstalledApp(app) and app or "__foreign__") or app
+            bucketOf[e] = bkt
             if S.IsMuted(e.author, e.kid) then
                 muted[#muted + 1] = e
-            elseif max(0, S.AuthorTrust(e.author, e.kid)) < S.TRUST_DIRECT then
-                unverified[#unverified + 1] = e
             else
-                direct[#direct + 1] = e
+                local ak = (e.author or "") .. ":" .. (e.kid or "")
+                authorLiveCnt[ak] = (authorLiveCnt[ak] or 0) + 1
+                if app ~= "__unscoped__" then
+                    local sm = authorSlugs[ak]
+                    if not sm then sm = {}; authorSlugs[ak] = sm end
+                    if not sm[app] then
+                        sm[app] = true
+                        authorSlugCnt[ak] = (authorSlugCnt[ak] or 0) + 1
+                    end
+                end
+                if max(0, S.AuthorTrust(e.author, e.kid)) < S.TRUST_DIRECT then
+                    unverified[#unverified + 1] = e
+                else
+                    direct[#direct + 1] = e
+                end
             end
         end
         local function cmpPrioAsc(a, b)
@@ -1075,112 +1372,301 @@ function S.GarbageCollect()
             end
             needDrop = needDrop - n
         end
-        local function evictFairShare(pool, dropCount, baseByApp)
+        local totalUnmutedTarget = max(0, (#unverified + #direct) - needDrop)
+        local wAuth = computeAuthorWaterLevel(authorLiveCnt, totalUnmutedTarget)
+        local outlierCap = max(wAuth * 2, wAuth + 5, S.QUOTA_UNVERIFIED_PER_APP)
+
+        local function computeInstalledFloors(poolCounts, baseByBucket, poolKeepBudget, totalReserve)
+            local floors = {}
+            if not hasInst or totalReserve <= 0 or poolKeepBudget <= 0 then return floors end
+            local instList, seen = {}, {}
+            for b, cnt in pairs(poolCounts) do
+                if b ~= "__foreign__" and cnt > 0 then
+                    seen[b] = true
+                    instList[#instList + 1] = { b = b, tot = cnt + ((baseByBucket and baseByBucket[b]) or 0) }
+                end
+            end
+            if baseByBucket then
+                for b, cnt in pairs(baseByBucket) do
+                    if b ~= "__foreign__" and cnt > 0 and not seen[b] then
+                        instList[#instList + 1] = { b = b, tot = cnt }
+                    end
+                end
+            end
+            if #instList == 0 then return floors end
+            sort(instList, function(a, b)
+                if a.tot ~= b.tot then return a.tot < b.tot end
+                return a.b < b.b
+            end)
+            local remRes = totalReserve
+            local nInst = #instList
+            local targetTot = {}
+            for i = 1, nInst do
+                local left = nInst - i + 1
+                local q = floor(remRes / left)
+                local r = remRes % left
+                local want = q + (i <= r and 1 or 0)
+                local grant = min(instList[i].tot, want)
+                targetTot[instList[i].b] = grant
+                remRes = remRes - grant
+            end
+            local sumFloor = 0
+            for b, cnt in pairs(poolCounts) do
+                if b ~= "__foreign__" and targetTot[b] then
+                    local baseCnt = (baseByBucket and baseByBucket[b]) or 0
+                    local f = min(cnt, max(0, targetTot[b] - baseCnt))
+                    floors[b] = f
+                    sumFloor = sumFloor + f
+                end
+            end
+            if sumFloor > poolKeepBudget and sumFloor > 0 then
+                -- Max-min water-fill clamping from the highest floors downward so small installed apps keep their items
+                local keys = {}
+                for b, f in pairs(floors) do
+                    if f > 0 then keys[#keys + 1] = b end
+                end
+                sort(keys)
+                local excess = sumFloor - poolKeepBudget
+                while excess > 0 and #keys > 0 do
+                    local maxF, secondF = 0, 0
+                    for i = 1, #keys do
+                        local f = floors[keys[i]] or 0
+                        if f > maxF then
+                            secondF = maxF
+                            maxF = f
+                        elseif f < maxF and f > secondF then
+                            secondF = f
+                        end
+                    end
+                    if maxF <= 0 then break end
+                    local topK = {}
+                    for i = 1, #keys do
+                        if (floors[keys[i]] or 0) == maxF then topK[#topK + 1] = keys[i] end
+                    end
+                    local step = max(1, maxF - secondF)
+                    local need = #topK * step
+                    if excess >= need then
+                        for i = 1, #topK do floors[topK[i]] = floors[topK[i]] - step end
+                        excess = excess - need
+                    else
+                        local q = floor(excess / #topK)
+                        local r = excess % #topK
+                        for i = 1, #topK do
+                            local subN = q + (i > (#topK - r) and 1 or 0)
+                            floors[topK[i]] = floors[topK[i]] - subN
+                        end
+                        excess = 0
+                    end
+                end
+            end
+            return floors
+        end
+
+        local function evictFairShare(pool, dropCount, baseByBucket)
             if dropCount <= 0 or #pool == 0 then return end
-            local groups, apps, base, keep = {}, {}, {}, {}
+            local poolCounts = {}
+            for i = 1, #pool do
+                local b = bucketOf[pool[i]]
+                poolCounts[b] = (poolCounts[b] or 0) + 1
+            end
+            local reserveTotal = hasInst and min(totalUnmutedTarget, floor(S.MAX_ENVS * S.INSTALLED_RESERVE_RATIO)) or 0
+            local minKeepBucket = computeInstalledFloors(poolCounts, baseByBucket, max(0, #pool - dropCount), reserveTotal)
+            local bucketRem = {}
+            for b, cnt in pairs(poolCounts) do bucketRem[b] = cnt end
+
+            -- Step 1: Author-first water-filling on multi-slug sybil splitters & heavy single-author outliers.
+            local droppedSet = {}
+            local dropLeft = dropCount
+            local outlierGroups, outlierAuthors, outlierCapByAuth = {}, {}, {}
             for i = 1, #pool do
                 local e = pool[i]
-                local app = appOf[e]
-                local g = groups[app]
-                if not g then
-                    g = {}
-                    groups[app] = g
-                    apps[#apps + 1] = app
-                    base[app] = (baseByApp and baseByApp[app]) or 0
-                end
-                g[#g + 1] = e
-            end
-            for i = 1, #apps do
-                local app = apps[i]
-                local g = groups[app]
-                sort(g, cmpPrioAsc)
-                keep[app] = #g
-            end
-            local dropLeft = dropCount
-            while dropLeft > 0 do
-                local maxTotal, secondMax = -1, 0
-                for i = 1, #apps do
-                    local app = apps[i]
-                    if keep[app] > 0 then
-                        local tot = base[app] + keep[app]
-                        if tot > maxTotal then maxTotal = tot end
+                local ak = (e.author or "") .. ":" .. (e.kid or "")
+                local totA = authorLiveCnt[ak] or 0
+                local slugsA = authorSlugCnt[ak] or 0
+                if (slugsA > 1 and totA > wAuth) or (totA > outlierCap) then
+                    local ag = outlierGroups[ak]
+                    if not ag then
+                        ag = {}
+                        outlierGroups[ak] = ag
+                        outlierAuthors[#outlierAuthors + 1] = ak
+                        outlierCapByAuth[ak] = wAuth
                     end
+                    ag[#ag + 1] = e
                 end
-                if maxTotal < 0 then break end
-                local topApps = {}
-                local minKeep = nil
-                for i = 1, #apps do
-                    local app = apps[i]
-                    local k = keep[app]
-                    if k > 0 then
-                        local tot = base[app] + k
-                        if tot == maxTotal then
-                            topApps[#topApps + 1] = app
-                            if not minKeep or k < minKeep then minKeep = k end
-                        elseif tot > secondMax then
-                            secondMax = tot
+            end
+            if #outlierAuthors > 0 then
+                local outIdx = {}
+                for i = 1, #outlierAuthors do
+                    local ak = outlierAuthors[i]
+                    sort(outlierGroups[ak], cmpPrioAsc)
+                    outIdx[ak] = 1
+                end
+                sort(outlierAuthors)
+                while dropLeft > 0 do
+                    local maxCur = -1
+                    for i = 1, #outlierAuthors do
+                        local ak = outlierAuthors[i]
+                        local cur = authorLiveCnt[ak] or 0
+                        if cur > (outlierCapByAuth[ak] or wAuth) and outIdx[ak] <= #outlierGroups[ak] then
+                            if cur > maxCur then maxCur = cur end
                         end
                     end
-                end
-                if #topApps == 0 then break end
-                local gap = maxTotal - secondMax
-                local step = min(gap > 0 and gap or minKeep, minKeep)
-                local needed = #topApps * step
-                if dropLeft >= needed then
-                    for i = 1, #topApps do
-                        local app = topApps[i]
-                        keep[app] = keep[app] - step
-                    end
-                    dropLeft = dropLeft - needed
-                else
-                    local q = floor(dropLeft / #topApps)
-                    local rem = dropLeft % #topApps
-                    if q > 0 then
-                        for i = 1, #topApps do
-                            local app = topApps[i]
-                            keep[app] = keep[app] - q
+                    if maxCur < 0 then break end
+                    local topAuth = {}
+                    for i = 1, #outlierAuthors do
+                        local ak = outlierAuthors[i]
+                        if (authorLiveCnt[ak] or 0) == maxCur and outIdx[ak] <= #outlierGroups[ak] then
+                            topAuth[#topAuth + 1] = ak
                         end
                     end
-                    if rem > 0 then
-                        sort(topApps, function(a, b)
-                            local ga, gb = groups[a], groups[b]
-                            local ea = ga[(#ga - keep[a]) + 1]
-                            local eb = gb[(#gb - keep[b]) + 1]
-                            return cmpPrioAsc(ea, eb)
+                    if #topAuth > 1 then
+                        sort(topAuth, function(a, b)
+                            return cmpPrioAsc(outlierGroups[a][outIdx[a]], outlierGroups[b][outIdx[b]])
                         end)
-                        for i = 1, rem do
-                            local app = topApps[i]
-                            keep[app] = keep[app] - 1
+                    end
+                    local progressed = false
+                    for i = 1, #topAuth do
+                        if dropLeft <= 0 then break end
+                        local ak = topAuth[i]
+                        local ag = outlierGroups[ak]
+                        while outIdx[ak] <= #ag do
+                            local cand = ag[outIdx[ak]]
+                            outIdx[ak] = outIdx[ak] + 1
+                            local b = bucketOf[cand]
+                            if (bucketRem[b] or 0) > (minKeepBucket[b] or 0) then
+                                droppedSet[cand] = true
+                                evictOne(cand)
+                                bucketRem[b] = bucketRem[b] - 1
+                                authorLiveCnt[ak] = (authorLiveCnt[ak] or 1) - 1
+                                dropLeft = dropLeft - 1
+                                progressed = true
+                                break
+                            end
                         end
                     end
-                    dropLeft = 0
+                    if not progressed then break end
                 end
             end
-            for i = 1, #apps do
-                local app = apps[i]
-                local g = groups[app]
-                local toDrop = #g - keep[app]
+            if dropLeft <= 0 then return end
+
+            -- Step 2: Bucket max-min water-filling with author-height eviction ordering inside each bucket.
+            local groups, buckets, base, keep = {}, {}, {}, {}
+            for i = 1, #pool do
+                local e = pool[i]
+                if not droppedSet[e] then
+                    local b = bucketOf[e]
+                    local g = groups[b]
+                    if not g then
+                        g = {}
+                        groups[b] = g
+                        buckets[#buckets + 1] = b
+                        base[b] = (baseByBucket and baseByBucket[b]) or 0
+                    end
+                    g[#g + 1] = e
+                end
+            end
+            for i = 1, #buckets do
+                local b = buckets[i]
+                local g = groups[b]
+                sortBucketAuthorFair(g, appOf, cmpPrioAsc, b == "__foreign__")
+                keep[b] = #g
+            end
+            local function enforceBucketPass(respectFloors)
+                while dropLeft > 0 do
+                    local maxTotal, secondMax = -1, 0
+                    for i = 1, #buckets do
+                        local b = buckets[i]
+                        local floorB = respectFloors and (minKeepBucket[b] or 0) or 0
+                        if keep[b] > floorB then
+                            local tot = base[b] + keep[b]
+                            if tot > maxTotal then maxTotal = tot end
+                        end
+                    end
+                    if maxTotal < 0 then break end
+                    local topBuckets = {}
+                    local minSlack = nil
+                    for i = 1, #buckets do
+                        local b = buckets[i]
+                        local floorB = respectFloors and (minKeepBucket[b] or 0) or 0
+                        local slack = keep[b] - floorB
+                        if slack > 0 then
+                            local tot = base[b] + keep[b]
+                            if tot == maxTotal then
+                                topBuckets[#topBuckets + 1] = b
+                                if not minSlack or slack < minSlack then minSlack = slack end
+                            elseif tot > secondMax then
+                                secondMax = tot
+                            end
+                        end
+                    end
+                    if #topBuckets == 0 or not minSlack then break end
+                    local gap = maxTotal - secondMax
+                    local step = min(gap > 0 and gap or minSlack, minSlack)
+                    local needed = #topBuckets * step
+                    if dropLeft >= needed then
+                        for i = 1, #topBuckets do
+                            local b = topBuckets[i]
+                            keep[b] = keep[b] - step
+                        end
+                        dropLeft = dropLeft - needed
+                    else
+                        local q = floor(dropLeft / #topBuckets)
+                        local rem = dropLeft % #topBuckets
+                        if q > 0 then
+                            for i = 1, #topBuckets do
+                                local b = topBuckets[i]
+                                keep[b] = keep[b] - q
+                            end
+                        end
+                        if rem > 0 then
+                            sort(topBuckets, function(a, b)
+                                local ga, gb = groups[a], groups[b]
+                                local ea = ga[(#ga - keep[a]) + 1]
+                                local eb = gb[(#gb - keep[b]) + 1]
+                                return cmpPrioAsc(ea, eb)
+                            end)
+                            for i = 1, rem do
+                                local b = topBuckets[i]
+                                keep[b] = keep[b] - 1
+                            end
+                        end
+                        dropLeft = 0
+                    end
+                end
+            end
+            enforceBucketPass(true)
+            if dropLeft > 0 then enforceBucketPass(false) end
+            for i = 1, #buckets do
+                local b = buckets[i]
+                local g = groups[b]
+                local toDrop = #g - keep[b]
                 for j = 1, toDrop do
                     evictOne(g[j])
                 end
             end
         end
+
         if needDrop > 0 then
             if #unverified <= needDrop then
                 for i = 1, #unverified do
-                    evictOne(unverified[i])
+                    local e = unverified[i]
+                    local ak = (e.author or "") .. ":" .. (e.kid or "")
+                    authorLiveCnt[ak] = max(0, (authorLiveCnt[ak] or 1) - 1)
+                    evictOne(e)
                 end
                 needDrop = needDrop - #unverified
                 if needDrop > 0 then
+                    wAuth = computeAuthorWaterLevel(authorLiveCnt, max(0, #direct - needDrop))
+                    outlierCap = max(wAuth * 2, wAuth + 5, S.QUOTA_UNVERIFIED_PER_APP)
                     evictFairShare(direct, needDrop, nil)
                 end
             else
-                local baseByApp = {}
+                local baseByBucket = {}
                 for i = 1, #direct do
-                    local app = appOf[direct[i]]
-                    baseByApp[app] = (baseByApp[app] or 0) + 1
+                    local b = bucketOf[direct[i]]
+                    baseByBucket[b] = (baseByBucket[b] or 0) + 1
                 end
-                evictFairShare(unverified, needDrop, baseByApp)
+                evictFairShare(unverified, needDrop, baseByBucket)
             end
         end
     end
@@ -1317,28 +1803,33 @@ function S.IngestEnvelope(env, directSender)
         return false, "malformed payload"
     end
     local pScope = parsed.scope or "realm"
-    if kind == "R" then
-        local rootEnv = idx.byId[parsed.root]
-        if rootEnv and envScope(rootEnv) ~= pScope then
+    local effApp = nil
+    if kind == "P" or kind == "R" then
+        effApp = parsed.app
+        if kind == "R" then
+            local rootEnv = idx.byId[parsed.root]
+            if rootEnv and envScope(rootEnv) ~= pScope then
+                S.stats.rejectedSchema = S.stats.rejectedSchema + 1
+                return false, "malformed payload"
+            end
+        end
+    elseif kind == "V" or kind == "D" then
+        if kind == "V" and existing and envScope(existing) ~= pScope then
             S.stats.rejectedSchema = S.stats.rejectedSchema + 1
             return false, "malformed payload"
         end
-    elseif kind == "V" then
-        if existing and envScope(existing) ~= pScope then
-            S.stats.rejectedSchema = S.stats.rejectedSchema + 1
-            return false, "malformed payload"
-        end
-        local tgtEnv = idx.byId[parsed.target]
+        local tgtEnv = (kind == "V") and idx.byId[parsed.target] or rdb.envs[parsed.target]
         if tgtEnv and envScope(tgtEnv) ~= pScope then
             S.stats.rejectedSchema = S.stats.rejectedSchema + 1
             return false, "malformed payload"
         end
-    elseif kind == "D" then
-        local tgtEnv = rdb.envs[parsed.target]
-        if tgtEnv and envScope(tgtEnv) ~= pScope then
+        local knownApp = targetAppOf(parsed.target, rdb)
+        if parsed.app and knownApp and parsed.app ~= knownApp then
             S.stats.rejectedSchema = S.stats.rejectedSchema + 1
             return false, "malformed payload"
         end
+        local hintApp = (not A.IsSecret(env.app) and type(env.app) == "string") and validateApp(env.app) or nil
+        effApp = knownApp or parsed.app or hintApp or nil
     end
 
     -- 9) Delete tombstone authorization: ONLY the original author+kid may delete their own stored envelope
@@ -1351,7 +1842,7 @@ function S.IngestEnvelope(env, directSender)
         end
     end
 
-    -- 10) Per-app + global P+R, D, and unattached-V quotas (skipped on LWW-V replacement)
+    -- 10) Per-app + global P+R, D, unattached-V, and receive-side soft quotas (skipped on LWW-V replacement)
     local normDirect = directSender and A.NormalizeAuthor(directSender) or nil
     if not existing then
         local effTrust = cert and (cert.trust or S.TRUST_GOSSIP) or S.TRUST_GOSSIP
@@ -1393,6 +1884,20 @@ function S.IngestEnvelope(env, directSender)
                 end
             end
         end
+        local checkApp = effApp or "__unscoped__"
+        if hasInstalledApps() and not isInstalledApp(checkApp) and author ~= A.PlayerFullName() then
+            local softStart = max(1, floor(S.MAX_ENVS * S.SOFT_QUOTA_PRESSURE))
+            if idx.envCount >= softStart then
+                local foreignCap = max(1, S.MAX_ENVS - floor(S.MAX_ENVS * S.INSTALLED_RESERVE_RATIO))
+                local fCnt, maxFA = foreignEnvStats()
+                local myFA = idx.appEnvCount[checkApp] or 0
+                if fCnt >= foreignCap and effTrust < S.TRUST_DIRECT and myFA >= maxFA then
+                    S.stats.rejectedSoftQuota = S.stats.rejectedSoftQuota + 1
+                    rejectRemember(rejKey, 60, pScope)
+                    return false, "app soft quota exceeded"
+                end
+            end
+        end
     end
 
     -- 11) KeyId, ValidatePubKey, Crypto.Verify, AdmitKey, and post-verify TRUST_DIRECT promotion
@@ -1423,10 +1928,12 @@ function S.IngestEnvelope(env, directSender)
         end
     end
 
+    if effApp then parsed.app = effApp end
     local stored = {
         id = expectedId,
         kind = kind,
         scope = pScope,
+        app = effApp,
         author = author,
         kid = kid,
         pub = cert.pub,
@@ -1445,12 +1952,13 @@ function S.IngestEnvelope(env, directSender)
     end
     if existing then indexRemove(existing) end   -- a vote replaced by its newer version
     if kind == "P" or kind == "R" then
-        -- Drop any prior unattached votes whose scope conflicts with the newly arrived target
+        -- Drop any prior unattached votes whose signed scope or signed app conflicts with the newly arrived target
         local vt = idx.votesByTarget[expectedId]
         if vt then
             local mismatched = nil
             for _, vEnv in pairs(vt) do
-                if envScope(vEnv) ~= pScope then
+                local vw = type(vEnv.wire) == "string" and parsePayload("V", vEnv.wire) or nil
+                if envScope(vEnv) ~= pScope or (vw and vw.app and vw.app ~= parsed.app) then
                     mismatched = mismatched or {}
                     mismatched[#mismatched + 1] = vEnv
                 end
@@ -1469,10 +1977,16 @@ function S.IngestEnvelope(env, directSender)
 
     local victimSnap = nil
     if kind == "D" then
-        -- Remove body of deleted target if present, preserving tombstone
+        -- Remove body of deleted target if present, preserving tombstone & target app attribution
         local victim = rdb.envs[parsed.target]
         if victim and victim.author == author and victim.kid == kid and envScope(victim) == pScope then
             local vd = victim.data
+            local vApp = vd and vd.app or nil
+            if vApp then
+                stored.targetAppVerified = true
+                rememberTargetApp(victim.id, vApp)
+                rebindIndexedApp(stored, vApp)
+            end
             victimSnap = {
                 id = victim.id,
                 kind = victim.kind,
@@ -1481,7 +1995,7 @@ function S.IngestEnvelope(env, directSender)
                 author = victim.author,
                 shortAuthor = A.ShortName(victim.author),
                 kid = victim.kid,
-                app = vd and vd.app or nil,
+                app = vApp,
                 board = vd and vd.board or nil,
                 title = vd and vd.title or nil,
                 root = vd and vd.root or nil,
@@ -1489,6 +2003,17 @@ function S.IngestEnvelope(env, directSender)
             }
             rdb.envs[parsed.target] = nil
             indexRemove(victim)
+        end
+    end
+    if hasInstalledApps() then
+        local softStart = max(1, floor(S.MAX_ENVS * S.SOFT_QUOTA_PRESSURE))
+        if idx.envCount >= softStart then
+            local foreignCap = max(1, S.MAX_ENVS - floor(S.MAX_ENVS * S.INSTALLED_RESERVE_RATIO))
+            local fCnt = foreignEnvStats()
+            if fCnt > foreignCap then
+                local smoothDrop = min(fCnt - foreignCap, idx.envCount - softStart + 1)
+                trimForeignSoftPool(smoothDrop, stored, rdb, now)
+            end
         end
     end
     if idx.envCount > S.MAX_ENVS then S.GarbageCollect() end
@@ -1535,12 +2060,21 @@ function S.CreateSigned(kind, data)
     if type(data) ~= "table" then return nil, "options table required" end
     local useData = data
     local refGroupEpoch = nil
+    local effApp = nil
+    local declApp = nil
+    if (kind == "V" or kind == "D") and data.app ~= nil then
+        declApp = validateApp(data.app)
+        if not declApp then return nil, "invalid_app" end
+    end
     if kind == "R" or kind == "V" or kind == "D" then
         local refId = (kind == "R") and data.root or data.target
         local refEnv = (not A.IsSecret(refId) and type(refId) == "string") and idx.byId[refId] or nil
         if refEnv then
             local refScope = envScope(refEnv)
             if refScope == "group" then refGroupEpoch = refEnv.groupEpoch or 0 end
+            local refApp = (refEnv.data and refEnv.data.app) or refEnv.app or nil
+            if declApp and refApp and declApp ~= refApp then return nil, "invalid_app" end
+            effApp = refApp or declApp
             if data.scope == nil then
                 useData = {}
                 for k, v in pairs(data) do useData[k] = v end
@@ -1550,6 +2084,11 @@ function S.CreateSigned(kind, data)
                 if not vs then return nil, scErr end
                 if vs ~= refScope then return nil, "invalid_scope" end
             end
+        elseif kind == "V" or kind == "D" then
+            local knownApp = (not A.IsSecret(refId) and type(refId) == "string") and targetAppOf(refId) or nil
+            if declApp and knownApp and declApp ~= knownApp then return nil, "invalid_app" end
+            local hintApp = (not A.IsSecret(data._appHint) and type(data._appHint) == "string") and validateApp(data._appHint) or nil
+            effApp = knownApp or declApp or hintApp or nil
         end
     end
     local wire, wireErr = S.BuildBodyWire(kind, useData)
@@ -1571,7 +2110,7 @@ function S.CreateSigned(kind, data)
     local envId = S.MakeEnvId(kind, id.author, id.kid, ts, wire)
     local effScope = A.ValidateScope(useData.scope, "realm")
     local env = {
-        id = envId, kind = kind, scope = effScope, author = id.author, kid = id.kid,
+        id = envId, kind = kind, scope = effScope, app = effApp, author = id.author, kid = id.kid,
         pub = id.pub, ts = ts, pow = pow, sig = sig, wire = wire, groupEpoch = refGroupEpoch,
     }
     local ok, res = S.IngestEnvelope(env, id.author)
@@ -2046,18 +2585,72 @@ local function envShardByte(id, e)
     return string.byte(full, 9)
 end
 
+local function normalizeInterestSet(interestApps)
+    if A.IsSecret(interestApps) or type(interestApps) ~= "table" then return nil end
+    local set, hasAny = {}, false
+    if #interestApps > 0 then
+        for i = 1, #interestApps do
+            local slug = interestApps[i]
+            if not A.IsSecret(slug) and type(slug) == "string" and slug ~= "" and slug ~= "__unscoped__" then
+                set[slug] = true
+                hasAny = true
+            end
+        end
+    else
+        for k, v in pairs(interestApps) do
+            if v and not A.IsSecret(k) and type(k) == "string" and k ~= "" and k ~= "__unscoped__" then
+                set[k] = true
+                hasAny = true
+            end
+        end
+    end
+    return hasAny and set or nil
+end
+
+local function fillStratifiedBatch(out, limit, pList, dList, rList, vList)
+    if limit <= 0 then return end
+    local pd = {}
+    for i = 1, #pList do pd[#pd + 1] = pList[i] end
+    for i = 1, #dList do pd[#pd + 1] = dList[i] end
+    local total = #pd + #rList + #vList
+    if total == 0 then return end
+    if total <= limit then
+        for i = 1, #pd do out[#out + 1] = pd[i] end
+        for i = 1, #rList do out[#out + 1] = rList[i] end
+        for i = 1, #vList do out[#out + 1] = vList[i] end
+        return
+    end
+    -- Stratified sync batch: keep root posts moving (40%), serve replies after roots (20%), and never starve votes
+    -- (40%, an even count so contiguous votes pack 2-per-frame in Wire.Flush). Trust/score stay in GarbageCollect.
+    local qP = min(#pd, max(1, floor(limit * 0.4 + 0.5)))
+    local qR = min(#rList, max(0, min(limit - qP, max(1, floor(limit * 0.2 + 0.5)))))
+    local qV = min(#vList, max(0, limit - qP - qR))
+    local rem = limit - qP - qR - qV
+    if rem > 0 then local add = min(#pd - qP, rem); qP = qP + add; rem = rem - add end
+    if rem > 0 then local add = min(#rList - qR, rem); qR = qR + add; rem = rem - add end
+    if rem > 0 then local add = min(#vList - qV, rem); qV = qV + add; rem = rem - add end
+    for i = 1, qP do out[#out + 1] = pd[i] end
+    for i = 1, qR do out[#out + 1] = rList[i] end
+    for i = 1, qV do out[#out + 1] = vList[i] end
+end
+
 -- Returns (1) the prioritized envelopes missing from a peer's Bloom summary in shard (shardIdx, shardBits), at most
 -- maxItems, (2) the set of author:kid keys the peer demonstrably holds a cert for, (3) how many envelopes were missing
 -- in this shard, and (4) our store digest minus those missing envelopes. Because the digest is additive over the whole
 -- store, (4) == peerDigest proves the peer already holds every item in all other shards and holds nothing we lack.
-function S.MissingForBloom(bf, maxItems, shardIdx, shardBits)
+function S.MissingForBloom(bf, maxItems, shardIdx, shardBits, interestApps)
     ensureIndex()
     maxItems = maxItems or 24
     shardBits = max(0, min(S.BLOOM_MAX_BITS, floor(tonumber(shardBits) or 0)))
     local mod = 2 ^ shardBits
     shardIdx = (floor(tonumber(shardIdx) or 0)) % mod
     local rdb = A.RealmDB()
-    local cands, pCands, dCands, rCands, vCands = {}, {}, {}, {}, {}
+    local intSet = normalizeInterestSet(interestApps)
+    local useLocalInt = (intSet == nil) and hasInstalledApps()
+    local splitByInterest = (intSet ~= nil) or useLocalInt
+    local cands = {}
+    local p1, d1, r1, v1 = {}, {}, {}, {}
+    local p2, d2, r2, v2 = {}, {}, {}, {}
     local peerHasKey = {}     -- author:kid of every envelope the summary contains => the peer holds that cert
     for id, e in pairs(rdb.envs) do
         if envScope(e) == "realm" and (mod == 1 or (envShardByte(id, e) % mod == shardIdx)) then
@@ -2067,18 +2660,33 @@ function S.MissingForBloom(bf, maxItems, shardIdx, shardBits)
                 -- Muted authors are served too: a mute is a local display filter (queries, scores), while the
                 -- store, its digest and what is relayed must be the same on every peer.
                 cands[#cands + 1] = e
+                local isFav = true
+                if splitByInterest then
+                    local app = envApp(e, rdb)
+                    -- Anti-shadowing: unknown-app ("__unscoped__") items (esp. unattached D) stay in Pass 2.
+                    if app == "__unscoped__" then
+                        isFav = false
+                    elseif intSet then
+                        isFav = intSet[app] == true
+                    else
+                        isFav = isInstalledApp(app)
+                    end
+                end
                 if e.kind == "P" then
-                    pCands[#pCands + 1] = e
+                    if isFav then p1[#p1 + 1] = e else p2[#p2 + 1] = e end
                 elseif e.kind == "D" then
                     local d = e.data or parsePayload("D", e.wire)
                     local targetEnv = d and d.target and rdb.envs[d.target]
                     if not targetEnv or (targetEnv.author == e.author and targetEnv.kid == e.kid) then
-                        dCands[#dCands + 1] = e
+                        if splitByInterest and isFav and not targetEnv and not (d and d.target and targetAppOf(d.target, rdb)) then
+                            isFav = false
+                        end
+                        if isFav then d1[#d1 + 1] = e else d2[#d2 + 1] = e end
                     end
                 elseif e.kind == "R" then
-                    rCands[#rCands + 1] = e
+                    if isFav then r1[#r1 + 1] = e else r2[#r2 + 1] = e end
                 else
-                    vCands[#vCands + 1] = e
+                    if isFav then v1[#v1 + 1] = e else v2[#v2 + 1] = e end
                 end
             end
         end
@@ -2088,32 +2696,18 @@ function S.MissingForBloom(bf, maxItems, shardIdx, shardBits)
         if ta ~= tb then return ta > tb end
         return a.id < b.id
     end
-    if #pCands > 1 then sort(pCands, byNewest) end
-    if #dCands > 1 then sort(dCands, byNewest) end
-    if #rCands > 1 then sort(rCands, byNewest) end
-    if #vCands > 1 then sort(vCands, byNewest) end
-    local pdCands = {}
-    for i = 1, #pCands do pdCands[#pdCands + 1] = pCands[i] end
-    for i = 1, #dCands do pdCands[#pdCands + 1] = dCands[i] end
+    if #p1 > 1 then sort(p1, byNewest) end
+    if #d1 > 1 then sort(d1, byNewest) end
+    if #r1 > 1 then sort(r1, byNewest) end
+    if #v1 > 1 then sort(v1, byNewest) end
     local out = {}
-    local candTotal = #pdCands + #rCands + #vCands
-    if candTotal <= maxItems then
-        for i = 1, #pdCands do out[#out + 1] = pdCands[i] end
-        for i = 1, #rCands do out[#out + 1] = rCands[i] end
-        for i = 1, #vCands do out[#out + 1] = vCands[i] end
-    else
-        -- Stratified sync batch: keep root posts moving (40%), serve replies after roots (20%), and never starve votes
-        -- (40%, an even count so contiguous votes pack 2-per-frame in Wire.Flush). Trust/score stay in GarbageCollect.
-        local qP = min(#pdCands, max(1, floor(maxItems * 0.4 + 0.5)))
-        local qR = min(#rCands, max(1, floor(maxItems * 0.2 + 0.5)))
-        local qV = min(#vCands, max(0, maxItems - qP - qR))
-        local rem = maxItems - qP - qR - qV
-        if rem > 0 then local add = min(#pdCands - qP, rem); qP = qP + add; rem = rem - add end
-        if rem > 0 then local add = min(#rCands - qR, rem); qR = qR + add; rem = rem - add end
-        if rem > 0 then local add = min(#vCands - qV, rem); qV = qV + add; rem = rem - add end
-        for i = 1, qP do out[#out + 1] = pdCands[i] end
-        for i = 1, qR do out[#out + 1] = rCands[i] end
-        for i = 1, qV do out[#out + 1] = vCands[i] end
+    fillStratifiedBatch(out, maxItems, p1, d1, r1, v1)
+    if splitByInterest and #out < maxItems then
+        if #p2 > 1 then sort(p2, byNewest) end
+        if #d2 > 1 then sort(d2, byNewest) end
+        if #r2 > 1 then sort(r2, byNewest) end
+        if #v2 > 1 then sort(v2, byNewest) end
+        fillStratifiedBatch(out, maxItems - #out, p2, d2, r2, v2)
     end
     local c1, c2, c3, c4 = idx.dg[1], idx.dg[2], idx.dg[3], idx.dg[4]
     local missBwSum = 0
@@ -2253,30 +2847,49 @@ function S.BuildGuildBloom(salt, shardIdx, shardBits)
     return bf
 end
 
-function S.MissingGuildForBloom(bf, maxItems, shardIdx, shardBits)
+function S.MissingGuildForBloom(bf, maxItems, shardIdx, shardBits, interestApps)
     ensureIndex()
     maxItems = maxItems or 10
     shardBits = max(0, min(S.BLOOM_MAX_BITS, floor(tonumber(shardBits) or 0)))
     local mod = 2 ^ shardBits
     shardIdx = (floor(tonumber(shardIdx) or 0)) % mod
     local rdb = A.RealmDB()
-    local cands = {}
+    local intSet = normalizeInterestSet(interestApps)
+    local useLocalInt = (intSet == nil) and hasInstalledApps()
+    local splitByInterest = (intSet ~= nil) or useLocalInt
+    local cands, favOf = {}, {}
     for id, e in pairs(rdb.envs) do
         if envScope(e) == "guild" and S.IsCurrentGuildEnv(e)
             and (mod == 1 or (envShardByte(id, e) % mod == shardIdx))
             and not Crypto.BloomHas(bf, itemKey(id, e.ts)) then
+            local accept = true
+            local dTargetKnown = true
             if e.kind == "D" then
                 local d = e.data or parsePayload("D", e.wire)
                 local targetEnv = d and d.target and rdb.envs[d.target]
-                if not targetEnv or (targetEnv.author == e.author and targetEnv.kid == e.kid) then
-                    cands[#cands + 1] = e
-                end
-            else
+                accept = (not targetEnv or (targetEnv.author == e.author and targetEnv.kid == e.kid))
+                dTargetKnown = (targetEnv ~= nil) or ((d and d.target and targetAppOf(d.target, rdb)) ~= nil)
+            end
+            if accept then
                 cands[#cands + 1] = e
+                if splitByInterest then
+                    local app = envApp(e, rdb)
+                    if app == "__unscoped__" or (e.kind == "D" and not dTargetKnown) then
+                        favOf[e] = false
+                    elseif intSet then
+                        favOf[e] = intSet[app] == true
+                    else
+                        favOf[e] = isInstalledApp(app)
+                    end
+                end
             end
         end
     end
     sort(cands, function(a, b)
+        if splitByInterest then
+            local fa, fb = favOf[a] == true, favOf[b] == true
+            if fa ~= fb then return fa end
+        end
         local ka = (a.kind == "P" and 4) or (a.kind == "D" and 3) or (a.kind == "R" and 2) or 1
         local kb = (b.kind == "P" and 4) or (b.kind == "D" and 3) or (b.kind == "R" and 2) or 1
         if ka ~= kb then return ka > kb end

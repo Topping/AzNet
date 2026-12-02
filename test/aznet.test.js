@@ -1253,3 +1253,204 @@ test('18. Step 1B DRR Wire.PACK across apps & lanes and omitted-meta routing', (
   const got = bob.json('__got');
   assert.deepEqual(got.sort(), ['E\tP\tscrolls_a', 'E\tP\tscrolls_b', 'E\tP\tunscoped_a', 'X\tctl_a', 'X\tctl_b'].sort());
 });
+
+function installFastCrypto(node) {
+  node.setHostFn('__fastSha', (a) => a.retBytes(crypto.createHash('sha256').update(a.bytes(1)).digest()));
+  node.exec(`local C = AzNet.Crypto; C.SHA256Raw = __fastSha; C.MintPoW = function() return "A" end; C.VerifyPoW = function() return true end
+    function C.GenerateKeyPair(extra) local pr = C.HashId("pr:" .. tostring(extra), 22); local pu = C.HashId("pu:" .. pr, 32); return pr, pu, C.KeyId(pu) end
+    function C.ValidatePubKey(pub) return type(pub) == "string" and #pub == 32 end
+    function C.Sign(pr, pu, m) return C.HashId("s:" .. pu .. ":" .. tostring(m), 32) .. "AAAAAAAAAAA" end
+    function C.Verify(pu, m, s) return s == C.HashId("s:" .. pu .. ":" .. tostring(m), 32) .. "AAAAAAAAAAA" end`);
+}
+
+test('19. Slice 2 V/D app attribution (incl. deleted targets, RebuildIndex & v1 fallback) and noisy-app DRR isolation', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: 'G1', realBudget: true });
+  const bob = bus.addNode('Bob', { guild: 'G1', realBudget: true });
+  installFastCrypto(alice);
+  installFastCrypto(bob);
+  const attr = alice.json(`(function()
+    local S = AzNet.Store
+    local sc = assert(AzNet.RegisterApp({ id = "scrolls" }))
+    local pSc = assert(sc.PublishPost({ board = "g", title = "ScRoot", body = "B" }))
+    local pDel = assert(sc.PublishPost({ board = "g", title = "ScToDel", body = "B" }))
+    assert(sc.Vote(pSc.id, 1)); assert(sc.Delete(pDel.id))
+    assert(sc.Vote("UnseenScPost1", 1)); assert(AzNet.Vote("UnknownV1Post", 1))
+    local _, badMis = AzNet.Vote(pSc.id, -1, { app = "noisy" })
+    local id, now = S.EnsureIdentity(), AzNet.Now()
+    local vScId = S.MakeEnvId("V", id.author, id.kid, now, pSc.id .. "\\t1")
+    local dScId = S.MakeEnvId("D", id.author, id.kid, now, pDel.id)
+    local vUnseenId = S.MakeEnvId("V", id.author, id.kid, now, "UnseenScPost1\\t1")
+    local vUnkId = S.MakeEnvId("V", id.author, id.kid, now, "UnknownV1Post\\t1")
+    local preDApp = S.EnvApp(S.RawEnvelope(dScId))
+    S.RebuildIndex()
+    return {
+      vScApp = S.EnvApp(S.RawEnvelope(vScId)), preDApp = preDApp, postRebuildDApp = S.EnvApp(S.RawEnvelope(dScId)),
+      vUnseenApp = S.EnvApp(S.RawEnvelope(vUnseenId)), vUnkApp = S.EnvApp(S.RawEnvelope(vUnkId)), badMis = badMis,
+      vWireClean = S.RawEnvelope(vScId).wire == (pSc.id .. "\\t1"), dWireClean = S.RawEnvelope(dScId).wire == pDel.id, pScId = pSc.id,
+    }
+  end)()`);
+  assert.deepEqual([attr.vScApp, attr.preDApp, attr.postRebuildDApp, attr.vUnseenApp, attr.vUnkApp, attr.badMis, attr.vWireClean, attr.dWireClean],
+    ['scrolls', 'scrolls', 'scrolls', 'scrolls', '__unscoped__', 'invalid_app', true, true]);
+
+  bus.tickAll(20, 1.0);
+  const mark = bus.wireLog.length;
+  const targetScV = alice.json(`(function()
+    local C, S, W = AzNet.Crypto, AzNet.Store, AzNet.Wire
+    local now = AzNet.Now()
+    for i = 1, 15 do
+      local a, pr, pu, ki = "Noisy" .. i .. " Forever", C.GenerateKeyPair("nv" .. i)
+      local pw = S.BuildBodyWire("P", { app = "noisy", board = "g", title = "N" .. i, body = "b" })
+      local _, pEnv = assert(S.IngestEnvelope({ kind = "P", author = a, kid = ki, pub = pu, ts = now + i, pow = "A", sig = C.Sign(pr, pu, S.EnvSignString("P", a, ki, now + i, "A", pw)), wire = pw }, nil))
+      local vw = pEnv.id .. "\\t1"
+      local _, vEnv = assert(S.IngestEnvelope({ kind = "V", author = a, kid = ki, pub = pu, ts = now + i, pow = "A", sig = C.Sign(pr, pu, S.EnvSignString("V", a, ki, now + i, "A", vw)), wire = vw }, nil))
+      local _, dEnv = assert(S.IngestEnvelope({ kind = "D", author = a, kid = ki, pub = pu, ts = now + i + 1, pow = "A", sig = C.Sign(pr, pu, S.EnvSignString("D", a, ki, now + i + 1, "A", pEnv.id)), wire = pEnv.id }, nil))
+      W.Enqueue(W.EncodeEnvelope(vEnv), "GUILD", nil, W.PRI_LOW, vEnv.id, true)
+      W.Enqueue(W.EncodeEnvelope(dEnv), "GUILD", nil, W.PRI_LOW, dEnv.id, true)
+    end
+    local sp, su, sk = C.GenerateKeyPair("sc_voter")
+    local svw = ${luaStr(attr.pScId)} .. "\\t1"
+    local _, svEnv = assert(S.IngestEnvelope({ kind = "V", author = "ScVoter Forever", kid = sk, pub = su, ts = now + 50, pow = "A", sig = C.Sign(sp, su, S.EnvSignString("V", "ScVoter Forever", sk, now + 50, "A", svw)), wire = svw }, nil))
+    W.Enqueue(W.EncodeEnvelope(svEnv), "GUILD", nil, W.PRI_LOW, svEnv.id, true)
+    return { svId = svEnv.id }
+  end)()`);
+  alice.tick(0.5, 16);
+  const sentEarly = bus.wireLog.slice(mark).filter(f => f.from === 'Alice Forever');
+  assert.ok(sentEarly.length < 8 && sentEarly.some(f => f.text.includes(attr.pScId)), 'Installed scrolls V scheduled ahead of 30-item noisy V+D backlog');
+  assert.equal(bob.json(`AzNet.GetScore(${luaStr(attr.pScId)}).up`), 2);
+});
+
+test('20. Slice 2 Author-first max-min GC sybil-slug resistance, installed-app reservation, and TRUST_DIRECT priority', () => {
+  const bus = createMeshBus();
+  const relay = bus.addNode('Relay', { guild: null });
+  const client = bus.addNode('Client', { guild: null });
+  installFastCrypto(relay); installFastCrypto(client);
+  const sybilRes = relay.json(`(function()
+    local C, S, now = AzNet.Crypto, AzNet.Store, AzNet.Now()
+    local function seedHonest(app, total, tag, baseTs)
+      local made = 0
+      for u = 1, math.ceil(total / 10) do
+        local a, pr, pu, ki = tag .. u .. " Forever", C.GenerateKeyPair(tag .. u)
+        for _ = 1, 10 do
+          made = made + 1; if made > total then break end
+          local w = S.BuildBodyWire("P", { app = app, board = "g", title = tag .. made, body = "b" })
+          assert(S.IngestEnvelope({ kind = "P", author = a, kid = ki, pub = pu, ts = baseTs + made, pow = "A", sig = C.Sign(pr, pu, S.EnvSignString("P", a, ki, baseTs + made, "A", w)), wire = w }, nil))
+        end
+      end
+    end
+    seedHonest("scrolls", 200, "ScH", now - 9000); seedHonest("lfg", 1061, "LfH", now - 7000)
+    local syb = {}
+    for s = 1, 6 do local pr, pu, ki = C.GenerateKeyPair("syb" .. s); syb[s] = { a = "Sybil" .. s .. " Forever", pr = pr, pu = pu, ki = ki } end
+    for n = 1, 240 do
+      local sk, slug, ts = syb[((n - 1) % 6) + 1], string.format("sybil%02d", ((n - 1) % 12) + 1), now - 1000 + n
+      local w = S.BuildBodyWire("P", { app = slug, board = "g", title = "Syb" .. n, body = "b" })
+      assert(S.IngestEnvelope({ kind = "P", author = sk.a, kid = sk.ki, pub = sk.pu, ts = ts, pow = "A", sig = C.Sign(sk.pr, sk.pu, S.EnvSignString("P", sk.a, sk.ki, ts, "A", w)), wire = w }, nil))
+    end
+    seedHonest("lfg", 152, "LfH2", now - 500) -- 2nd GC wave (1425 -> 1501 -> 1425 -> 1501 -> 1425): sybils keep absorbing drops!
+    local sybRem = 0
+    for sl = 1, 12 do sybRem = sybRem + #AzNet.QueryPosts({ app = string.format("sybil%02d", sl), limit = 100 }) end
+    local d1, c1, m1 = S.Digest(); S.RebuildIndex(); local d2, c2, m2 = S.Digest()
+    return { scRem = #AzNet.QueryPosts({ app = "scrolls", limit = 300 }), sybRem = sybRem, c1 = c1, dMatch = (d1 == d2 and c1 == c2 and m1 == m2) }
+  end)()`);
+  assert.ok(sybilRes.c1 <= 1425 && sybilRes.dMatch, '95% hysteresis + RebuildIndex parity');
+  assert.equal(sybilRes.scRem, 200, 'Honest single-slug scrolls retains all 200 posts');
+  assert.ok(sybilRes.sybRem <= 80, `Author-first max-min trimmed multi-slug sybil flood from 240 -> ${sybilRes.sybRem}`);
+
+  const resv = client.json(`(function()
+    local C, S, now = AzNet.Crypto, AzNet.Store, AzNet.Now()
+    local function seedBatch(appFn, count, tag, direct, baseTs)
+      local made = 0
+      for u = 1, math.ceil(count / 20) do
+        local a, pr, pu, ki = tag .. u .. " Forever", C.GenerateKeyPair(tag .. u)
+        assert(S.IngestCert({ author = a, kid = ki, pub = pu, ts = now - 50000, sig = C.Sign(pr, pu, S.CertSignString(a, ki, pu, now - 50000)) }, direct and a or nil))
+        for _ = 1, 20 do
+          made = made + 1; if made > count then break end
+          local w = S.BuildBodyWire("P", { app = appFn(made), board = "g", title = tag .. made, body = "b" })
+          assert(S.IngestEnvelope({ kind = "P", author = a, kid = ki, ts = baseTs + made, pow = "A", sig = C.Sign(pr, pu, S.EnvSignString("P", a, ki, baseTs + made, "A", w)), wire = w }, direct and a or nil))
+        end
+      end
+    end
+    seedBatch(function() return "scrolls" end, 995, "InstSc", false, now - 20000)
+    seedBatch(function() return "niche" end, 5, "InstNi", false, now - 15000)
+    seedBatch(function() return "raidmod" end, 460, "DirFor", true, now - 30000)
+    seedBatch(function(n) return string.format("for%02d", (n % 15) + 1) end, 40, "GosFor", false, now - 2000)
+    local sc = assert(AzNet.RegisterApp({ id = "scrolls" }))
+    assert(AzNet.RegisterApp({ id = "niche" }))
+    for i = 1, 41 do assert(sc.PublishPost({ board = "g", title = "TrigGC" .. i, body = "b" })) end
+    return {
+      total = select(2, S.Digest()), instSc = #AzNet.QueryPosts({ app = "scrolls", limit = 1100 }),
+      instNi = #AzNet.QueryPosts({ app = "niche", limit = 20 }), dirFor = #AzNet.QueryPosts({ app = "raidmod", limit = 500 }),
+    }
+  end)()`);
+  assert.ok(resv.total <= 1425, `GC ran past soft quota at >1500 (got ${resv.total})`);
+  assert.equal(resv.dirFor, 460, 'All 460 TRUST_DIRECT foreign posts retained across both soft-quota and GC');
+  assert.equal(resv.instNi, 5, 'Small installed app keeps all 5 posts under floor clamping');
+  assert.equal(resv.instSc, 960, 'Installed scrolls app keeps remaining reserved budget');
+});
+
+test('21. Slice 2 Receive-side soft quotas (spare vs pressured + deferredIn) and M13 interest-ordered MissingForBloom + W priority', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: 'G1', realBudget: true });
+  const bob = bus.addNode('Bob', { guild: 'G1', realBudget: true });
+  installFastCrypto(alice); installFastCrypto(bob);
+  const sq = alice.json(`(function()
+    local C, S, W, now = AzNet.Crypto, AzNet.Store, AzNet.Wire, AzNet.Now()
+    assert(AzNet.RegisterApp({ id = "scrolls" }))
+    local function mkEnv(app, tag, idx)
+      local grp = tag .. math.ceil(idx / 20)
+      local a, pr, pu, ki = grp .. " Forever", C.GenerateKeyPair(grp)
+      local w = S.BuildBodyWire("P", { app = app, board = "g", title = tag .. idx, body = "b" })
+      return { kind = "P", author = a, kid = ki, pub = pu, ts = now - 4000 + idx, pow = "A", sig = C.Sign(pr, pu, S.EnvSignString("P", a, ki, now - 4000 + idx, "A", w)), wire = w }
+    end
+    for i = 1, 500 do assert(S.IngestEnvelope(mkEnv("noisy", "NSp", i), nil)) end
+    local spareRej = S.stats.rejectedSoftQuota
+    for i = 1, 760 do assert(S.IngestEnvelope(mkEnv("scrolls", "ScP", i), nil)) end
+    local noisyAfterTrim = #AzNet.QueryPosts({ app = "noisy", limit = 600 })
+    local okMoreNoisy, errNoisy = S.IngestEnvelope(mkEnv("noisy", "NEx", 901), nil)
+    local okQuiet = S.IngestEnvelope(mkEnv("quietrel", "QRel", 1), nil)
+    W.INBOUND_MAX_BYTES = 50000; __node.combat = true; __mock.t = 250.5
+    for i = 1, 64 do W.ReceiveFrame("AzNet1", W.EncodeEnvelope(mkEnv("noisy", "DefN", 1000 + i)), "GUILD", "DefS" .. ((i % 9) + 1) .. " Forever") end
+    local scDefEnv = mkEnv("scrolls", "DefSc", 2001)
+    W.ReceiveFrame("AzNet1", W.EncodeEnvelope(scDefEnv), "GUILD", "HonestSc Forever")
+    __node.combat = false; W.DrainDeferred()
+    return {
+      spareRej = spareRej, noisyAfterTrim = noisyAfterTrim, okMoreNoisy = okMoreNoisy, errNoisy = errNoisy,
+      rejSoft = S.stats.rejectedSoftQuota, okQuiet = okQuiet,
+      gotDefSc = AzNet.GetPost(S.MakeEnvId("P", scDefEnv.author, scDefEnv.kid, scDefEnv.ts, scDefEnv.wire)) ~= nil,
+    }
+  end)()`);
+  assert.deepEqual([sq.spareRej, sq.noisyAfterTrim, sq.okMoreNoisy, sq.errNoisy, sq.okQuiet, sq.gotDefSc], [0, 450, false, 'app soft quota exceeded', true, true]);
+  assert.ok(sq.rejSoft >= 1);
+
+  const m13 = bob.json(`(function()
+    local C, S, Y = AzNet.Crypto, AzNet.Store, AzNet.Sync
+    assert(AzNet.RegisterApp({ id = "scrolls" }))
+    local noisyIds, scIds = {}, {}
+    for i = 1, 12 do noisyIds[i] = assert(AzNet.PublishPost({ app = "noisy", board = "g", title = "MN" .. i, body = "b" })).id end
+    for i = 1, 4 do scIds[i] = assert(AzNet.PublishPost({ app = "scrolls", board = "g", title = "MS" .. i, body = "b" })).id end
+    assert(AzNet.PublishPost({ app = "quest", board = "g", title = "MQ1", body = "b" }))
+    assert(AzNet.Delete("UnknownShadowTarget1"))
+    local emptyBf = C.BloomNew("m1")
+    local batch1 = S.MissingForBloom(emptyBf, 10, 0, 0)
+    local scInB1, unkDInFirst4 = 0, false
+    for i = 1, #batch1 do
+      if S.EnvApp(batch1[i]) == "scrolls" then scInB1 = scInB1 + 1 end
+      if i <= 4 and batch1[i].kind == "D" then unkDInFirst4 = true end
+      C.BloomAdd(emptyBf, S.ItemKey(batch1[i].id, batch1[i].ts))
+    end
+    local batch2 = S.MissingForBloom(emptyBf, 10, 0, 0)
+    local peerBf = C.BloomNew("m2")
+    local peerBatch = S.MissingForBloom(peerBf, 4, 0, 0, { quest = true })
+    return { scInB1 = scInB1, unkDInFirst4 = unkDInFirst4, b2Len = #batch2, peerFirstApp = S.EnvApp(peerBatch[1]), noisyIds = noisyIds, scId1 = scIds[1] }
+  end)()`);
+  assert.equal(m13.scInB1, 4, 'All 4 interested scrolls posts served in first MissingForBloom batch');
+  assert.equal(m13.unkDInFirst4, false, 'Unknown-target D never shadows Pass-1 interested posts');
+  assert.equal(m13.peerFirstApp, 'quest', 'Explicit peer interest table orders MissingForBloom Pass 1');
+  assert.ok(m13.b2Len >= 7, 'Uninstalled apps served on subsequent batch without starvation');
+  bob.tick(1.0, 25);
+  const wMark = bus.wireLog.length;
+  bob.exec(`AzNet.Sync.RequestMissing("Alice Forever", { ${m13.noisyIds.slice(0, 10).concat([m13.scId1]).map(s => luaStr(s)).join(',')} }, true)`);
+  bob.tick(0.5, 6);
+  const wFrame = bus.wireLog.slice(wMark).find(f => f.from === 'Bob Forever' && f.text.includes('W\t'));
+  assert.ok(wFrame && wFrame.text.includes(m13.scId1), 'W missing-key slice prioritizes registered app ID ahead of 10 noisy IDs');
+});
