@@ -307,6 +307,7 @@ do
     W.FEAT_V2 = 2
     W.FEAT_GCS = 8
     W.FEAT_AZTEXT = false
+    A.FEAT_LEGACY, A.FEAT_V2, A.FEAT_GCS, A.FEAT_AZTEXT = 1, 2, 8, false
     W.FORCE_V2 = false
     W.TextModels = {}
 
@@ -362,7 +363,7 @@ do
         return floor(word / bitv) % 2 == 1
     end
     function W.LocalFeatures()
-        local w = W.FEAT_LEGACY + W.FEAT_V2
+        local w = W.FEAT_LEGACY + W.FEAT_V2 + W.FEAT_GCS
         if W.FEAT_AZTEXT then
             for t = 4, 15 do
                 if W.TextModels[t] ~= nil then w = w + POW2[t] end
@@ -447,6 +448,16 @@ do
     function W.SetLinkResolver(fn)
         v2.linkResolver = type(fn) == "function" and fn or nil
     end
+    function W.SetV2ControlHandler(fn)
+        v2.ctlHandler = type(fn) == "function" and fn or nil
+    end
+    function W.SetV2ControlEncoder(fn)
+        v2.ctlEncoder = type(fn) == "function" and fn or nil
+    end
+    function W.ClearPeerFeatures()
+        v2.peerFeat = {}
+        v2.peerFeatCount = 0
+    end
     function W.IsV2Dest(chatType, target)
         if W.FORCE_V2 == true then
             local ch = W.Choose(W.LocalFeatures(), W.LocalFeatures())
@@ -465,6 +476,10 @@ do
         end
         local ch = W.Choose(fw, W.LocalFeatures())
         return ch.v2 == true, ch
+    end
+    function W.UseGcsDest(chatType, target)
+        local ok, ch = W.IsV2Dest(chatType, target)
+        return ok and ch ~= nil and ch.gcs == true, ch
     end
 
     -- Bit writer / reader (pure Lua 5.1 IEEE-754 doubles, zero bitwise operators)
@@ -1058,6 +1073,8 @@ do
 
     -- Control items (K = 7) and Class-coded E0 ephemeral items (K = 5, class = 0)
     local X_EXT, X_CHUNK_END, X_LEGACY, X_HOP, X_CHUNK_LEN = 0, 1, 2, 3, 4
+    local X_BEACON, X_SUMMARY, X_PULL = 5, 6, 7
+    local BKT_MOD = 65521
     local function ctlByte(subt) return char(7 * 32 + subt) end
     function W.EncodeControl(subt, body) return ctlByte(subt) .. varintStr(#body) .. body end
     function W.EncodeLegacy(payload) return W.EncodeControl(X_LEGACY, payload) end
@@ -1065,6 +1082,443 @@ do
         local h = w16((floor(msgId) % 1024) * 64 + (floor(idx) - 1) * 8 + (floor(tot) - 1))
         if toEnd then return ctlByte(X_CHUNK_END) .. h .. slice end
         return W.EncodeControl(X_CHUNK_LEN, h .. slice)
+    end
+
+    local function hex16ToRaw8(hex)
+        if type(hex) ~= "string" then return nil end
+        if #hex == 8 then return hex end
+        if #hex ~= 16 or not find(hex, "^%x+$") then return nil end
+        local t = {}
+        for i = 1, 15, 2 do
+            t[#t + 1] = char(tonumber(sub(hex, i, i + 1), 16))
+        end
+        return concat(t)
+    end
+
+    local function raw8ToHex16(raw)
+        if type(raw) ~= "string" or #raw ~= 8 then return nil end
+        local b1, b2, b3, b4, b5, b6, b7, b8 = byte(raw, 1, 8)
+        return format("%02x%02x%02x%02x%02x%02x%02x%02x", b1, b2, b3, b4, b5, b6, b7, b8)
+    end
+
+    local addrHashCache = {}
+    function W.AddrHash(name)
+        if type(name) ~= "string" or name == "" then return nil end
+        local c = addrHashCache[name]
+        if c then return c end
+        local raw = sub(A.Crypto.SHA256Raw(name), 1, 3)
+        if next(addrHashCache) then
+            local cnt = 0
+            for _ in pairs(addrHashCache) do cnt = cnt + 1; if cnt >= 256 then addrHashCache = {}; break end end
+        end
+        addrHashCache[name] = raw
+        return raw
+    end
+
+    function W.SaltKeys(salt) return A.Store.SaltKeys(salt) end
+    function W.Mix(hk, k1, k2) return A.Store.Mix(hk, k1, k2) end
+    function W.GcsBuild(hks, P, salt) return A.Store.GcsBuild(hks, P, salt) end
+    function W.GcsDecode(bitsStr, n, P, salt) return A.Store.GcsDecode(bitsStr, n, P, salt) end
+    function W.GcsHas(gcs, hk) return A.Store.GcsHas(gcs, hk) end
+
+    -- Binary BEACON (X_BEACON = 5):
+    --   f0 = fmt(3)=0 | hasPub(1) | hasSketch(1) | holdKey(1) | hasFeat(1) | hasParts(1)
+    --   f1 = ruleset(3) | region(5)
+    --   digest (8 B)
+    --   [sketch: count16 (2 B) || bSum[1..8] (16 B) || bCnt[1..8] (8 B, strictly 8-bit each!)]
+    --   [pub: 24 B]
+    --   [feat: varint (16-bit)]
+    --   [parts: pHdr(1 B) || nRealm * (tag 1 B + fp16 2 B) || [restFp 2 B] || [guildDigest + guildParts on GUILD only]]
+    function W.EncodeBeacon(b)
+        if type(b) ~= "table" then return nil, "args" end
+        local digRaw = hex16ToRaw8(b.digest or "0000000000000000")
+        if not digRaw then return nil, "digest" end
+        local scTag = type(b.scope) == "string" and b.scope or A.ScopeTag()
+        local rIdx = RULEIDX[sub(scTag, 1, 1)]
+        local reg = tonumber(sub(scTag, 2))
+        if rIdx == nil or not reg or reg < 0 or reg > 31 then return nil, "scope" end
+
+        local pubRaw = nil
+        if b.pub then
+            pubRaw = (#b.pub == 24) and b.pub or UNB64(b.pub)
+            if not pubRaw or #pubRaw ~= 24 then return nil, "pub" end
+        end
+
+        local count = max(0, floor(tonumber(b.count) or 0))
+        local hasSketch = (count > 0) and type(b.bSum) == "table" and type(b.bCnt) == "table"
+        local hasFeat = A.Num(b.feat) and b.feat >= 1 and b.feat <= 65535
+
+        local rParts = type(b.parts) == "table" and b.parts or nil
+        local rList = rParts and type(rParts.list) == "table" and rParts.list or nil
+        local rRest = rParts and A.Num(rParts.restFp) and floor(rParts.restFp) or 0
+        local allowGuild = (b.allowGuild == true)
+        local gDigRaw = (allowGuild and type(b.guildDigest) == "string" and (b.guildCount or 0) > 0)
+            and hex16ToRaw8(b.guildDigest) or nil
+        local gCount = gDigRaw and max(1, floor(tonumber(b.guildCount) or 0)) or 0
+        local gParts = (allowGuild and gDigRaw and type(b.guildParts) == "table") and b.guildParts or nil
+        local gList = gParts and type(gParts.list) == "table" and gParts.list or nil
+        local gRest = gParts and A.Num(gParts.restFp) and floor(gParts.restFp) or 0
+
+        local nRealm = rList and min(8, #rList) or 0
+        local hasParts = (nRealm > 0) or (rRest > 0) or (gDigRaw ~= nil)
+
+        local f0 = (pubRaw and 16 or 0)
+            + (hasSketch and 8 or 0)
+            + (b.holdKey and 4 or 0)
+            + (hasFeat and 2 or 0)
+            + (hasParts and 1 or 0)
+        local f1 = rIdx * 32 + reg
+        local out = { char(f0, f1), digRaw }
+
+        if hasSketch then
+            out[#out + 1] = w16(min(65535, count))
+            for i = 1, 8 do
+                local sv = (floor(tonumber(b.bSum[i]) or 0)) % BKT_MOD
+                out[#out + 1] = w16(sv)
+            end
+            local cBytes = {}
+            for i = 1, 8 do
+                -- HARD INVARIANT: 8-bit bucket counts (0..255) so % 256 peel math holds!
+                cBytes[i] = char((floor(tonumber(b.bCnt[i]) or 0)) % 256)
+            end
+            out[#out + 1] = concat(cBytes)
+        end
+
+        if pubRaw then out[#out + 1] = pubRaw end
+        if hasFeat then out[#out + 1] = varintStr(floor(b.feat)) end
+
+        if hasParts then
+            local pHdr = (gDigRaw and 128 or 0) + ((rRest > 0) and 64 or 0) + nRealm
+            out[#out + 1] = char(pHdr)
+            for i = 1, nRealm do
+                local e = rList[i]
+                out[#out + 1] = char((floor(tonumber(e.tag) or 0)) % 256) .. w16((floor(tonumber(e.fp) or 0)) % 65536)
+            end
+            if rRest > 0 then out[#out + 1] = w16(rRest % 65536) end
+            if gDigRaw then
+                local nGuild = gList and min(8, #gList) or 0
+                out[#out + 1] = gDigRaw
+                out[#out + 1] = varintStr(min(65535, gCount))
+                out[#out + 1] = char(((gRest > 0) and 128 or 0) + nGuild)
+                for i = 1, nGuild do
+                    local e = gList[i]
+                    out[#out + 1] = char((floor(tonumber(e.tag) or 0)) % 256) .. w16((floor(tonumber(e.fp) or 0)) % 65536)
+                end
+                if gRest > 0 then out[#out + 1] = w16(gRest % 65536) end
+            end
+        end
+
+        return W.EncodeControl(X_BEACON, concat(out))
+    end
+
+    local function decodeBeaconBody(body)
+        local r = brNew(body, 1, #body)
+        local f0 = brGet(r, 8)
+        if floor(f0 / 32) ~= 0 then error("bfmt", 0) end
+        local hasPub = floor(f0 / 16) % 2 == 1
+        local hasSketch = floor(f0 / 8) % 2 == 1
+        local holdKey = floor(f0 / 4) % 2 == 1
+        local hasFeat = floor(f0 / 2) % 2 == 1
+        local hasParts = f0 % 2 == 1
+
+        local f1 = brGet(r, 8)
+        local rCode = W.RULESETS[floor(f1 / 32) + 1]
+        local reg = f1 % 32
+        if not rCode or reg > 9 then error("bscope", 0) end
+        local digHex = raw8ToHex16(brRaw(r, 8))
+        if not digHex then error("bdigest", 0) end
+
+        local b = {
+            scope = rCode .. tostring(reg),
+            ruleset = rCode,
+            region = reg,
+            digest = digHex,
+            holdKey = holdKey,
+            count = 0,
+            bSum = { 0, 0, 0, 0, 0, 0, 0, 0 },
+            bCnt = { 0, 0, 0, 0, 0, 0, 0, 0 },
+        }
+        if hasSketch then
+            b.count = brGet(r, 16)
+            for i = 1, 8 do
+                local sv = brGet(r, 16)
+                if sv >= BKT_MOD then error("bsum", 0) end
+                b.bSum[i] = sv
+            end
+            for i = 1, 8 do
+                b.bCnt[i] = brGet(r, 8)
+            end
+        end
+        if hasPub then
+            local pubRaw = brRaw(r, 24)
+            local pubB64 = B64(pubRaw)
+            b.pubRaw = pubRaw
+            b.pub = pubB64
+            b.kid = keyIdOf(pubB64)
+        end
+        if hasFeat then
+            local fw = brVarint(r)
+            if fw < 1 or fw > 65535 then error("bfeat", 0) end
+            b.feat = fw
+        end
+        if hasParts then
+            local pHdr = brGet(r, 8)
+            local hasGuild = floor(pHdr / 128) % 2 == 1
+            local hasRest = floor(pHdr / 64) % 2 == 1
+            local nRealm = pHdr % 64
+            if nRealm > 8 then error("bparts", 0) end
+            local rByTag, rList = {}, {}
+            for i = 1, nRealm do
+                local tag = brGet(r, 8)
+                local fp = brGet(r, 16)
+                if rByTag[tag] ~= nil then error("btag", 0) end
+                rByTag[tag] = fp
+                rList[i] = { tag = tag, fp = fp }
+            end
+            local restFp = hasRest and brGet(r, 16) or 0
+            b.parts = { list = rList, byTag = rByTag, restFp = restFp }
+            if hasGuild then
+                local gHex = raw8ToHex16(brRaw(r, 8))
+                local gCnt = brVarint(r)
+                local gHdr = brGet(r, 8)
+                local hasGRest = floor(gHdr / 128) % 2 == 1
+                local nGuild = gHdr % 128
+                if not gHex or gCnt > 65535 or nGuild > 8 then error("bguild", 0) end
+                local gByTag, gList = {}, {}
+                for i = 1, nGuild do
+                    local tag = brGet(r, 8)
+                    local fp = brGet(r, 16)
+                    if gByTag[tag] ~= nil then error("bgtag", 0) end
+                    gByTag[tag] = fp
+                    gList[i] = { tag = tag, fp = fp }
+                end
+                local gRestFp = hasGRest and brGet(r, 16) or 0
+                b.guildDigest = gHex
+                b.guildCount = gCnt
+                b.guildParts = { list = gList, byTag = gByTag, restFp = gRestFp }
+            end
+        end
+        if r.pos <= r.lim then error("btrail", 0) end
+        return b
+    end
+
+    function W.DecodeBeacon(ctlBytes)
+        if type(ctlBytes) ~= "string" or #ctlBytes < 2 then return nil, "size" end
+        local r = brNew(ctlBytes, 1, #ctlBytes)
+        local ok, res = pcall(function()
+            if brGet(r, 3) ~= 7 or brGet(r, 5) ~= X_BEACON then error("tag", 0) end
+            local body = brRaw(r, brVarint(r))
+            if r.pos <= r.lim then error("trail", 0) end
+            return decodeBeaconBody(body)
+        end)
+        if not ok then return nil, res end
+        return res
+    end
+
+    -- Binary GCS SUMMARY (X_SUMMARY = 6):
+    --   f0 = isA(1) | shardBits(3, 0..4) | hasAddr(1) | isGuild(1) | hasExcl(1) | 0(1)
+    --   f1 = shardIdx(4, 0..15) | (P - 6)(4, 0..9 -> P=6..15)
+    --   digest (8 B) || salt (2 B) || [if realm: shardSum (2 B) || shardCnt (1 B)] || n (1 B, 0..255)
+    --   [if hasAddr: addr 3 B] || [if hasExcl: nExcl(1 B) || tags...] || gcsBits
+    function W.EncodeSummary(s)
+        if type(s) ~= "table" then return nil, "args" end
+        local digRaw = hex16ToRaw8(s.digest or "0000000000000000")
+        if not digRaw then return nil, "digest" end
+        local sb = floor(tonumber(s.shardBits) or 0)
+        local si = floor(tonumber(s.shardIdx) or 0)
+        local P = floor(tonumber(s.P) or 6)
+        local n = floor(tonumber(s.n) or 0)
+        local salt = (floor(tonumber(s.salt) or 0)) % 65536
+        if sb < 0 or sb > 4 or si < 0 or si >= POW2[sb] then return nil, "shard" end
+        if P < 6 or P > 15 or n < 0 or n > 255 then return nil, "gcs" end
+        local isGuild = (s.scope == "guild" and s.allowGuild == true)
+        if s.scope == "guild" and not isGuild then return nil, "scope" end
+        local addr = (type(s.addr) == "string" and #s.addr == 3) and s.addr or nil
+
+        local exclList = nil
+        local exclSrc = type(s.exclParts) == "table" and s.exclParts
+            or (type(s.excludeTags) == "table" and s.excludeTags or nil)
+        if exclSrc then
+            exclList = {}
+            for k, v in pairs(exclSrc) do
+                if v and type(k) == "number" and k >= 1 and k <= 255 and k % 1 == 0 then
+                    local fp = (type(v) == "number") and (floor(v) % 65536) or 0
+                    exclList[#exclList + 1] = { tag = k, fp = fp }
+                end
+            end
+            table.sort(exclList, function(a, b) return a.tag < b.tag end)
+            while #exclList > 8 do exclList[#exclList] = nil end
+            if #exclList == 0 then exclList = nil end
+        end
+
+        local bits = type(s.bits) == "string" and s.bits or ""
+        if n == 0 then bits = "" end
+
+        local f0 = ((s.kind == "A") and 128 or 0)
+            + sb * 16
+            + (addr and 8 or 0)
+            + (isGuild and 4 or 0)
+            + (exclList and 2 or 0)
+        local f1 = si * 16 + (P - 6)
+        local out = { char(f0, f1), digRaw, w16(salt) }
+        if not isGuild then
+            out[#out + 1] = w16((floor(tonumber(s.shardSum) or 0)) % BKT_MOD)
+            out[#out + 1] = char((floor(tonumber(s.shardCnt) or 0)) % 256)
+        end
+        out[#out + 1] = char(n)
+        if addr then out[#out + 1] = addr end
+        if exclList then
+            local eb = { char(#exclList) }
+            for i = 1, #exclList do
+                eb[i + 1] = char(exclList[i].tag) .. w16(exclList[i].fp)
+            end
+            out[#out + 1] = concat(eb)
+        end
+        out[#out + 1] = bits
+        return W.EncodeControl(X_SUMMARY, concat(out))
+    end
+
+    local function decodeSummaryBody(body)
+        local r = brNew(body, 1, #body)
+        local f0 = brGet(r, 8)
+        if f0 % 2 ~= 0 then error("sres", 0) end
+        local isA = floor(f0 / 128) % 2 == 1
+        local sb = floor(f0 / 16) % 8
+        local hasAddr = floor(f0 / 8) % 2 == 1
+        local isGuild = floor(f0 / 4) % 2 == 1
+        local hasExcl = floor(f0 / 2) % 2 == 1
+
+        local f1 = brGet(r, 8)
+        local si = floor(f1 / 16)
+        local pCode = f1 % 16
+        if sb > 4 or si >= POW2[sb] or pCode > 9 then error("shdr", 0) end
+        local P = pCode + 6
+
+        local digHex = raw8ToHex16(brRaw(r, 8))
+        if not digHex then error("sdigest", 0) end
+        local salt = brGet(r, 16)
+        local sSum, sCnt = 0, 0
+        if not isGuild then
+            sSum = brGet(r, 16)
+            if sSum >= BKT_MOD then error("ssum", 0) end
+            sCnt = brGet(r, 8)
+        end
+        local n = brGet(r, 8)
+        local addr = hasAddr and brRaw(r, 3) or nil
+        local exclTags, exclParts = nil, nil
+        if hasExcl then
+            local ne = brGet(r, 8)
+            if ne < 1 or ne > 8 then error("sexcl", 0) end
+            exclTags = {}
+            exclParts = {}
+            for _ = 1, ne do
+                local tg = brGet(r, 8)
+                local fp = brGet(r, 16)
+                if tg == 0 or exclTags[tg] then error("sexclt", 0) end
+                exclTags[tg] = true
+                exclParts[tg] = fp
+            end
+        end
+        local remBytes = r.lim - r.pos + 1
+        if remBytes < 0 then error("seof", 0) end
+        local bits = remBytes > 0 and brRaw(r, remBytes) or ""
+        if n == 0 and #bits ~= 0 then error("sempty", 0) end
+        local gcs, gErr = A.Store.GcsDecode(bits, n, P, salt)
+        if not gcs then error("gcs:" .. tostring(gErr), 0) end
+
+        return {
+            kind = isA and "A" or "Q",
+            scope = isGuild and "guild" or "realm",
+            shardBits = sb,
+            shardIdx = si,
+            P = P,
+            n = n,
+            salt = salt,
+            digest = digHex,
+            shardSum = sSum,
+            shardCnt = sCnt,
+            addr = addr,
+            excludeTags = exclTags,
+            exclParts = exclParts,
+            bits = bits,
+            gcs = gcs,
+        }
+    end
+
+    function W.DecodeSummary(ctlBytes)
+        if type(ctlBytes) ~= "string" or #ctlBytes < 2 then return nil, "size" end
+        local r = brNew(ctlBytes, 1, #ctlBytes)
+        local ok, res = pcall(function()
+            if brGet(r, 3) ~= 7 or brGet(r, 5) ~= X_SUMMARY then error("tag", 0) end
+            local body = brRaw(r, brVarint(r))
+            if r.pos <= r.lim then error("trail", 0) end
+            return decodeSummaryBody(body)
+        end)
+        if not ok then return nil, res end
+        return res
+    end
+
+    function W.SummaryHas(s, hk)
+        if type(s) ~= "table" or not s.gcs then return false end
+        return A.Store.GcsHas(s.gcs, hk)
+    end
+
+    -- Binary PULL (X_PULL = 7):
+    --   f0 = hasAddr(1) | isGuild(1) | count(6, 1..8)
+    --   [if hasAddr: addr 3 B] || count * 4 B raw ID prefixes
+    function W.EncodePull(prefixesOrTbl, addrOpt, scopeOpt)
+        local prefixes, addr, sc, allowGuild = prefixesOrTbl, addrOpt, scopeOpt, false
+        if type(prefixesOrTbl) == "table" and prefixesOrTbl.prefixes then
+            prefixes = prefixesOrTbl.prefixes
+            addr = prefixesOrTbl.addr
+            sc = prefixesOrTbl.scope
+            allowGuild = prefixesOrTbl.allowGuild == true
+        end
+        if type(prefixes) ~= "table" or #prefixes < 1 or #prefixes > 8 then return nil, "count" end
+        local isGuild = (sc == "guild" and allowGuild)
+        if sc == "guild" and not isGuild then return nil, "scope" end
+        local hasAddr = (type(addr) == "string" and #addr == 3)
+        local out = { char((hasAddr and 128 or 0) + (isGuild and 64 or 0) + #prefixes) }
+        if hasAddr then out[#out + 1] = addr end
+        for i = 1, #prefixes do
+            local p = prefixes[i]
+            if type(p) ~= "string" or #p ~= 4 then return nil, "prefix" end
+            out[#out + 1] = p
+        end
+        return W.EncodeControl(X_PULL, concat(out))
+    end
+
+    local function decodePullBody(body)
+        local r = brNew(body, 1, #body)
+        local f0 = brGet(r, 8)
+        local hasAddr = floor(f0 / 128) % 2 == 1
+        local isGuild = floor(f0 / 64) % 2 == 1
+        local cnt = f0 % 64
+        if cnt < 1 or cnt > 8 then error("pcnt", 0) end
+        local addr = hasAddr and brRaw(r, 3) or nil
+        local prefixes = {}
+        for i = 1, cnt do
+            prefixes[i] = brRaw(r, 4)
+        end
+        if r.pos <= r.lim then error("ptrail", 0) end
+        return {
+            scope = isGuild and "guild" or "realm",
+            addr = addr,
+            prefixes = prefixes,
+        }
+    end
+
+    function W.DecodePull(ctlBytes)
+        if type(ctlBytes) ~= "string" or #ctlBytes < 2 then return nil, "size" end
+        local r = brNew(ctlBytes, 1, #ctlBytes)
+        local ok, res = pcall(function()
+            if brGet(r, 3) ~= 7 or brGet(r, 5) ~= X_PULL then error("tag", 0) end
+            local body = brRaw(r, brVarint(r))
+            if r.pos <= r.lim then error("trail", 0) end
+            return decodePullBody(body)
+        end)
+        if not ok then return nil, res end
+        return res
     end
 
     function W.EncodeEphemeralV2(line)
@@ -1136,6 +1590,15 @@ do
                             if #body < 3 then error("chunk", 0) end
                             local h = byte(body, 1) * 256 + byte(body, 2)
                             out[#out + 1] = { t = "chunk", msgId = floor(h / 64), idx = floor(h / 8) % 8 + 1, tot = h % 8 + 1, slice = sub(body, 3) }
+                        elseif subt == X_BEACON then
+                            local okB, bObj = pcall(decodeBeaconBody, body)
+                            if okB and bObj then out[#out + 1] = { t = "beacon", b = bObj } end
+                        elseif subt == X_SUMMARY then
+                            local okS, sObj = pcall(decodeSummaryBody, body)
+                            if okS and sObj then out[#out + 1] = { t = "summary", s = sObj } end
+                        elseif subt == X_PULL then
+                            local okP, pObj = pcall(decodePullBody, body)
+                            if okP and pObj then out[#out + 1] = { t = "pull", p = pObj } end
                         else
                             out[#out + 1] = { t = "skip", sub = subt, len = #body }
                         end
@@ -1598,11 +2061,35 @@ do
 
     -- Encode a queued Wire entry as v2 item bytes at send time (Flush)
     local function encodeQueuedEntryV2(entry, ctx, st)
+        if entry.v2Ctl then
+            local p = entry.rawPayload or (entry.frames and entry.frames[1]) or ""
+            return p ~= "" and p or nil, nil
+        end
+        if type(entry.v2Builder) == "function" then
+            local ctlBytes = entry.v2Builder(ctx)
+            if type(ctlBytes) == "string" and #ctlBytes > 0 then
+                return ctlBytes, nil
+            end
+        end
+        if type(entry.v1Builder) == "function" and not entry.v1Materialized then
+            local v1p = entry.v1Builder()
+            entry.v1Materialized = true
+            if type(v1p) == "string" and v1p ~= "" then
+                entry.rawPayload = v1p
+                entry.frames = { v1p }
+            end
+        end
         local p = entry.rawPayload or (entry.frames and entry.frames[1]) or ""
         if p == "" then return nil end
-        if entry.v2Ctl then return p, nil end
         if isPreMaskedV2(entry) then return nil end
-        if sub(p, 1, 2) == "E\t" then
+        local pfx2 = sub(p, 1, 2)
+        if v2.ctlEncoder and (pfx2 == "B\t" or pfx2 == "S\t" or pfx2 == "G\t" or pfx2 == "W\t") then
+            local ctlBytes = v2.ctlEncoder(p, entry, ctx)
+            if type(ctlBytes) == "string" and #ctlBytes > 0 then
+                return ctlBytes, nil
+            end
+        end
+        if pfx2 == "E\t" then
             local it = W.FromV1(p, entry.app)
             if it then
                 local b = W.EncodeItem(it, ctx, st)
@@ -1652,8 +2139,16 @@ function W.FrameCount(payload, chatType, target)
         local v2Lim = min(limit, W.MAX_FRAME or 250, 250)
         local rawMax = min(W.MAX_RAW or 249, v2Lim - 1)
         local slice = max(8, min(W.V2_SLICE or 246, v2Lim - 4))
-        if #payload <= rawMax then return 1 end
-        return floor((#payload + slice - 1) / slice)
+        local byteLen = #payload
+        if sub(payload, 1, 2) == "E\t" then
+            local it = W.FromV1(payload)
+            if it then
+                local b = W.EncodeItem(it, { now = A.Now(), sender = (chatType ~= "BNET") and A.PlayerFullName() or nil }, W.NewFrameState())
+                if b then byteLen = #b end
+            end
+        end
+        if byteLen <= rawMax then return 1 end
+        return floor((byteLen + slice - 1) / slice)
     end
     if #payload <= limit then return 1 end
     return floor((#payload + W.CHUNK_SLICE - 1) / W.CHUNK_SLICE)
@@ -1854,8 +2349,10 @@ function W.Enqueue(payload, chatType, target, priority, dedupKey, serve, meta)
             else
                 old.frames = frames
                 old.rawPayload = payload
-                old.v2Ready, old.v2Chunked, old.v2Tail = nil, nil, nil
+                old.v2Ready, old.v2Chunked, old.v2Tail, old.v1Materialized = nil, nil, nil, nil
                 old.v2Ctl = (m and m.v2Ctl == true) or nil
+                old.v2Builder = (m and type(m.v2Builder) == "function") and m.v2Builder or nil
+                old.v1Builder = (m and type(m.v1Builder) == "function") and m.v1Builder or nil
                 old.at = A.MonoTime()
                 old.serve = serve
                 if resolvedApp ~= nil then old.app = resolvedApp elseif hasAppMeta then old.app = m.app end
@@ -1882,8 +2379,10 @@ function W.Enqueue(payload, chatType, target, priority, dedupKey, serve, meta)
                 else
                     old.frames = frames
                     old.rawPayload = payload
-                    old.v2Ready, old.v2Chunked, old.v2Tail = nil, nil, nil
+                    old.v2Ready, old.v2Chunked, old.v2Tail, old.v1Materialized = nil, nil, nil, nil
                     old.v2Ctl = (m and m.v2Ctl == true) or nil
+                    old.v2Builder = (m and type(m.v2Builder) == "function") and m.v2Builder or nil
+                    old.v1Builder = (m and type(m.v1Builder) == "function") and m.v1Builder or nil
                     old.ts = mTs
                     old.sig = mSig
                     old.wire = mWire
@@ -1916,6 +2415,8 @@ function W.Enqueue(payload, chatType, target, priority, dedupKey, serve, meta)
         frames = frames, rawPayload = payload, idx = 1, chatType = chatType, target = target, key = key, dedupKey = dedupKey,
         at = now, serve = serve, ts = mTs, sig = mSig, wire = mWire, priority = pri, seq = drr.seq,
         v2Ctl = (m and m.v2Ctl == true) or nil,
+        v2Builder = (m and type(m.v2Builder) == "function") and m.v2Builder or nil,
+        v1Builder = (m and type(m.v1Builder) == "function") and m.v1Builder or nil,
         app = resolvedApp or (m and m.app or nil), from = m and m.from or nil, interactive = m and m.interactive or nil,
     }
     if not isEnv and not hasAppMeta then
@@ -2492,19 +2993,36 @@ local function rollbackPick(pick)
     if pick.savedAppCur then drr.appCursor = pick.savedAppCur end
 end
 
+local function materializeV1Entry(it, limit)
+    if it and type(it.v1Builder) == "function" and not it.v1Materialized then
+        local v1p = it.v1Builder()
+        it.v1Materialized = true
+        if type(v1p) == "string" and #v1p > 0 then
+            local fr = splitFrames(v1p, limit)
+            if fr then
+                it.frames = fr
+                it.rawPayload = v1p
+            end
+        end
+    end
+end
+
 local function collectPacked(head, headFrame, limit)
     local total = 3 + #tostring(#headFrame) + #headFrame
     local packed = nil
     local function tryAdd(arr)
         for k = 1, min(#arr, 128) do
             local it = arr[k]
-            if it ~= head and it.idx == 1 and #it.frames == 1 and it.chatType == head.chatType and it.target == head.target then
-                local f = it.frames[1]
-                local addLen = 2 + #tostring(#f) + #f
-                if total + addLen <= limit then
-                    total = total + addLen
-                    packed = packed or {}
-                    packed[#packed + 1] = it
+            if it ~= head and it.idx == 1 and it.chatType == head.chatType and it.target == head.target then
+                materializeV1Entry(it, limit)
+                if #it.frames == 1 then
+                    local f = it.frames[1]
+                    local addLen = 2 + #tostring(#f) + #f
+                    if total + addLen <= limit then
+                        total = total + addLen
+                        packed = packed or {}
+                        packed[#packed + 1] = it
+                    end
                 end
             end
         end
@@ -2565,6 +3083,7 @@ local function collectV2Packed(head, headBytesRaw, headItem, st, ctx, maxTotalFr
     local rawCap = min(W.MAX_RAW or 249, maxTotalFrame - 1)
     if curRawLen >= rawCap then return nil, nil end
     if headItem then v2.stPush(st, headItem) end
+    if head._lane == "CONTROL" then return nil, nil end
     local packed = {}
     local function tryAddV2(arr)
         for k = 1, min(#arr, 128) do
@@ -2605,24 +3124,21 @@ local function collectV2Packed(head, headBytesRaw, headItem, st, ctx, maxTotalFr
             end
         end
     end
-    if head._lane == "CONTROL" then
-        for p = W.PRI_HIGH, W.PRI_LOW do tryAddV2(drr.ctl[p]) end
-        tryAddAppsV2(nil)
-    else
-        local headCh = head._child
-        if headCh then
-            tryAddV2(headCh.intQ)
-            for j = 1, #headCh.slugOrder do
-                local sl = headCh.slugs[headCh.slugOrder[j]]
-                if sl then
-                    for k = 1, #sl.fromOrder do
-                        local fr = sl.byFrom[sl.fromOrder[k]]
-                        if fr then tryAddV2(fr.items) end
-                    end
+    local headCh = head._child
+    if headCh then
+        tryAddV2(headCh.intQ)
+        for j = 1, #headCh.slugOrder do
+            local sl = headCh.slugs[headCh.slugOrder[j]]
+            if sl then
+                for k = 1, #sl.fromOrder do
+                    local fr = sl.byFrom[sl.fromOrder[k]]
+                    if fr then tryAddV2(fr.items) end
                 end
             end
         end
-        tryAddAppsV2(headCh)
+    end
+    tryAddAppsV2(headCh)
+    if head.chatType ~= "BNET" then
         for p = W.PRI_HIGH, W.PRI_LOW do tryAddV2(drr.ctl[p]) end
     end
     while #packed > 0 do
@@ -2668,7 +3184,14 @@ function W.Flush(now)
         local appWork, appInt, bestAppPri, bestAppSeq = hasEligibleApp(instanced)
         local pick = nil
         if ctlHead then
-            local ctlBytes = #ctlHead.frames[ctlHead.idx] + W.MSG_OVERHEAD
+            local rawCtlLen = #ctlHead.frames[ctlHead.idx]
+            if ctlHead.idx == 1 and W.IsV2Dest(ctlHead.chatType, ctlHead.target) then
+                local pfx2 = sub(ctlHead.frames[1] or "", 1, 2)
+                if pfx2 == "B\t" or pfx2 == "S\t" or pfx2 == "G\t" or pfx2 == "W\t" then
+                    rawCtlLen = min(rawCtlLen, 64)
+                end
+            end
+            local ctlBytes = rawCtlLen + W.MSG_OVERHEAD
             local capOk = ctlWithinCap(ctlHead.chatType, ctlBytes, instanced)
             local allowCtl = (not appWork)
                 or (capOk
@@ -2706,6 +3229,7 @@ function W.Flush(now)
             local pendingChFrames, pendingTail = nil, nil
 
             if not head.v2Chunked and (not useV2 or head.idx > 1) then
+                if head.idx == 1 then materializeV1Entry(head, limit) end
                 local headFrame = head.frames[head.idx]
                 if bucket.tokens < #headFrame + W.MSG_OVERHEAD then
                     rollbackPick(pick)
@@ -2735,6 +3259,9 @@ function W.Flush(now)
                 local v2Ctx = {
                     now = A.Now(),
                     sender = (head.chatType ~= "BNET") and A.PlayerFullName() or nil,
+                    choice = v2Choice,
+                    chatType = head.chatType,
+                    target = head.target,
                     text = (W.FEAT_AZTEXT and v2Choice and v2Choice.text and W.TextModels[v2Choice.text])
                         and { id = v2Choice.text, M = W.TextModels[v2Choice.text] } or nil,
                 }
@@ -3177,6 +3704,28 @@ local function deliverV2ItemBounded(it, chan, fullSender, mNow, wNow)
     frameBudget.spentMs = frameBudget.spentMs + max(0, profMs() - t0)
 end
 
+local function deliverV2CtlBounded(ent, chan, fullSender, mNow, wNow)
+    if not v2.ctlHandler or not ent then return end
+    if mNow ~= frameBudget.monoAt then
+        frameBudget.monoAt = mNow
+        frameBudget.spentMs = 0
+    end
+    if A.InLockdown() or frameBudget.spentMs >= MAX_VERIFY_MS_PER_FRAME then
+        enqueueDeferredEntry(fullSender, {
+            v2Ctl = ent,
+            chan = chan,
+            sender = fullSender,
+            at = mNow, -- HARD INVARIANT: deferredIn.at = A.MonoTime()
+            wallAt = wNow,
+            tier = 2,
+        })
+        return
+    end
+    local t0 = profMs()
+    v2.ctlHandler(ent, chan, fullSender)
+    frameBudget.spentMs = frameBudget.spentMs + max(0, profMs() - t0)
+end
+
 function W.DrainDeferred()
     if A.InLockdown() then return end
     if type(A.DrainEvents) == "function" then A.DrainEvents() end
@@ -3209,6 +3758,10 @@ function W.DrainDeferred()
             end
             if item.v2Item then
                 dispatchV2ItemNow(item.v2Item, item.chan, item.sender, item.at, item.wallAt)
+            elseif item.v2Ctl then
+                if v2.ctlHandler then
+                    v2.ctlHandler(item.v2Ctl, item.chan, item.sender, item.at)
+                end
             else
                 onPayloadFn(item.payload, item.chan, item.sender, item.at)
             end
@@ -3271,17 +3824,26 @@ function W.ReceiveFrame(prefix, text, chan, sender)
         local authSender = (chan ~= "BNET") and fullSender or nil
         local okD, ents = pcall(W.DecodeRaw, raw, { now = wNow, sender = authSender, deferTs = true })
         if not okD or type(ents) ~= "table" then return end
+        local ctlEnts = nil
         for idxE = 1, #ents do
             local ent = ents[idxE]
             if ent.t == "item" then
                 if not ent.it.invalid then
                     deliverV2ItemBounded(ent.it, chan, fullSender, mNow, wNow)
                 end
+            elseif ent.t == "beacon" or ent.t == "summary" or ent.t == "pull" then
+                ctlEnts = ctlEnts or {}
+                ctlEnts[#ctlEnts + 1] = ent
             elseif ent.t == "legacy" or ent.t == "ephem" then
                 local pl = ent.payload
                 local pb = byte(pl, 1)
                 if pb and pb >= 9 and pb <= 127 and not find(pl, NUL, 1, true) and sub(pl, 1, 2) ~= "C\t" and sub(pl, 1, 2) ~= "M\t" then
-                    deliverBounded(pl, chan, fullSender, wNow)
+                    if sub(pl, 1, 2) == "E\t" then
+                        deliverBounded(pl, chan, fullSender, wNow)
+                    else
+                        ctlEnts = ctlEnts or {}
+                        ctlEnts[#ctlEnts + 1] = { t = "legacy_ctl", payload = pl }
+                    end
                 end
             elseif ent.t == "chunk" then
                 local assembled, chWall = W.Feed(v2.reassembly, fullSender, ent, mNow, wNow)
@@ -3293,6 +3855,8 @@ function W.ReceiveFrame(prefix, text, chan, sender)
                         local rEnt = rEnts[1]
                         if rEnt.t == "item" and not rEnt.it.invalid then
                             deliverV2ItemBounded(rEnt.it, chan, fullSender, mNow, useWall)
+                        elseif rEnt.t == "beacon" or rEnt.t == "summary" or rEnt.t == "pull" then
+                            deliverV2CtlBounded(rEnt, chan, fullSender, mNow, useWall)
                         elseif rEnt.t == "legacy" or rEnt.t == "ephem" then
                             local pl = rEnt.payload
                             local pb = byte(pl, 1)
@@ -3301,6 +3865,16 @@ function W.ReceiveFrame(prefix, text, chan, sender)
                             end
                         end
                     end
+                end
+            end
+        end
+        if ctlEnts then
+            for idxC = 1, #ctlEnts do
+                local ce = ctlEnts[idxC]
+                if ce.t == "legacy_ctl" then
+                    deliverBounded(ce.payload, chan, fullSender, wNow)
+                else
+                    deliverV2CtlBounded(ce, chan, fullSender, mNow, wNow)
                 end
             end
         end

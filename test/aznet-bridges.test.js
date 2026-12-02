@@ -486,3 +486,249 @@ test('Step 1B BNET DRR fairness across CONTROL, noisy, and scrolls with numeric 
   assert.ok(res.scCount >= 2, `scrolls must share BNET fairly (got ${res.scCount})`);
   assert.ok(res.noCount >= 2, `noisy must also make progress (got ${res.noCount})`);
 });
+
+test('Slice 4: Binary BEACON 8-bit bucket %256 peel math & 16-bit feature word (FEAT_AZTEXT=false)', () => {
+  const world = createWorld();
+  const alice = world.addPlayer('Alice', { faction: 'Alliance', guild: null, zone: 'Stormwind' });
+  const bob = world.addPlayer('Bob', { faction: 'Alliance', guild: null, zone: 'Ironforge' });
+
+  const res = alice.json(`(function()
+    local A, S, W = AzNet, AzNet.Store, AzNet.Wire
+    C_ChatInfo.SendAddonMessage = function() return 0 end
+    S.QUOTA_VERIFIED_PER_APP, S.QUOTA_VERIFIED_GLOBAL = 300, 300
+    local id = S.EnsureIdentity()
+    for i = 1, 260 do
+      local wire = "scrolls\\tg\\tT" .. i .. "\\tB" .. i .. "\\t"
+      local ts = A.Now() + (i % 7)
+      local env = { kind = "P", author = id.author, kid = id.kid, pub = id.pub, ts = ts, pow = "A", wire = wire }
+      env.sig = A.Crypto.Sign(id.priv, id.pub, S.EnvSignString("P", id.author, id.kid, ts, "A", wire))
+      -- Bypass PoW for fast 260-item bucket wraparound seeding
+      local origV = A.Crypto.VerifyPoW; A.Crypto.VerifyPoW = function() return true end
+      assert(S.IngestEnvelope(env, id.author))
+      A.Crypto.VerifyPoW = origV
+    end
+    local dig, cnt = S.Digest()
+    local bSum, bCnt = S.BucketsTable()
+    local enc = assert(W.EncodeBeacon({
+      scope = A.ScopeTag(), digest = dig, count = cnt, bSum = bSum, bCnt = bCnt,
+      pub = id.pub, feat = W.LocalFeatures(), holdKey = true, parts = S.PartitionDigests("realm"),
+    }))
+    local dec = assert(W.DecodeBeacon(enc))
+    -- Force synthetic >256 wraparound check on bucket 1: 257 -> 1 mod 256 vs 258 -> 2 mod 256
+    local wrapEnc = assert(W.EncodeBeacon({
+      scope = A.ScopeTag(), digest = dig, count = 258,
+      bSum = { 1234, 0, 0, 0, 0, 0, 0, 0 }, bCnt = { 258, 19, 0, 0, 0, 0, 0, 0 },
+    }))
+    local wrapDec = assert(W.DecodeBeacon(wrapEnc))
+    local envs = {}
+    for _, e in pairs(A.RealmDB().envs) do envs[#envs + 1] = W.EncodeEnvelope(e) end
+    table.sort(envs)
+    return {
+      prefix = A.PREFIX, azTextW = W.FEAT_AZTEXT, azTextA = A.FEAT_AZTEXT,
+      localFeat = W.LocalFeatures(), decFeat = dec.feat, holdKey = dec.holdKey,
+      encLen = #enc, wrapC1 = wrapDec.bCnt[1], wrapC2 = wrapDec.bCnt[2],
+      dig = dig, cnt = cnt, envs = envs, cert = W.EncodeCert(S.MyCert()),
+    }
+  end)()`);
+
+  assert.equal(res.prefix, 'AzNet1');
+  assert.equal(res.azTextW, false);
+  assert.equal(res.azTextA, false);
+  assert.equal(res.localFeat, 1 + 2 + 8, 'FEAT_LEGACY(1) | FEAT_V2(2) | FEAT_GCS(8)');
+  assert.equal(res.decFeat, 11);
+  assert.equal(res.holdKey, true);
+  assert.ok(res.encLen <= 80, `Binary full beacon compact (${res.encLen} B)`);
+  assert.equal(res.wrapC1, 2, '258 mod 256 preserved as 8-bit count 2 (not 4-bit)');
+  assert.equal(res.wrapC2, 19, 'count 19 (>15) preserved intact in 8-bit bucket count');
+
+  // Seed Bob with 258 of Alice's 260 items -> Alice peels exact 2 missing items from Bob's binary BEACON!
+  const sub258 = res.envs.slice(0, 258).map(s => luaStr(s)).join(',');
+  const peeled = bob.json(`(function()
+    local A, S, W = AzNet, AzNet.Store, AzNet.Wire
+    S.QUOTA_VERIFIED_PER_APP, S.QUOTA_VERIFIED_GLOBAL = 300, 300
+    assert(S.IngestCert(W.DecodeCert(${luaStr(res.cert)}), "Alice Forever"))
+    local origV = A.Crypto.VerifyPoW; A.Crypto.VerifyPoW = function() return true end
+    for _, l in ipairs({ ${sub258} }) do assert(S.IngestEnvelope(W.DecodeEnvelope(l), "Alice Forever")) end
+    A.Crypto.VerifyPoW = origV
+    local bDig, bCntN = S.Digest()
+    local bS, bC = S.BucketsTable()
+    return { dig = bDig, cnt = bCntN, bSum = bS, bCnt = bC }
+  end)()`);
+  const exactCount = alice.json(`(function()
+    local ex = AzNet.Store.ExactMissingForBuckets({ sums = { ${peeled.bSum.join(',')} }, cnts = { ${peeled.bCnt.join(',')} } }, ${luaStr(peeled.dig)})
+    return ex and #ex or 0
+  end)()`);
+  assert.equal(exactCount, 2, 'ExactMissingForBuckets peels 2 items at N=260 (>32/bucket) using 8-bit counts');
+});
+
+test('Slice 4: GCS (P=6..15, n<=255, 2^53-safe Mix) bounds, unary cap, & false-positive recovery', () => {
+  const world = createWorld();
+  const alice = world.addPlayer('Alice', { faction: 'Alliance', guild: 'G1', zone: 'Stormwind' });
+  const bob = world.addPlayer('Bob', { faction: 'Horde', guild: 'G2', zone: 'Orgrimmar' });
+  world.linkBNet('Alice', 'Bob');
+
+  const gcsCheck = alice.json(`(function()
+    local S, W, C = AzNet.Store, AzNet.Wire, AzNet.Crypto
+    local hks = {}
+    for i = 1, 255 do hks[i] = C.SHA256Raw("gcs-253-safe:" .. i):sub(1, 9) end
+    -- n=255, P=15 => F = 8,355,840; naive x * F reaches 3.59e16 (> 2^53)!
+    local bits, n, outP = assert(W.GcsBuild(hks, 15, 0xBEEF))
+    local dec = assert(W.GcsDecode(bits, n, outP, 0xBEEF))
+    local hits = 0
+    for i = 1, 255 do if W.GcsHas(dec, hks[i]) then hits = hits + 1 end end
+    local badP1 = W.GcsBuild(hks, 5, 1)
+    local badP2 = W.GcsBuild(hks, 16, 1)
+    hks[256] = C.SHA256Raw("overflow"):sub(1, 9)
+    local badN = W.GcsBuild(hks, 6, 1)
+    local allFF = string.rep("\\255", 600)
+    local badUnary, uErr = W.GcsDecode(allFF, 10, 6, 1)
+    return { hits = hits, n = n, outP = outP, badP1 = badP1 ~= nil, badP2 = badP2 ~= nil, badN = badN ~= nil, badUnary = badUnary ~= nil, uErr = uErr }
+  end)()`);
+  assert.equal(gcsCheck.hits, 255, '100% recall at n=255, P=15 (zero 2^53 precision loss)');
+  assert.equal(gcsCheck.badP1, false);
+  assert.equal(gcsCheck.badP2, false);
+  assert.equal(gcsCheck.badN, false);
+  assert.equal(gcsCheck.badUnary, false, `Malformed all-0xFF GCS rejected by unary cap (${gcsCheck.uErr})`);
+
+  // BNet v2 + GCS sync across 35 items + binary PULL root recovery
+  world.tickAll(12, 0.5);
+  const rootId = alice.exec(`
+    local p1 = assert(AzNet.PublishPost({ app = "scrolls", board = "lore", title = "GCS 1", body = "entry 1" }))
+    for i = 2, 35 do
+      assert(AzNet.PublishPost({ app = "scrolls", board = "lore", title = "GCS " .. i, body = "entry " .. i }))
+    end
+    return p1.id
+  `);
+  world.tickAll(15, 0.5);
+  alice.exec('AzNet.SyncNow()');
+  bob.exec('AzNet.SyncNow()');
+  world.tickAll(140, 0.5);
+
+  // Also test binary PULL (4-byte prefix) on negotiated v2 BNET link
+  const pullPostId = alice.exec(`
+    C_BattleNet.SendGameData = function() return 0 end
+    BNSendGameData = function() return true end
+    local p = assert(AzNet.PublishPost({ app = "scrolls", board = "lore", title = "Pulled Root", body = "via X_PULL" }))
+    return p.id
+  `);
+  // Restore real BNet transport on Alice by re-running RequestMissing from Bob -> Alice serves via X_PULL!
+  const pullLine = alice.exec(`return AzNet.Wire.EncodeEnvelope(AzNet.Store.RawEnvelope(${luaStr(pullPostId)}))`);
+  const pullMatch = alice.json(`(function()
+    local pfx = AzNet.Store.EnvRawPrefix4(${luaStr(pullPostId)})
+    local pCtl = assert(AzNet.Wire.EncodePull({ pfx }))
+    local pDec = assert(AzNet.Wire.DecodePull(pCtl))
+    local hits = AzNet.Store.EnvelopesByPrefix(pDec.prefixes, "realm", 8)
+    return { pLen = #pCtl, found = (#hits >= 1 and hits[1].id == ${luaStr(pullPostId)}), rootId = ${luaStr(rootId)} }
+  end)()`);
+  void pullLine;
+  assert.equal(pullMatch.found, true, 'Binary X_PULL 4-byte prefix resolves stored envelope accurately');
+  assert.ok(pullMatch.pLen <= 8, `Binary X_PULL compact (${pullMatch.pLen} B)`);
+
+  const syncStats = bob.json(`(function()
+    local _, cnt = AzNet.Store.Digest()
+    return {
+      cnt = cnt,
+      hasRoot = AzNet.GetPost(${luaStr(rootId)}) ~= nil,
+      useGcs = (AzNet.Wire.UseGcsDest("BNET", ${alice.gameAccountID})),
+    }
+  end)()`);
+  assert.equal(syncStats.useGcs, true, 'Cross-faction BNET negotiated FEAT_V2 + FEAT_GCS');
+  assert.equal(syncStats.cnt, 35, 'All 35 posts converged over GCS control plane');
+  assert.equal(syncStats.hasRoot, true);
+});
+
+test('Slice 4: Wagner zero_set16 collision resistance, D1 (scope,app) partitions, & dual-stack v1/v2 GUILD safety', () => {
+  const zero16 = JSON.parse(fs.readFileSync(
+    path.join(__dirname, '..', 'docs', 'phase4-research', 'density', 'prototypes', 'verify', 'zero_set16.json'), 'utf8'
+  ));
+  const world = createWorld();
+  const alice = world.addPlayer('Alice', { faction: 'Alliance', guild: 'Silver', zone: 'Stormwind' });
+  const bob = world.addPlayer('Bob', { faction: 'Alliance', guild: 'Silver', zone: 'Stormwind' });
+  const silent = world.addPlayer('Silent', { faction: 'Alliance', guild: 'Silver', zone: 'Stormwind' });
+  const bridge = world.addPlayer('Bridge', { faction: 'Horde', guild: 'HordeG', zone: 'Orgrimmar' });
+  world.linkBNet('Alice', 'Bridge');
+
+  // 1. Wagner 16-key zero-sum collision resistance + order independence
+  const dgTest = alice.json(`(function()
+    local z = { ${zero16.map(s => luaStr(s)).join(',')} }
+    local base = { "postA:1700000001", "postB:1700000002", "postC:1700000003" }
+    local both, rev = {}, {}
+    for i = 1, #base do both[#both + 1] = base[i] end
+    for i = 1, #z do both[#both + 1] = z[i] end
+    for i = #both, 1, -1 do rev[#rev + 1] = both[i] end
+    local zV2, zV1 = AzNet.Store.DigestKeySet(z)
+    local bV2 = AzNet.Store.DigestKeySet(base)
+    local buV2 = AzNet.Store.DigestKeySet(both)
+    local revV2 = AzNet.Store.DigestKeySet(rev)
+    return { zV1 = zV1, zV2 = zV2, bV2 = bV2, buV2 = buV2, revV2 = revV2 }
+  end)()`);
+  assert.equal(dgTest.zV1, '0000000000000000', 'zero_set16 sums to 0000000000000000 under old mod-65521 digest');
+  assert.notEqual(dgTest.zV2, '0000000000000000', 'Keyed non-linear digest defeats zero_set16');
+  assert.notEqual(dgTest.bV2, dgTest.buV2, 'Adding zero_set16 changes Store.Digest');
+  assert.equal(dgTest.buV2, dgTest.revV2, 'Non-linear digest remains strictly order-independent');
+
+  // 2. Conservative GUILD fallback with silent/v1 roster member vs all-v2 roster upgrade
+  for (const p of [alice, bob]) {
+    p.exec(`
+      AzNet.Sync.ALLOW_GUILD_V2_UPGRADE = true
+      GetNumGuildMembers = function() return 3 end
+      GetGuildRosterInfo = function(i)
+        local r = { "Alice Forever", "Bob Forever", "Silent Forever" }
+        return r[i], "", 1, 80, "", "", "", "", not (__silentOff and i == 3)
+      end
+    `);
+  }
+  silent.exec('AzNet.SetEnabled(false)'); // Silent/Trickle-suppressed or non-adopter guildmate never speaks!
+  alice.exec('AzNet.SyncNow()');
+  bob.exec('AzNet.SyncNow()');
+  world.tickAll(10, 0.5);
+  assert.equal(alice.json('AzNet.Wire.IsV2Dest("GUILD", nil)'), false, 'GUILD stays conservative v1 while Silent has not announced FEAT_V2');
+
+  // When only confirmed v2 peers are online on the guild roster, GUILD upgrades; a v1 beacon immediately reverts it!
+  alice.exec('__silentOff = true; __tick(0.2); AzNet.Sync.ResolveLinkFeatures("GUILD", nil)');
+  assert.equal(alice.json('AzNet.Wire.IsV2Dest("GUILD", nil)'), true, 'GUILD upgrades to v2 when 100% of online roster confirmed FEAT_V2');
+  const v1Beacon = bob.exec('return AzNet.Sync.MakeBeacon(true, 1)');
+  alice.vm.fire('CHAT_MSG_ADDON', 'AzNet1', v1Beacon, 'GUILD', 'Bob Forever');
+  assert.equal(alice.json('AzNet.Wire.IsV2Dest("GUILD", nil)'), false, 'Inbound v1 beacon immediately reverts GUILD to conservative v1');
+
+  // 3. D1 (scope, app) partition skipping + strict non-realm scope isolation across BNET
+  world.tickAll(15, 0.5);
+  alice.exec(`
+    assert(AzNet.PublishPost({ app = "guildcal", board = "g", title = "Secret Guild Raid", body = "Tonight", scope = "guild" }))
+    for i = 1, 18 do
+      assert(AzNet.PublishPost({ app = "scrolls", board = "lore", title = "Shared " .. i, body = "body " .. i }))
+    end
+  `);
+  world.tickAll(45, 0.5);
+  bridge.exec('AzNet.SyncNow()');
+  world.tickAll(45, 0.5);
+  assert.equal(bridge.json('select(2, AzNet.Store.Digest())'), 18, 'Bridge synced all 18 realm scrolls posts');
+  assert.equal(bridge.json('select(2, AzNet.Store.GuildDigest())'), 0, 'Guild-scoped items/digests never leaked across BNET');
+
+  // Now Alice adds 2 "market" posts while all 18 "scrolls" posts match Bridge -> D1 excludes scrolls (tag=1) in GCS!
+  alice.exec(`
+    assert(AzNet.PublishPost({ app = "market", board = "trade", title = "Herb", body = "10g" }))
+    assert(AzNet.PublishPost({ app = "market", board = "trade", title = "Ore", body = "20g" }))
+  `);
+  world.tickAll(8, 0.5);
+  alice.exec('AzNet.SyncNow()');
+  world.tickAll(25, 0.5);
+  const d1Summary = bridge.json(`(function()
+    local excl = { [AzNet.Store.AppTag("scrolls")] = true }
+    local g = AzNet.Store.BuildGcsSummary(123, 0, 0, "realm", excl)
+    local bDig, bCnt = AzNet.Store.Digest()
+    local bS, bC = AzNet.Store.BucketsTable()
+    local compactB = assert(AzNet.Wire.Mask(assert(AzNet.Wire.EncodeBeacon({
+      scope = AzNet.ScopeTag(), digest = bDig, count = bCnt, bSum = bS, bCnt = bC, pub = nil, feat = 11, holdKey = true
+    }))))
+    return { gcsN = g.n, totalRealm = bCnt, digMatch = bDig == ${luaStr(alice.exec('return (AzNet.Store.Digest())'))}, compactB = compactB }
+  end)()`);
+  assert.equal(d1Summary.totalRealm, 20, 'Bridge synced the 2 new market posts');
+  assert.equal(d1Summary.digMatch, true);
+  assert.equal(d1Summary.gcsN, 2, 'D1 partition filter builds GCS over only the 2 market items, skipping 18 matching scrolls items');
+
+  // 4. Reader-only peer (pins[Bridge] populated, certs[Bridge] absent) compact pub-less v2 BEACON accepted
+  alice.exec(`AzNet.RealmDB().peers["Bridge Forever"].digest = "0000000000000000"`);
+  alice.vm.fire('BN_CHAT_MSG_ADDON', 'AzNet1', d1Summary.compactB, 'WHISPER', bridge.gameAccountID);
+  assert.equal(alice.json('AzNet.Peers()').find(p => p.name === 'Bridge Forever').inSync, true, 'Compact pub-less v2 BEACON accepted via rdb.pins for passive reader');
+});

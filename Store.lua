@@ -110,15 +110,23 @@ local idx = {
     unattachedVoteCount = {}, -- authorKey -> count of unattached V envelopes
     rej = {},          -- negative cache: item key (id:ts) -> monotonic expiry; survives RebuildIndex
     rejByte = {},      -- item key -> 9th byte of SHA-256(id:ts), for Bloom shard selection
+    rejHk = {},        -- item key -> first 9 bytes of SHA-256(id:ts), for GCS summaries
     rejScope = {},     -- item key -> scope ("realm" | "guild" | "group" | "friends")
     rejCount = 0,
     rejKeys = {},      -- author:kid of certs we refused -> monotonic expiry
     rejKeyCount = 0,
-    hk = {},           -- id -> first 9 bytes of SHA-256(id:ts) of the indexed version (digest words + shard byte)
-    dg = { 0, 0, 0, 0 },-- running "realm" digest words (sums mod 65521)
+    hk = {},           -- id -> first 9 bytes of SHA-256(id:ts) of the indexed version (GCS mix + shard byte)
+    d1 = {},           -- id -> non-linear 32-bit digest word 1 (mod DG_MOD1)
+    d2 = {},           -- id -> non-linear 32-bit digest word 2 (mod DG_MOD2)
+    dg1 = 0,           -- running "realm" non-linear accumulator 1 (mod DG_MOD1)
+    dg2 = 0,           -- running "realm" non-linear accumulator 2 (mod DG_MOD2)
+    v1Dg = { 0, 0, 0, 0 }, -- legacy v1 "realm" linear digest words (sums mod 65521, for v1 interop)
     bSum = { 0, 0, 0, 0, 0, 0, 0, 0 }, -- 8-bucket "realm" checksums mod 65521 (indexed by byte(h,9)%8 + 1)
-    bCnt = { 0, 0, 0, 0, 0, 0, 0, 0 }, -- 8-bucket "realm" item counts
-    gDg = { 0, 0, 0, 0 }, -- running "guild" digest words (sums mod 65521; never sent off GUILD)
+    bCnt = { 0, 0, 0, 0, 0, 0, 0, 0 }, -- 8-bucket "realm" item counts (8-bit mod 256 on wire)
+    gDg1 = 0,          -- running "guild" non-linear accumulator 1 (mod DG_MOD1; never sent off GUILD)
+    gDg2 = 0,          -- running "guild" non-linear accumulator 2 (mod DG_MOD2; never sent off GUILD)
+    v1GDg = { 0, 0, 0, 0 }, -- legacy v1 "guild" linear digest words
+    part = { realm = {}, guild = {} }, -- D1 (scope, app) partition accumulators: scope -> app -> { a1, a2, cnt }
     guildCount = 0,
     friendsCount = 0,
     realmCount = 0,
@@ -197,7 +205,7 @@ S.REJECT_TTL = L.REJECT_TTL or 3600
 S.BLOOM_MAX_PER_SHARD = 180
 S.BLOOM_MAX_BITS = 4
 
-local function cachePut(tbl, countField, maxN, key, ttl, auxTbl, auxTbl2)
+local function cachePut(tbl, countField, maxN, key, ttl, auxTbl, auxTbl2, auxTbl3)
     local mNow = A.MonoTime()
     if not tbl[key] then
         if idx[countField] >= maxN then
@@ -207,6 +215,7 @@ local function cachePut(tbl, countField, maxN, key, ttl, auxTbl, auxTbl2)
                     tbl[k] = nil
                     if auxTbl then auxTbl[k] = nil end
                     if auxTbl2 then auxTbl2[k] = nil end
+                    if auxTbl3 then auxTbl3[k] = nil end
                     idx[countField] = idx[countField] - 1
                 elseif not soonestAt or exp < soonestAt then
                     soonestK, soonestAt = k, exp
@@ -216,6 +225,7 @@ local function cachePut(tbl, countField, maxN, key, ttl, auxTbl, auxTbl2)
                 tbl[soonestK] = nil
                 if auxTbl then auxTbl[soonestK] = nil end
                 if auxTbl2 then auxTbl2[soonestK] = nil end
+                if auxTbl3 then auxTbl3[soonestK] = nil end
                 idx[countField] = idx[countField] - 1
             end
         end
@@ -224,13 +234,14 @@ local function cachePut(tbl, countField, maxN, key, ttl, auxTbl, auxTbl2)
     tbl[key] = mNow + (ttl or S.REJECT_TTL)
 end
 
-local function cacheHas(tbl, countField, key, auxTbl, auxTbl2)
+local function cacheHas(tbl, countField, key, auxTbl, auxTbl2, auxTbl3)
     local exp = tbl[key]
     if not exp then return false end
     if exp <= A.MonoTime() then
         tbl[key] = nil
         if auxTbl then auxTbl[key] = nil end
         if auxTbl2 then auxTbl2[key] = nil end
+        if auxTbl3 then auxTbl3[key] = nil end
         idx[countField] = idx[countField] - 1
         return false
     end
@@ -238,13 +249,17 @@ local function cacheHas(tbl, countField, key, auxTbl, auxTbl2)
 end
 
 local function rejectRemember(key, ttl, scope)
-    cachePut(idx.rej, "rejCount", S.REJECT_CACHE_MAX, key, ttl, idx.rejByte, idx.rejScope)
+    cachePut(idx.rej, "rejCount", S.REJECT_CACHE_MAX, key, ttl, idx.rejByte, idx.rejScope, idx.rejHk)
     idx.rejScope[key] = scope or "realm"
-    if not idx.rejByte[key] then
-        idx.rejByte[key] = string.byte(Crypto.SHA256Raw(key), 9)
+    if not idx.rejHk[key] then
+        local h9 = sub(Crypto.SHA256Raw(key), 1, 9)
+        idx.rejHk[key] = h9
+        idx.rejByte[key] = string.byte(h9, 9)
+    elseif not idx.rejByte[key] then
+        idx.rejByte[key] = string.byte(idx.rejHk[key], 9)
     end
 end
-local function rejectHas(key) return cacheHas(idx.rej, "rejCount", key, idx.rejByte, idx.rejScope) end
+local function rejectHas(key) return cacheHas(idx.rej, "rejCount", key, idx.rejByte, idx.rejScope, idx.rejHk) end
 
 -- Is this envelope version in the negative cache (refused earlier, do not ask for it or offer it again)?
 function S.IsRejected(id, ts)
@@ -255,9 +270,141 @@ function S.RejectedCount()
     return idx.rejCount
 end
 
--- Incremental, order-independent digest over stored envelopes (see the file header). The four words of an item
--- are bytes 1-8 of SHA-256(id:ts); adding an item adds them mod 65521, removing it subtracts them.
+-------------------------------------------------------------------------------
+--  32-bit Integer-Safe Mixing, GCS Mapping & Non-Linear Keyed Store Digest
+--  All intermediates stay strictly < 5.5e11 (<< 2^53) in IEEE-754 doubles and
+--  run identically with or without WoW's C `bit` library.
+-------------------------------------------------------------------------------
+local TWO32 = 4294967296
 local DIGEST_MOD = 65521
+local DG_MOD1 = 4294967291 -- largest prime < 2^32
+local DG_MOD2 = 4294967279 -- second-largest prime < 2^32
+local DG_K1, DG_K2 = 2654435761, 2246822519
+local DG_K3, DG_K4 = 3266489917, 668265263
+local DG_S1, DG_S2 = 374761393, 3550635116
+local DG_S3, DG_S4 = 4251993797, 3042594569
+
+local POW2_32 = {}
+for i = 0, 32 do POW2_32[i] = 2 ^ i end
+
+local bxor32, rshift32
+if type(bit) == "table" and type(bit.bxor) == "function" and type(bit.rshift) == "function" then
+    local b_bxor, b_rshift = bit.bxor, bit.rshift
+    bxor32 = function(a, b) return b_bxor(a, b) % TWO32 end
+    rshift32 = function(x, n) return b_rshift(x, n) % TWO32 end
+else
+    local XOR8 = {}
+    for a = 0, 255 do
+        local row = {}
+        for b = 0, 255 do
+            local x, bitv, aa, bb = 0, 1, a, b
+            while aa > 0 or bb > 0 do
+                local ra, rb = aa % 2, bb % 2
+                if ra ~= rb then x = x + bitv end
+                aa = (aa - ra) / 2
+                bb = (bb - rb) / 2
+                bitv = bitv * 2
+            end
+            row[b] = x
+        end
+        XOR8[a] = row
+    end
+    bxor32 = function(a, b)
+        a, b = a % TWO32, b % TWO32
+        local a0, b0 = a % 256, b % 256
+        a, b = (a - a0) / 256, (b - b0) / 256
+        local a1, b1 = a % 256, b % 256
+        a, b = (a - a1) / 256, (b - b1) / 256
+        local a2, b2 = a % 256, b % 256
+        local a3, b3 = (a - a2) / 256, (b - b2) / 256
+        return XOR8[a0][b0]
+            + XOR8[a1][b1] * 256
+            + XOR8[a2][b2] * 65536
+            + XOR8[a3][b3] * 16777216
+    end
+    rshift32 = function(x, n)
+        return floor((x % TWO32) / POW2_32[n])
+    end
+end
+
+local function mul32(a, b)
+    a, b = a % TWO32, b % TWO32
+    local ah = floor(a / 65536)
+    local al = a - ah * 65536
+    return (((ah * b) % 65536) * 65536 + al * b) % TWO32
+end
+
+local function saltKeys(salt)
+    local s = (floor(tonumber(salt) or 0)) % TWO32
+    local k1 = mul32(bxor32(s, 0x9E3779B9), 2654435761)
+    local k2 = mul32(bxor32(s, 0x85EBCA6B), 2246822519)
+    return k1, k2
+end
+
+-- Keyed 32-bit bijective avalanche mixer over 9-byte string slices.
+local function mixHk(hk, k1, k2)
+    local a1, a2, a3, a4, b1, b2, b3, b4, b9 = string.byte(hk, 1, 9)
+    local w1 = ((a1 or 0) * 16777216 + (a2 or 0) * 65536 + (a3 or 0) * 256 + (a4 or 0)) % TWO32
+    local w2 = ((b1 or 0) * 16777216 + (b2 or 0) * 65536 + (b3 or 0) * 256 + (b4 or 0)) % TWO32
+    local x = bxor32(mul32(bxor32(w1, k1), 0x85EBCA6B), mul32(bxor32(w2, k2), 0xC2B2AE35))
+    x = bxor32(x, (b9 or 0) * 16777619)
+    x = mul32(bxor32(x, rshift32(x, 16)), 0x7FEB352D)
+    x = mul32(bxor32(x, rshift32(x, 15)), 0x846CA68B)
+    return bxor32(x, rshift32(x, 16))
+end
+
+-- Exact floor((x * F) / 2^32) for 0 <= x < 2^32 and 1 <= F <= 2^26 without 2^53 overflow.
+local function gcsMapVal(x, F)
+    local xh = floor(x / 65536)
+    local xl = x - xh * 65536
+    local prodL = xl * F
+    local carry = floor(prodL / 65536)
+    return floor((xh * F + carry) / 65536)
+end
+
+S.BxOr32 = bxor32
+S.RShift32 = rshift32
+S.Mul32 = mul32
+S.SaltKeys = saltKeys
+S.Mix = mixHk
+S.GcsMapVal = gcsMapVal
+
+local function mixWords32(a, b, c, seed)
+    local x = bxor32(mul32(bxor32(a % TWO32, seed), 0x85EBCA6B), mul32(bxor32(b % TWO32, 0x9E3779B9), 0xC2B2AE35))
+    x = bxor32(x, mul32((c % TWO32) + 1, 0x27D4EB2F))
+    x = mul32(bxor32(x, rshift32(x, 16)), 0x7FEB352D)
+    x = mul32(bxor32(x, rshift32(x, 15)), 0x846CA68B)
+    return bxor32(x, rshift32(x, 16))
+end
+
+local function finalizeDigest(a1, a2, count)
+    count = max(0, floor(count or 0))
+    a1, a2 = a1 % DG_MOD1, a2 % DG_MOD2
+    if count == 0 and a1 == 0 and a2 == 0 then
+        return "0000000000000000"
+    end
+    local hi = mixWords32(a1, a2, count, 0x517CC1B7)
+    local lo = mixWords32(a2, a1, mul32(count, 2246822519), 0xEC99BF05)
+    if hi == 0 and lo == 0 then lo = 1 end
+    return string.format("%08x%08x", hi, lo)
+end
+
+local function finalizePart16(a1, a2, count)
+    count = max(0, floor(count or 0))
+    if count == 0 then return 0 end
+    local m = mixWords32(a1 % DG_MOD1, a2 % DG_MOD2, count, 0x6A09E667)
+    local fp = bxor32(m, rshift32(m, 16)) % 65536
+    return fp == 0 and 1 or fp
+end
+
+local function itemDigestWords(hFull)
+    local h9 = sub(hFull, 1, 9)
+    local hB = sub(hFull, 10, 18)
+    local hC = sub(hFull, 19, 27)
+    local u1 = bxor32(mixHk(h9, DG_K1, DG_K2), mixHk(hC, DG_S1, DG_S2))
+    local u2 = bxor32(mixHk(hB, DG_K3, DG_K4), mixHk(hC, DG_S3, DG_S4))
+    return u1 % DG_MOD1, u2 % DG_MOD2
+end
 
 local function digestWords(h)
     local b1, b2, b3, b4, b5, b6, b7, b8 = string.byte(h, 1, 8)
@@ -268,28 +415,84 @@ local function bucketWord(w1, w2, w3, w4)
     return (w1 + w2 * 3 + w3 * 7 + w4 * 11) % DIGEST_MOD
 end
 
+local function partAdd(sc, app, u1, u2)
+    if (sc ~= "realm" and sc ~= "guild") or not app or not u1 or not u2 then return end
+    local sm = idx.part[sc]
+    if not sm then sm = {}; idx.part[sc] = sm end
+    local p = sm[app]
+    if not p then
+        sm[app] = { a1 = u1 % DG_MOD1, a2 = u2 % DG_MOD2, cnt = 1 }
+    else
+        p.a1 = (p.a1 + u1) % DG_MOD1
+        p.a2 = (p.a2 + u2) % DG_MOD2
+        p.cnt = p.cnt + 1
+    end
+end
+
+local function partRemove(sc, app, u1, u2)
+    if (sc ~= "realm" and sc ~= "guild") or not app or not u1 or not u2 then return end
+    local sm = idx.part[sc]
+    local p = sm and sm[app]
+    if not p then return end
+    if p.cnt <= 1 then
+        sm[app] = nil
+    else
+        p.a1 = (p.a1 - u1) % DG_MOD1
+        p.a2 = (p.a2 - u2) % DG_MOD2
+        p.cnt = p.cnt - 1
+    end
+end
+
+-- Pure helper for collision-resistance testing against raw itemKey sets (e.g. Wagner zero_set16).
+function S.DigestKeySet(keys)
+    if type(keys) ~= "table" then return "0000000000000000", "0000000000000000" end
+    local a1, a2, n = 0, 0, 0
+    local v1, v2, v3, v4 = 0, 0, 0, 0
+    for i = 1, #keys do
+        local k = keys[i]
+        if type(k) == "string" then
+            local hFull = Crypto.SHA256Raw(k)
+            local u1, u2 = itemDigestWords(hFull)
+            a1 = (a1 + u1) % DG_MOD1
+            a2 = (a2 + u2) % DG_MOD2
+            local w1, w2, w3, w4 = digestWords(hFull)
+            v1, v2, v3, v4 = (v1 + w1) % DIGEST_MOD, (v2 + w2) % DIGEST_MOD, (v3 + w3) % DIGEST_MOD, (v4 + w4) % DIGEST_MOD
+            n = n + 1
+        end
+    end
+    return finalizeDigest(a1, a2, n), string.format("%04x%04x%04x%04x", v1, v2, v3, v4)
+end
+
 local envScope
 
 local function digestAdd(e)
-    local h = sub(Crypto.SHA256Raw(itemKey(e.id, e.ts)), 1, 9)
+    local hFull = Crypto.SHA256Raw(itemKey(e.id, e.ts))
+    local h = sub(hFull, 1, 9)
+    local u1, u2 = itemDigestWords(hFull)
     idx.hk[e.id] = h
+    idx.d1[e.id] = u1
+    idx.d2[e.id] = u2
     idx.envCount = idx.envCount + 1
     local sc = envScope(e)
     if sc == "realm" then
+        idx.dg1 = (idx.dg1 + u1) % DG_MOD1
+        idx.dg2 = (idx.dg2 + u2) % DG_MOD2
         local w1, w2, w3, w4 = digestWords(h)
-        local dg = idx.dg
-        dg[1] = (dg[1] + w1) % DIGEST_MOD
-        dg[2] = (dg[2] + w2) % DIGEST_MOD
-        dg[3] = (dg[3] + w3) % DIGEST_MOD
-        dg[4] = (dg[4] + w4) % DIGEST_MOD
+        local vdg = idx.v1Dg
+        vdg[1] = (vdg[1] + w1) % DIGEST_MOD
+        vdg[2] = (vdg[2] + w2) % DIGEST_MOD
+        vdg[3] = (vdg[3] + w3) % DIGEST_MOD
+        vdg[4] = (vdg[4] + w4) % DIGEST_MOD
         local b = (string.byte(h, 9) % 8) + 1
         idx.bSum[b] = (idx.bSum[b] + bucketWord(w1, w2, w3, w4)) % DIGEST_MOD
         idx.bCnt[b] = idx.bCnt[b] + 1
         idx.realmCount = idx.realmCount + 1
         if (e.ts or 0) > idx.maxTs then idx.maxTs = e.ts end
     elseif sc == "guild" then
+        idx.gDg1 = (idx.gDg1 + u1) % DG_MOD1
+        idx.gDg2 = (idx.gDg2 + u2) % DG_MOD2
         local w1, w2, w3, w4 = digestWords(h)
-        local gDg = idx.gDg
+        local gDg = idx.v1GDg
         gDg[1] = (gDg[1] + w1) % DIGEST_MOD
         gDg[2] = (gDg[2] + w2) % DIGEST_MOD
         gDg[3] = (gDg[3] + w3) % DIGEST_MOD
@@ -303,23 +506,30 @@ end
 local function digestRemove(e)
     local h = idx.hk[e.id]
     if not h then return end
+    local u1, u2 = idx.d1[e.id] or 0, idx.d2[e.id] or 0
     idx.hk[e.id] = nil
+    idx.d1[e.id] = nil
+    idx.d2[e.id] = nil
     idx.envCount = max(0, idx.envCount - 1)
     local sc = envScope(e)
     if sc == "realm" then
+        idx.dg1 = (idx.dg1 - u1) % DG_MOD1
+        idx.dg2 = (idx.dg2 - u2) % DG_MOD2
         local w1, w2, w3, w4 = digestWords(h)
-        local dg = idx.dg
-        dg[1] = (dg[1] - w1) % DIGEST_MOD
-        dg[2] = (dg[2] - w2) % DIGEST_MOD
-        dg[3] = (dg[3] - w3) % DIGEST_MOD
-        dg[4] = (dg[4] - w4) % DIGEST_MOD
+        local vdg = idx.v1Dg
+        vdg[1] = (vdg[1] - w1) % DIGEST_MOD
+        vdg[2] = (vdg[2] - w2) % DIGEST_MOD
+        vdg[3] = (vdg[3] - w3) % DIGEST_MOD
+        vdg[4] = (vdg[4] - w4) % DIGEST_MOD
         local b = (string.byte(h, 9) % 8) + 1
         idx.bSum[b] = (idx.bSum[b] - bucketWord(w1, w2, w3, w4)) % DIGEST_MOD
         idx.bCnt[b] = max(0, idx.bCnt[b] - 1)
         idx.realmCount = max(0, idx.realmCount - 1)
     elseif sc == "guild" then
+        idx.gDg1 = (idx.gDg1 - u1) % DG_MOD1
+        idx.gDg2 = (idx.gDg2 - u2) % DG_MOD2
         local w1, w2, w3, w4 = digestWords(h)
-        local gDg = idx.gDg
+        local gDg = idx.v1GDg
         gDg[1] = (gDg[1] - w1) % DIGEST_MOD
         gDg[2] = (gDg[2] - w2) % DIGEST_MOD
         gDg[3] = (gDg[3] - w3) % DIGEST_MOD
@@ -838,12 +1048,16 @@ local function rebindIndexedApp(e, newApp)
     if e.data then e.data.app = newApp end
     local cur = idx.indexedApp[e.id]
     if idx.byId[e.id] == e and cur ~= newApp then
+        local sc = envScope(e)
+        local u1, u2 = idx.d1[e.id], idx.d2[e.id]
         if cur then
             local oc = (idx.appEnvCount[cur] or 0) - 1
             idx.appEnvCount[cur] = oc > 0 and oc or nil
+            partRemove(sc, cur, u1, u2)
         end
         idx.appEnvCount[newApp] = (idx.appEnvCount[newApp] or 0) + 1
         idx.indexedApp[e.id] = newApp
+        partAdd(sc, newApp, u1, u2)
     end
 end
 
@@ -896,6 +1110,7 @@ local function indexAdd(e)
     local curApp = envApp(e)
     idx.indexedApp[e.id] = curApp
     idx.appEnvCount[curApp] = (idx.appEnvCount[curApp] or 0) + 1
+    partAdd(envScope(e), curApp, idx.d1[e.id], idx.d2[e.id])
     local ak = e.author .. ":" .. e.kid
     if e.kind == "P" or e.kind == "R" then
         idx.authorCount[ak] = (idx.authorCount[ak] or 0) + 1
@@ -963,11 +1178,13 @@ end
 local function indexRemove(e)
     if idx.byId[e.id] ~= e then return end
     idx.byId[e.id] = nil
-    digestRemove(e)
     local prevApp = idx.indexedApp[e.id] or envApp(e)
+    local u1, u2 = idx.d1[e.id], idx.d2[e.id]
+    digestRemove(e)
     if prevApp then
         local ac = (idx.appEnvCount[prevApp] or 0) - 1
         idx.appEnvCount[prevApp] = ac > 0 and ac or nil
+        partRemove(envScope(e), prevApp, u1, u2)
     end
     idx.indexedApp[e.id] = nil
     local ak = e.author .. ":" .. e.kid
@@ -1016,8 +1233,10 @@ function S.RebuildIndex()
     idx.byId, idx.postsByApp, idx.repliesByRoot, idx.votesByTarget, idx.tombstones = {}, {}, {}, {}, {}
     idx.authorCount, idx.authorAppCount, idx.deleteCount, idx.unattachedSet, idx.unattachedVoteCount = {}, {}, {}, {}, {}
     idx.appEnvCount, idx.indexedApp, idx.targetApp, idx.targetAppRing, idx.targetAppPos = {}, {}, {}, {}, 0
-    idx.hk, idx.dg, idx.envCount, idx.realmCount, idx.maxTs = {}, { 0, 0, 0, 0 }, 0, 0, 0
-    idx.gDg, idx.guildCount, idx.friendsCount = { 0, 0, 0, 0 }, 0, 0
+    idx.hk, idx.d1, idx.d2, idx.envCount, idx.realmCount, idx.maxTs = {}, {}, {}, 0, 0, 0
+    idx.dg1, idx.dg2, idx.v1Dg = 0, 0, { 0, 0, 0, 0 }
+    idx.gDg1, idx.gDg2, idx.v1GDg, idx.guildCount, idx.friendsCount = 0, 0, { 0, 0, 0, 0 }, 0, 0
+    idx.part = { realm = {}, guild = {} }
     idx.bSum = { 0, 0, 0, 0, 0, 0, 0, 0 }
     idx.bCnt = { 0, 0, 0, 0, 0, 0, 0, 0 }
     local rdb = A.RealmDB()
@@ -1094,7 +1313,12 @@ end
 
 function S.Digest()
     ensureIndex()
-    local dg = idx.dg
+    return finalizeDigest(idx.dg1, idx.dg2, idx.realmCount), idx.realmCount, idx.maxTs
+end
+
+function S.V1Digest()
+    ensureIndex()
+    local dg = idx.v1Dg
     return string.format("%04x%04x%04x%04x", dg[1], dg[2], dg[3], dg[4]), idx.realmCount, idx.maxTs
 end
 
@@ -1105,8 +1329,90 @@ end
 
 function S.GuildDigest()
     ensureIndex()
-    local gDg = idx.gDg
+    if not isCurrentlyInGuild() then return "0000000000000000", 0 end
+    return finalizeDigest(idx.gDg1, idx.gDg2, idx.guildCount), idx.guildCount
+end
+
+function S.V1GuildDigest()
+    ensureIndex()
+    if not isCurrentlyInGuild() then return "0000000000000000", 0 end
+    local gDg = idx.v1GDg
     return string.format("%04x%04x%04x%04x", gDg[1], gDg[2], gDg[3], gDg[4]), idx.guildCount
+end
+
+local STATIC_APP_TAG = {
+    __unscoped__ = 0,
+    scrolls = 1,
+    lfg = 2,
+    market = 3,
+    guildcal = 4,
+    presence = 5,
+}
+local appTagCache = {}
+
+function S.AppTag(app)
+    if type(app) ~= "string" or app == "" or app == "__unscoped__" then return 0 end
+    local st = STATIC_APP_TAG[app]
+    if st ~= nil then return st end
+    local c = appTagCache[app]
+    if c then return c end
+    local t = 6 + (string.byte(Crypto.SHA256Raw("AzNet-AppTag:" .. app), 1) % 250)
+    appTagCache[app] = t
+    return t
+end
+
+-- D1 (scope, app) partition digests. Only "realm" and (when in guild) "guild" scopes are exposed;
+-- "group" and "friends" never produce partition digests.
+function S.PartitionDigests(scope)
+    ensureIndex()
+    scope = scope or "realm"
+    if scope ~= "realm" and (scope ~= "guild" or not isCurrentlyInGuild()) then
+        return { list = {}, byTag = {}, byApp = {}, restFp = 0 }
+    end
+    local sm = idx.part[scope] or {}
+    local byApp, byTagAcc = {}, {}
+    for app, p in pairs(sm) do
+        if p and p.cnt and p.cnt > 0 then
+            local tag = S.AppTag(app)
+            local fp = finalizePart16(p.a1, p.a2, p.cnt)
+            byApp[app] = { app = app, tag = tag, fp = fp, count = p.cnt }
+            local ta = byTagAcc[tag]
+            if not ta then
+                byTagAcc[tag] = { tag = tag, a1 = p.a1, a2 = p.a2, cnt = p.cnt, apps = { app } }
+            else
+                ta.a1 = (ta.a1 + p.a1) % DG_MOD1
+                ta.a2 = (ta.a2 + p.a2) % DG_MOD2
+                ta.cnt = ta.cnt + p.cnt
+                ta.apps[#ta.apps + 1] = app
+            end
+        end
+    end
+    local tags, byTag = {}, {}
+    for tag, ta in pairs(byTagAcc) do
+        sort(ta.apps)
+        local fp = finalizePart16(ta.a1, ta.a2, ta.cnt)
+        local entry = { tag = tag, fp = fp, count = ta.cnt, apps = ta.apps, a1 = ta.a1, a2 = ta.a2 }
+        byTag[tag] = entry
+        tags[#tags + 1] = entry
+    end
+    sort(tags, function(a, b)
+        if a.count ~= b.count then return a.count > b.count end
+        return a.tag < b.tag
+    end)
+    local list = {}
+    local r1, r2, rCnt = 0, 0, 0
+    for i = 1, #tags do
+        if i <= 8 then
+            list[i] = tags[i]
+        else
+            r1 = (r1 + tags[i].a1) % DG_MOD1
+            r2 = (r2 + tags[i].a2) % DG_MOD2
+            rCnt = rCnt + tags[i].count
+        end
+    end
+    sort(list, function(a, b) return a.tag < b.tag end)
+    local restFp = rCnt > 0 and finalizePart16(r1, r2, rCnt) or 0
+    return { list = list, byTag = byTag, byApp = byApp, restFp = restFp }
 end
 
 -------------------------------------------------------------------------------
@@ -2728,26 +3034,26 @@ function S.MissingForBloom(bf, maxItems, shardIdx, shardBits, interestApps)
         if #v2 > 1 then sort(v2, byNewest) end
         fillStratifiedBatch(out, maxItems - #out, p2, d2, r2, v2)
     end
-    local c1, c2, c3, c4 = idx.dg[1], idx.dg[2], idx.dg[3], idx.dg[4]
+    local c1, c2 = idx.dg1, idx.dg2
+    local vc1, vc2, vc3, vc4 = idx.v1Dg[1], idx.v1Dg[2], idx.v1Dg[3], idx.v1Dg[4]
     local missBwSum = 0
     for i = 1, #cands do
-        local h = idx.hk[cands[i].id]
+        local cid = cands[i].id
+        c1 = (c1 - (idx.d1[cid] or 0)) % DG_MOD1
+        c2 = (c2 - (idx.d2[cid] or 0)) % DG_MOD2
+        local h = idx.hk[cid]
         if h then
             local w1, w2, w3, w4 = digestWords(h)
-            c1, c2, c3, c4 = (c1 - w1) % DIGEST_MOD, (c2 - w2) % DIGEST_MOD, (c3 - w3) % DIGEST_MOD, (c4 - w4) % DIGEST_MOD
+            vc1, vc2, vc3, vc4 = (vc1 - w1) % DIGEST_MOD, (vc2 - w2) % DIGEST_MOD, (vc3 - w3) % DIGEST_MOD, (vc4 - w4) % DIGEST_MOD
             missBwSum = (missBwSum + bucketWord(w1, w2, w3, w4)) % DIGEST_MOD
         end
     end
-    local shardSum, shardCnt = 0, 0
-    for b = 1, 8 do
-        if mod == 1 or ((b - 1) % mod == shardIdx) then
-            shardSum = (shardSum + idx.bSum[b]) % DIGEST_MOD
-            shardCnt = shardCnt + idx.bCnt[b]
-        end
-    end
+    local shardSum, shardCnt = S.ShardDigest(shardIdx, shardBits)
     local remShardSum = (shardSum - missBwSum) % DIGEST_MOD
     local remShardCnt = (shardCnt - #cands) % 256
-    return out, peerHasKey, #cands, string.format("%04x%04x%04x%04x", c1, c2, c3, c4), remShardSum, remShardCnt
+    local commonDig = finalizeDigest(c1, c2, max(0, idx.realmCount - #cands))
+    local commonV1Dig = string.format("%04x%04x%04x%04x", vc1, vc2, vc3, vc4)
+    return out, peerHasKey, #cands, commonDig, remShardSum, remShardCnt, commonV1Dig
 end
 
 function S.ShardDigest(shardIdx, shardBits)
@@ -2916,17 +3222,23 @@ function S.MissingGuildForBloom(bf, maxItems, shardIdx, shardBits, interestApps)
         if ta ~= tb then return ta > tb end
         return a.id < b.id
     end)
-    local c1, c2, c3, c4 = idx.gDg[1], idx.gDg[2], idx.gDg[3], idx.gDg[4]
+    local c1, c2 = idx.gDg1, idx.gDg2
+    local vc1, vc2, vc3, vc4 = idx.v1GDg[1], idx.v1GDg[2], idx.v1GDg[3], idx.v1GDg[4]
     for i = 1, #cands do
-        local h = idx.hk[cands[i].id]
+        local cid = cands[i].id
+        c1 = (c1 - (idx.d1[cid] or 0)) % DG_MOD1
+        c2 = (c2 - (idx.d2[cid] or 0)) % DG_MOD2
+        local h = idx.hk[cid]
         if h then
             local w1, w2, w3, w4 = digestWords(h)
-            c1, c2, c3, c4 = (c1 - w1) % DIGEST_MOD, (c2 - w2) % DIGEST_MOD, (c3 - w3) % DIGEST_MOD, (c4 - w4) % DIGEST_MOD
+            vc1, vc2, vc3, vc4 = (vc1 - w1) % DIGEST_MOD, (vc2 - w2) % DIGEST_MOD, (vc3 - w3) % DIGEST_MOD, (vc4 - w4) % DIGEST_MOD
         end
     end
     local out = {}
     for i = 1, min(#cands, maxItems) do out[i] = cands[i] end
-    return out, #cands, string.format("%04x%04x%04x%04x", c1, c2, c3, c4)
+    local commonDig = finalizeDigest(c1, c2, max(0, idx.guildCount - #cands))
+    local commonV1Dig = string.format("%04x%04x%04x%04x", vc1, vc2, vc3, vc4)
+    return out, #cands, commonDig, commonV1Dig
 end
 
 function S.OwnFriendsEnvelopes(maxItems)
@@ -2965,6 +3277,16 @@ end
 -------------------------------------------------------------------------------
 --  8-Bucket (sum16, count8) Beacon Vector & 0-RTT Exact Small-Delta Decode
 -------------------------------------------------------------------------------
+function S.BucketsTable()
+    ensureIndex()
+    local sums, cnts = {}, {}
+    for b = 1, 8 do
+        sums[b] = idx.bSum[b]
+        cnts[b] = idx.bCnt[b] % 256
+    end
+    return sums, cnts
+end
+
 function S.EncodeBuckets()
     ensureIndex()
     local t, o = {}, 1
@@ -3040,7 +3362,7 @@ end
 --     64-bit `peerDigest`.
 --   * Symmetric live delta (1 <= peerExtra <= 6): peels single-item (+1) cells where `bw == ds` is strictly unique in
 --     that bucket and signals `peerHasExtra = true` so the caller piggybacks a compact `B` pull instead of an `S` summary.
-function S.ExactMissingForBuckets(peerB, peerDigest)
+function S.ExactMissingForBuckets(peerB, peerDigest, allowV1Digest)
     if type(peerB) ~= "table" or not peerB.sums or not peerB.cnts or type(peerDigest) ~= "string" then return nil, false end
     ensureIndex()
     local need, delta, total, peerExtra = {}, {}, 0, 0
@@ -3113,15 +3435,24 @@ function S.ExactMissingForBuckets(peerB, peerDigest)
         end
     end
     if peerExtra == 0 then
-        local c1, c2, c3, c4 = idx.dg[1], idx.dg[2], idx.dg[3], idx.dg[4]
+        local c1, c2 = idx.dg1, idx.dg2
+        local vc1, vc2, vc3, vc4 = idx.v1Dg[1], idx.v1Dg[2], idx.v1Dg[3], idx.v1Dg[4]
         for i = 1, #picked do
             local it = picked[i]
-            c1 = (c1 - it.w1) % DIGEST_MOD
-            c2 = (c2 - it.w2) % DIGEST_MOD
-            c3 = (c3 - it.w3) % DIGEST_MOD
-            c4 = (c4 - it.w4) % DIGEST_MOD
+            local pid = it.e.id
+            c1 = (c1 - (idx.d1[pid] or 0)) % DG_MOD1
+            c2 = (c2 - (idx.d2[pid] or 0)) % DG_MOD2
+            vc1 = (vc1 - it.w1) % DIGEST_MOD
+            vc2 = (vc2 - it.w2) % DIGEST_MOD
+            vc3 = (vc3 - it.w3) % DIGEST_MOD
+            vc4 = (vc4 - it.w4) % DIGEST_MOD
         end
-        if string.format("%04x%04x%04x%04x", c1, c2, c3, c4) ~= peerDigest then return nil, false end
+        local candDig = finalizeDigest(c1, c2, max(0, idx.realmCount - #picked))
+        if candDig ~= peerDigest then
+            if not allowV1Digest or string.format("%04x%04x%04x%04x", vc1, vc2, vc3, vc4) ~= peerDigest then
+                return nil, false
+            end
+        end
     end
     local out = {}
     for i = 1, #picked do out[i] = picked[i].e end
@@ -3134,4 +3465,468 @@ function S.ExactMissingForBuckets(peerB, peerDigest)
         return a.id < b.id
     end)
     return out, (peerExtra > 0)
+end
+
+-------------------------------------------------------------------------------
+--  Golomb-Coded Set (GCS) Control Plane (P=6..15, n<=255, 2^53-safe Mix)
+--  & 4-Byte Envelope Prefix Lookup for Binary PULL
+-------------------------------------------------------------------------------
+S.GCS_MIN_P = 6
+S.GCS_MAX_P = 15
+S.GCS_MAX_N = 255
+S.GCS_UNARY_CAP = 4096
+
+function S.ChooseGcsP(n)
+    n = max(0, floor(tonumber(n) or 0))
+    if n <= 0 then return S.GCS_MIN_P end
+    local fp = (1 - math.exp(-3 * n / 1024)) ^ 3
+    local pTarget = S.GCS_MAX_P
+    if fp > 0 then
+        pTarget = math.ceil(-math.log(fp) / math.log(2))
+    end
+    local pBudget = floor(1680 / max(1, n)) - 2
+    return max(S.GCS_MIN_P, min(S.GCS_MAX_P, min(pTarget, pBudget)))
+end
+
+function S.GcsBuild(hks, P, salt)
+    if type(hks) ~= "table" then return nil, "args" end
+    local n = #hks
+    if n < 0 or n > S.GCS_MAX_N then return nil, "n" end
+    P = floor(tonumber(P) or S.ChooseGcsP(n))
+    if P < S.GCS_MIN_P or P > S.GCS_MAX_P then return nil, "P" end
+    if n == 0 then return "", 0, P end
+
+    local M = POW2_32[P]
+    local F = n * M
+    local k1, k2 = saltKeys(salt)
+    local vals = {}
+    for i = 1, n do
+        vals[i] = gcsMapVal(mixHk(hks[i], k1, k2), F)
+    end
+    sort(vals)
+
+    local bytes, nb, cur, used, unary = {}, 0, 0, 0, 0
+    local charFn = string.char
+    local function putBits(v, width)
+        while width > 0 do
+            local room = 8 - used
+            if width >= room then
+                local shift = width - room
+                local div = POW2_32[shift]
+                local top = floor(v / div)
+                v = v - top * div
+                nb = nb + 1
+                bytes[nb] = charFn(cur * POW2_32[room] + top)
+                cur, used, width = 0, 0, shift
+            else
+                cur = cur * POW2_32[width] + v
+                used, width = used + width, 0
+            end
+        end
+    end
+
+    local prev = 0
+    for i = 1, n do
+        local d = vals[i] - prev
+        prev = vals[i]
+        local q = floor(d / M)
+        local rem = d - q * M
+        unary = unary + q
+        if unary > S.GCS_UNARY_CAP then return nil, "unary" end
+        while q >= 16 do
+            putBits(65535, 16)
+            q = q - 16
+        end
+        if q > 0 then putBits(POW2_32[q] - 1, q) end
+        putBits(0, 1)
+        putBits(rem, P)
+    end
+    if used > 0 then
+        nb = nb + 1
+        bytes[nb] = charFn(cur * POW2_32[8 - used])
+    end
+    return concat(bytes), n, P
+end
+
+function S.GcsDecode(bitsStr, n, P, salt)
+    if type(bitsStr) ~= "string" then return nil, "args" end
+    n = floor(tonumber(n) or -1)
+    P = floor(tonumber(P) or -1)
+    if n < 0 or n > S.GCS_MAX_N then return nil, "n" end
+    if P < S.GCS_MIN_P or P > S.GCS_MAX_P then return nil, "P" end
+    if n == 0 then
+        return { n = 0, P = P, F = 0, k1 = 0, k2 = 0, set = {}, vals = {} }
+    end
+
+    local M = POW2_32[P]
+    local F = n * M
+    local k1, k2 = saltKeys(salt)
+    local len = #bitsStr
+    local pos, bpos, curByte = 1, 8, 0
+    local byteFn = string.byte
+
+    local function getBits(width)
+        local v = 0
+        while width > 0 do
+            if bpos >= 8 then
+                if pos > len then return nil end
+                curByte = byteFn(bitsStr, pos)
+                pos = pos + 1
+                bpos = 0
+            end
+            local avail = 8 - bpos
+            local take = width < avail and width or avail
+            local shift = avail - take
+            local top = floor(curByte / POW2_32[shift]) % POW2_32[take]
+            v = v * POW2_32[take] + top
+            bpos = bpos + take
+            width = width - take
+        end
+        return v
+    end
+
+    local set, vals = {}, {}
+    local prev, unary = 0, 0
+    for i = 1, n do
+        local q = 0
+        while true do
+            local b = getBits(1)
+            if b == nil then return nil, "eof" end
+            if b == 0 then break end
+            q = q + 1
+            unary = unary + 1
+            if unary > S.GCS_UNARY_CAP then return nil, "unary" end
+        end
+        local rem = getBits(P)
+        if rem == nil then return nil, "eof" end
+        local v = prev + q * M + rem
+        if v >= F then return nil, "range" end
+        prev = v
+        vals[i] = v
+        set[v] = true
+    end
+    return { n = n, P = P, F = F, k1 = k1, k2 = k2, set = set, vals = vals }
+end
+
+function S.GcsHas(gcs, hk)
+    if not gcs or gcs.n == 0 or type(hk) ~= "string" then return false end
+    local v = gcsMapVal(mixHk(hk, gcs.k1, gcs.k2), gcs.F)
+    return gcs.set[v] == true
+end
+
+function S.BuildGcsSummary(salt, shardIdx, shardBits, scope, excludeTags)
+    ensureIndex()
+    scope = scope == "guild" and "guild" or "realm"
+    shardBits = max(0, min(S.BLOOM_MAX_BITS, floor(tonumber(shardBits) or 0)))
+    local mod = 2 ^ shardBits
+    shardIdx = (floor(tonumber(shardIdx) or 0)) % mod
+    salt = (floor(tonumber(salt) or 0)) % 65536
+    local rdb = A.RealmDB()
+    local hks = {}
+
+    if scope == "guild" then
+        if isCurrentlyInGuild() then
+            for id, e in pairs(rdb.envs) do
+                if envScope(e) == "guild" and S.IsCurrentGuildEnv(e) and (mod == 1 or (envShardByte(id, e) % mod == shardIdx)) then
+                    local skip = false
+                    if excludeTags then
+                        local tag = S.AppTag(envApp(e, rdb))
+                        if tag > 0 and excludeTags[tag] then skip = true end
+                    end
+                    if not skip then
+                        local h = idx.hk[id]
+                        if not h then
+                            h = sub(Crypto.SHA256Raw(itemKey(id, e.ts)), 1, 9)
+                            idx.hk[id] = h
+                        end
+                        if #hks < S.GCS_MAX_N then hks[#hks + 1] = h end
+                    end
+                end
+            end
+        end
+    else
+        for id, e in pairs(rdb.envs) do
+            if envScope(e) == "realm" and (mod == 1 or (envShardByte(id, e) % mod == shardIdx)) then
+                local skip = false
+                if excludeTags then
+                    local tag = S.AppTag(envApp(e, rdb))
+                    if tag > 0 and excludeTags[tag] then skip = true end
+                end
+                if not skip then
+                    local h = idx.hk[id]
+                    if not h then
+                        h = sub(Crypto.SHA256Raw(itemKey(id, e.ts)), 1, 9)
+                        idx.hk[id] = h
+                    end
+                    if #hks < S.GCS_MAX_N then hks[#hks + 1] = h end
+                end
+            end
+        end
+    end
+
+    local mNow = A.MonoTime()
+    for key, exp in pairs(idx.rej) do
+        if #hks >= 220 then break end
+        local rsc = idx.rejScope[key] or "realm"
+        if exp > mNow and rsc == scope then
+            local rh = idx.rejHk[key]
+            if not rh then
+                rh = sub(Crypto.SHA256Raw(key), 1, 9)
+                idx.rejHk[key] = rh
+                idx.rejByte[key] = string.byte(rh, 9)
+            end
+            if mod == 1 or (string.byte(rh, 9) % mod == shardIdx) then
+                hks[#hks + 1] = rh
+            end
+        end
+    end
+
+    local P = S.ChooseGcsP(#hks)
+    local bits, n, outP = S.GcsBuild(hks, P, salt)
+    while (not bits or #bits > 215) and P > S.GCS_MIN_P do
+        P = P - 1
+        bits, n, outP = S.GcsBuild(hks, P, salt)
+    end
+    if not bits then
+        while #hks > 180 do hks[#hks] = nil end
+        bits, n, outP = S.GcsBuild(hks, S.GCS_MIN_P, salt)
+    end
+    local sSum, sCnt = 0, 0
+    if scope == "realm" then
+        sSum, sCnt = S.ShardDigest(shardIdx, shardBits)
+    end
+    return {
+        bits = bits or "",
+        n = n or 0,
+        P = outP or S.GCS_MIN_P,
+        salt = salt,
+        shardBits = shardBits,
+        shardIdx = shardIdx,
+        shardSum = sSum,
+        shardCnt = sCnt,
+        scope = scope,
+    }
+end
+
+function S.MissingForGcs(gcsSet, maxItems, shardIdx, shardBits, interestApps, excludeTags)
+    ensureIndex()
+    maxItems = maxItems or 24
+    shardBits = max(0, min(S.BLOOM_MAX_BITS, floor(tonumber(shardBits) or 0)))
+    local mod = 2 ^ shardBits
+    shardIdx = (floor(tonumber(shardIdx) or 0)) % mod
+    local rdb = A.RealmDB()
+    local intSet = normalizeInterestSet(interestApps)
+    local useLocalInt = (intSet == nil) and hasInstalledApps()
+    local splitByInterest = (intSet ~= nil) or useLocalInt
+    local cands = {}
+    local p1, d1, r1, v1 = {}, {}, {}, {}
+    local p2, d2, r2, v2 = {}, {}, {}, {}
+    local peerHasKey = {}
+    for id, e in pairs(rdb.envs) do
+        if envScope(e) == "realm" and (mod == 1 or (envShardByte(id, e) % mod == shardIdx)) then
+            local app = envApp(e, rdb)
+            local tag = S.AppTag(app)
+            if excludeTags and tag > 0 and excludeTags[tag] then
+                peerHasKey[e.author .. ":" .. e.kid] = true
+            else
+                local h = idx.hk[id]
+                if not h then
+                    h = sub(Crypto.SHA256Raw(itemKey(id, e.ts)), 1, 9)
+                    idx.hk[id] = h
+                end
+                if S.GcsHas(gcsSet, h) then
+                    peerHasKey[e.author .. ":" .. e.kid] = true
+                else
+                    cands[#cands + 1] = e
+                    local isFav = true
+                    if splitByInterest then
+                        if app == "__unscoped__" then
+                            isFav = false
+                        elseif intSet then
+                            isFav = intSet[app] == true
+                        else
+                            isFav = isInstalledApp(app)
+                        end
+                    end
+                    if e.kind == "P" then
+                        if isFav then p1[#p1 + 1] = e else p2[#p2 + 1] = e end
+                    elseif e.kind == "D" then
+                        local d = e.data or parsePayload("D", e.wire)
+                        local targetEnv = d and d.target and rdb.envs[d.target]
+                        if not targetEnv or (targetEnv.author == e.author and targetEnv.kid == e.kid) then
+                            if splitByInterest and isFav and not targetEnv and not (d and d.target and targetAppOf(d.target, rdb)) then
+                                isFav = false
+                            end
+                            if isFav then d1[#d1 + 1] = e else d2[#d2 + 1] = e end
+                        end
+                    elseif e.kind == "R" then
+                        if isFav then r1[#r1 + 1] = e else r2[#r2 + 1] = e end
+                    else
+                        if isFav then v1[#v1 + 1] = e else v2[#v2 + 1] = e end
+                    end
+                end
+            end
+        end
+    end
+    local function byNewest(a, b)
+        local ta, tb = a.ts or 0, b.ts or 0
+        if ta ~= tb then return ta > tb end
+        return a.id < b.id
+    end
+    if #p1 > 1 then sort(p1, byNewest) end
+    if #d1 > 1 then sort(d1, byNewest) end
+    if #r1 > 1 then sort(r1, byNewest) end
+    if #v1 > 1 then sort(v1, byNewest) end
+    local out = {}
+    fillStratifiedBatch(out, maxItems, p1, d1, r1, v1)
+    if splitByInterest and #out < maxItems then
+        if #p2 > 1 then sort(p2, byNewest) end
+        if #d2 > 1 then sort(d2, byNewest) end
+        if #r2 > 1 then sort(r2, byNewest) end
+        if #v2 > 1 then sort(v2, byNewest) end
+        fillStratifiedBatch(out, maxItems - #out, p2, d2, r2, v2)
+    end
+    local c1, c2 = idx.dg1, idx.dg2
+    local vc1, vc2, vc3, vc4 = idx.v1Dg[1], idx.v1Dg[2], idx.v1Dg[3], idx.v1Dg[4]
+    local missBwSum = 0
+    for i = 1, #cands do
+        local cid = cands[i].id
+        c1 = (c1 - (idx.d1[cid] or 0)) % DG_MOD1
+        c2 = (c2 - (idx.d2[cid] or 0)) % DG_MOD2
+        local h = idx.hk[cid]
+        if h then
+            local w1, w2, w3, w4 = digestWords(h)
+            vc1, vc2, vc3, vc4 = (vc1 - w1) % DIGEST_MOD, (vc2 - w2) % DIGEST_MOD, (vc3 - w3) % DIGEST_MOD, (vc4 - w4) % DIGEST_MOD
+            missBwSum = (missBwSum + bucketWord(w1, w2, w3, w4)) % DIGEST_MOD
+        end
+    end
+    local shardSum, shardCnt = S.ShardDigest(shardIdx, shardBits)
+    local remShardSum = (shardSum - missBwSum) % DIGEST_MOD
+    local remShardCnt = (shardCnt - #cands) % 256
+    local commonDig = finalizeDigest(c1, c2, max(0, idx.realmCount - #cands))
+    local commonV1Dig = string.format("%04x%04x%04x%04x", vc1, vc2, vc3, vc4)
+    return out, peerHasKey, #cands, commonDig, remShardSum, remShardCnt, commonV1Dig
+end
+
+function S.MissingGuildForGcs(gcsSet, maxItems, shardIdx, shardBits, interestApps, excludeTags)
+    ensureIndex()
+    maxItems = maxItems or 10
+    shardBits = max(0, min(S.BLOOM_MAX_BITS, floor(tonumber(shardBits) or 0)))
+    local mod = 2 ^ shardBits
+    shardIdx = (floor(tonumber(shardIdx) or 0)) % mod
+    local rdb = A.RealmDB()
+    local intSet = normalizeInterestSet(interestApps)
+    local useLocalInt = (intSet == nil) and hasInstalledApps()
+    local splitByInterest = (intSet ~= nil) or useLocalInt
+    local cands, favOf = {}, {}
+    if isCurrentlyInGuild() then
+        for id, e in pairs(rdb.envs) do
+            if envScope(e) == "guild" and S.IsCurrentGuildEnv(e)
+                and (mod == 1 or (envShardByte(id, e) % mod == shardIdx)) then
+                local app = envApp(e, rdb)
+                local tag = S.AppTag(app)
+                local skip = excludeTags and tag > 0 and excludeTags[tag]
+                if not skip then
+                    local h = idx.hk[id]
+                    if not h then
+                        h = sub(Crypto.SHA256Raw(itemKey(id, e.ts)), 1, 9)
+                        idx.hk[id] = h
+                    end
+                    if not S.GcsHas(gcsSet, h) then
+                        local accept = true
+                        local dTargetKnown = true
+                        if e.kind == "D" then
+                            local d = e.data or parsePayload("D", e.wire)
+                            local targetEnv = d and d.target and rdb.envs[d.target]
+                            accept = (not targetEnv or (targetEnv.author == e.author and targetEnv.kid == e.kid))
+                            dTargetKnown = (targetEnv ~= nil) or ((d and d.target and targetAppOf(d.target, rdb)) ~= nil)
+                        end
+                        if accept then
+                            cands[#cands + 1] = e
+                            if splitByInterest then
+                                if app == "__unscoped__" or (e.kind == "D" and not dTargetKnown) then
+                                    favOf[e] = false
+                                elseif intSet then
+                                    favOf[e] = intSet[app] == true
+                                else
+                                    favOf[e] = isInstalledApp(app)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    sort(cands, function(a, b)
+        if splitByInterest then
+            local fa, fb = favOf[a] == true, favOf[b] == true
+            if fa ~= fb then return fa end
+        end
+        local ka = (a.kind == "P" and 4) or (a.kind == "D" and 3) or (a.kind == "R" and 2) or 1
+        local kb = (b.kind == "P" and 4) or (b.kind == "D" and 3) or (b.kind == "R" and 2) or 1
+        if ka ~= kb then return ka > kb end
+        local ta, tb = a.ts or 0, b.ts or 0
+        if ta ~= tb then return ta > tb end
+        return a.id < b.id
+    end)
+    local c1, c2 = idx.gDg1, idx.gDg2
+    local vc1, vc2, vc3, vc4 = idx.v1GDg[1], idx.v1GDg[2], idx.v1GDg[3], idx.v1GDg[4]
+    for i = 1, #cands do
+        local cid = cands[i].id
+        c1 = (c1 - (idx.d1[cid] or 0)) % DG_MOD1
+        c2 = (c2 - (idx.d2[cid] or 0)) % DG_MOD2
+        local h = idx.hk[cid]
+        if h then
+            local w1, w2, w3, w4 = digestWords(h)
+            vc1, vc2, vc3, vc4 = (vc1 - w1) % DIGEST_MOD, (vc2 - w2) % DIGEST_MOD, (vc3 - w3) % DIGEST_MOD, (vc4 - w4) % DIGEST_MOD
+        end
+    end
+    local out = {}
+    for i = 1, min(#cands, maxItems) do out[i] = cands[i] end
+    local commonDig = finalizeDigest(c1, c2, max(0, idx.guildCount - #cands))
+    local commonV1Dig = string.format("%04x%04x%04x%04x", vc1, vc2, vc3, vc4)
+    return out, #cands, commonDig, commonV1Dig
+end
+
+function S.EnvRawPrefix4(id)
+    if type(id) ~= "string" then return nil end
+    if #id == 12 and sub(id, 1, 2) ~= "V_" then
+        local raw = A.B64Decode(id)
+        if raw and #raw >= 4 then return sub(raw, 1, 4) end
+    elseif #id == 12 and sub(id, 1, 2) == "V_" then
+        local raw = A.B64Decode(sub(id, 3) .. "AA")
+        if raw and #raw >= 4 then return sub(raw, 1, 4) end
+    end
+    return sub(Crypto.SHA256Raw(id), 1, 4)
+end
+
+-- Resolves 4-byte raw ID prefixes for binary PULL frames, strictly bounded to `scope`
+-- ("realm", "guild", or "guild_or_realm" when currently in guild; never leaks "group" or "friends").
+function S.EnvelopesByPrefix(prefixes, scope, maxOut)
+    ensureIndex()
+    if type(prefixes) ~= "table" or #prefixes == 0 then return {} end
+    local allowRealm = (scope ~= "guild")
+    local allowGuild = (scope == "guild" or scope == "guild_or_realm") and isCurrentlyInGuild()
+    if not allowRealm and not allowGuild then return {} end
+    maxOut = max(1, min(16, floor(tonumber(maxOut) or 8)))
+    local want = {}
+    for i = 1, min(#prefixes, 8) do
+        local p = prefixes[i]
+        if type(p) == "string" and #p == 4 then want[p] = true end
+    end
+    if next(want) == nil then return {} end
+    local rdb = A.RealmDB()
+    local out = {}
+    for id, e in pairs(rdb.envs) do
+        local sc = envScope(e)
+        if (sc == "realm" and allowRealm) or (sc == "guild" and allowGuild and S.IsCurrentGuildEnv(e)) then
+            local p4 = S.EnvRawPrefix4(id)
+            if p4 and want[p4] then
+                out[#out + 1] = e
+                if #out >= maxOut then break end
+            end
+        end
+    end
+    return out
 end
