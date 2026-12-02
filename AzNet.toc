@@ -6,6 +6,7 @@
 ## Category-enUS: Chat & Communication
 ## X-Category: Chat & Communication
 ## X-Website: https://github.com/Topping/AzNet
+## X-Curse-Project-ID: 1847376
 ## SavedVariables: AzNetDB
 
 Base.lua
