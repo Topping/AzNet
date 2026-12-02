@@ -683,3 +683,191 @@ test('Step 1B AbstractEngine DRR regressions: ctlFloor throttle/token rollback, 
   assert.equal(eng4.st.framesSent, 1, 'AbstractEngine must send head unpacked when packed M exceeds tokens[s]');
   assert.equal(eng4.qn[s], 1, 'Second item remains queued');
 });
+
+test('Slice 6: scoping isolation (friends 1-hop, guild G-sync, group epoch & W pull) across Lua & Abstract', async () => {
+  const { AbstractEngine } = require('./lib/engine-abstract');
+  const { LuaEngine } = require('./lib/engine-lua');
+  const { ClientLimits } = require('./lib/limits');
+  const { Metrics } = require('./lib/metrics');
+  const { runSimAsync } = require('./lib/sim');
+  const { hasWasmoon } = require('./lib/lua-host');
+
+  // 1 & 2. friends 1-hop + catch-up & group epoch fencing + group W parent pull across both AbstractEngine & LuaEngine
+  const engines = hasWasmoon() ? [AbstractEngine, LuaEngine] : [AbstractEngine];
+  for (const Eng of engines) {
+    const scF = loadScenario('tiny-friends', {
+      players: 6, 'adoption.rate': 1.0, duration: 120,
+      'guilds.guildedShare': 0, 'sessions.coldJoin.share': 0, 'sessions.meanSessionMin': 0,
+      'activity.posts': 0, 'activity.repliesPerPost': 0, 'activity.votesPerPost': 0,
+    });
+    const wF = new World(scF);
+    const p0 = wF.adPlayer[0], p1 = wF.adPlayer[1], p2 = wF.adPlayer[2];
+    for (let i = 0; i < wF.N; i++) { wF.charFriends[i] = new Int32Array(0); wF.bnetFriends[i] = new Int32Array(0); wF.guild[i] = -1; wF.online[i] = 0; }
+    wF.charFriends[p0] = Int32Array.from([p1]); wF.charFriends[p1] = Int32Array.from([p0, p2]); wF.charFriends[p2] = Int32Array.from([p1]);
+    wF.faction[p1] = wF.faction[p0]; wF.faction[p2] = wF.faction[p0];
+    wF.online[p0] = 1; wF.online[p2] = 1;
+    wF.onlineAd = [p0, p2];
+    const mF = new Metrics(wF, scF);
+    const limF = new ClientLimits(wF, scF); mF.limits = limF;
+    const engF = new Eng(wF, mF, scF, { limits: limF });
+    engF.onLogin(p0, false, 0); engF.onLogin(p2, false, 0);
+    for (let t = 0.25; t <= 2.0; t += 0.25) engF.step(t, 0.25);
+    const fItem = engF.publish({ kind: 'P', app: 'presence', scope: 'friends', titleLen: 10, bodyLen: 24 }, p0, -1, 5);
+    assert.ok(fItem >= 0);
+    if (engF.realmCount) {
+      assert.equal(engF.realmCount[0], 0, 'friends-scoped item must not enter realmCount');
+      assert.equal(engF.h1[0], 0, 'friends-scoped item must not alter realm digest');
+    }
+    wF.online[p1] = 1; wF.onlineAd = [p0, p1, p2]; wF.loginAt[p1] = 10; engF.onLogin(p1, false, 10); engF.onFriendOnline(p0, p1);
+    for (let t = 10.25; t <= 45; t += 0.25) engF.step(t, 0.25);
+    assert.equal(engF.has(p1, fItem), true, `${Eng.name}: direct friend p1 catches up on p0 friends-scoped post`);
+    assert.equal(engF.has(p2, fItem), false, `${Eng.name}: 2-hop friend-of-friend p2 never receives p0 friends-scoped post`);
+
+    // Group-scoped: missing-parent W pull inside same group epoch, then BumpGroupEpoch fences old group items from new group
+    wF.groupOf[p0] = 0; wF.groupOf[p1] = 0;
+    wF.groups = new Map([[0, { id: 0, raid: false, instance: false, members: [p0, p1], onAd: [p0, p1] }]]);
+    engF.onRoster(p0); engF.onRoster(p1);
+    const grpRoot = engF.publish({ kind: 'P', app: 'raid-dkp', scope: 'group', titleLen: 8, bodyLen: 20 }, p0, -1, 50);
+    for (let t = 50.25; t <= 53; t += 0.25) engF.step(t, 0.25);
+    assert.equal(engF.has(p1, grpRoot), true, `${Eng.name}: group-mate p1 receives group-scoped post`);
+    // p2 joins group 0 AFTER grpRoot -> p1 replies -> p2 pulls grpRoot via addressed group W!
+    wF.groupOf[p2] = 0; wF.groups.get(0).members = [p0, p1, p2]; wF.groups.get(0).onAd = [p0, p1, p2];
+    engF.onRoster(p2);
+    const grpReply = engF.publish({ kind: 'R', app: 'raid-dkp', scope: 'group', bodyLen: 16 }, p1, grpRoot, 55);
+    for (let t = 55.25; t <= 64; t += 0.25) engF.step(t, 0.25);
+    assert.equal(engF.has(p2, grpReply), true, `${Eng.name}: late group-mate p2 receives reply`);
+    assert.equal(engF.has(p2, grpRoot), true, `${Eng.name}: late group-mate p2 pulls missing group root via W`);
+    // Leave group -> BumpGroupEpoch keeps item in local store (has === true) while fencing it from future groups
+    wF.groupOf[p1] = -1; wF.groups.get(0).members = [p0, p2]; wF.groups.get(0).onAd = [p0, p2];
+    engF.onRoster(p1);
+    assert.equal(engF.has(p1, grpRoot), true, `${Eng.name}: BumpGroupEpoch retains historical group item locally`);
+    if (engF.realmCount) assert.equal(engF.realmCount[0], 0, 'group-scoped items keep realmCount=0');
+    if (engF.close) engF.close();
+  }
+
+  // 3. guild-scoped G\tB / G\tS anti-entropy + multi-worker lua-par guild preseed parity
+  const gSync = runSim(loadScenario('single-guild', {
+    engine: 'abstract', players: 30, duration: 240,
+    'sessions.coldJoin.share': 0.25, 'sessions.meanSessionMin': 0,
+    'activity.activeWindow': [0.01, 0.2],
+    'activity.apps': [{ id: 'guildcal', installedShare: 1.0, scope: 'guild', posts: 8, repliesPerPost: 1, votesPerPost: 1 }],
+  }));
+  assert.ok(gSync.summary.convergence.final.P >= 0.95, `guild G-sync final.P ${gSync.summary.convergence.final.P}`);
+  for (let s = 0; s < gSync.engine.n; s++) assert.equal(gSync.engine.realmCount[s], 0, 'guild-only run keeps realmCount=0');
+  if (hasWasmoon()) {
+    const gPar = await runSimAsync(loadScenario('bnet-bridge', {
+      engine: 'lua', luaRuntime: 'wasmoon', luaWorkers: 2, players: 20, duration: 60,
+      'guilds.fixed': [10, 10], 'guilds.guildedShare': 1,
+      'activity.apps': [{ id: 'guildcal', installedShare: 1.0, scope: 'guild', posts: 2, repliesPerPost: 0, votesPerPost: 0, preseed: { posts: 4, votesPerPost: 1 } }],
+    }));
+    assert.ok(gPar.metrics.items.some(x => x.t < 0 && x.scope === 'guild'), 'guild-scoped preseed items created');
+    assert.ok(gPar.summary.items.posts >= 1, 'multi-worker lua-par handles guild-scoped preseed without desync');
+  }
+});
+
+test('Slice 6: E0 ephemeral coalescing & zero Store/digest footprint across Lua and Abstract', () => {
+  const { AbstractEngine } = require('./lib/engine-abstract');
+  const { LuaEngine } = require('./lib/engine-lua');
+  const { ClientLimits } = require('./lib/limits');
+  const { Metrics } = require('./lib/metrics');
+  const sc = loadScenario('single-guild', {
+    players: 8, 'adoption.rate': 1.0, duration: 30,
+    'protocol.beaconGuildSec': 999, 'protocol.beaconFriendsSec': 999,
+    'sessions.coldJoin.share': 0, 'sessions.meanSessionMin': 0,
+    'activity.posts': 0, 'activity.repliesPerPost': 0, 'activity.votesPerPost': 0,
+  });
+  for (const Eng of [AbstractEngine, LuaEngine]) {
+    const w = new World(sc);
+    for (let i = 0; i < w.N; i++) w.online[i] = 1;
+    w.onlineAd = Array.from(w.adPlayer);
+    const m = new Metrics(w, sc);
+    const lim = new ClientLimits(w, sc); m.limits = lim;
+    const eng = new Eng(w, m, sc, { limits: lim });
+    for (let s = 0; s < w.nAdopters; s++) eng.onLogin(w.adPlayer[s], false, 0);
+    for (let t = 0.25; t <= 1.75; t += 0.25) eng.step(t, 0.25);
+    const baseTx = m.txMsgs[0];
+    const actor = w.adPlayer[0];
+    // 5 rapid updates to same (app, scope, key) across 0.4 s -> 1 immediate + 1 coalesced drain (2 msgs, not 5)
+    for (let k = 0; k < 5; k++) {
+      const tk = 2.0 + k * 0.1;
+      eng.step(tk, 0.1);
+      eng.sendEphemeral(actor, 'presence', 'guild', `pos:${k}`, { key: 'xy' }, tk);
+    }
+    for (let t = 2.6; t <= 4.0; t += 0.2) eng.step(t, 0.2);
+    const ephMsgs = m.txMsgs[0] - baseTx;
+    assert.equal(m.countEnvsHeld(0), 0, `${Eng.name}: E0 must store 0 envelopes`);
+    assert.equal(ephMsgs, 2, `${Eng.name}: 5 rapid E0 updates must coalesce to 2 wire frames (got ${ephMsgs})`);
+    if (eng.close) eng.close();
+  }
+});
+
+test('Slice 6: author-first max-min GC Sybil-slug survival, installed-app floor & soft quotas', () => {
+  // 2 Sybil authors flooding 12 foreign slugs (240 posts) vs honest installed 'scrolls' users under MAX_ENVS=220
+  const res = runSim(loadScenario('multiapp-sybil-slugs', {
+    engine: 'abstract', players: 200, 'adoption.rate': 1.0, duration: 420,
+    'protocol.maxEnvs': 220, 'protocol.rateBytesPerSec': 2500, 'protocol.burstBytes': 10000,
+    'sessions.coldJoin.share': 0, 'sessions.meanSessionMin': 0,
+    'activity.activeWindow': [0.02, 0.35],
+    'activity.apps': [
+      { id: 'scrolls', installedShare: 1.0, posts: 45, repliesPerPost: 1, votesPerPost: 1 },
+      { id: 'sybil', installedShare: 0.0, slugs: 12, authors: { count: 2 }, postsPerSlug: 20, repliesPerPost: 0, votesPerPost: 0 },
+    ],
+  }));
+  const scrollsConv = res.summary.byApp.scrolls.convergence.final.P;
+  let sybilConvSum = 0;
+  for (let k = 1; k <= 12; k++) sybilConvSum += res.summary.byApp[`sybil-${k}`].convergence.final.P;
+  const sybilConvAvg = sybilConvSum / 12;
+  assert.ok(res.engine.st.evicted > 0 || res.engine.st.rejectedQuota > 0, 'tight MAX_ENVS=220 triggers GC/soft-quota');
+  assert.ok(scrollsConv >= 0.85, `installed scrolls convergence (${scrollsConv}) protected by 70% floor + author-first GC`);
+  assert.ok(scrollsConv > sybilConvAvg + 0.30, `scrolls (${scrollsConv}) must decisively beat Sybil slugs (${sybilConvAvg})`);
+});
+
+test('Slice 6: dual-stack v1Only <-> v2 convergence & Wire-v2/GCS frame-size parity vs Lua', async (t) => {
+  const { hasWasmoon } = require('./lib/lua-host');
+  if (!hasWasmoon()) return t.skip('wasmoon not installed');
+  const { LuaEngine } = require('./lib/engine-lua');
+  const { runSimAsync } = require('./lib/sim');
+
+  // 1. Mixed v1Only + v2 cohort converges cleanly on both LuaEngine and AbstractEngine
+  const mixOverrides = {
+    players: 20, 'adoption.rate': 1.0, duration: 240,
+    'sessions.coldJoin.share': 0, 'sessions.meanSessionMin': 0,
+    'activity.activeWindow': [0.02, 0.3], 'activity.posts': 6, 'activity.repliesPerPost': 1, 'activity.votesPerPost': 2,
+    versionMix: { cohorts: [{ id: 'v1', share: 0.5, v1Only: true }, { id: 'v2', share: 0.5 }] },
+  };
+  const mixLua = await runSimAsync(loadScenario('single-guild', { ...mixOverrides, engine: 'lua', luaRuntime: 'wasmoon', luaWorkers: 1 }));
+  const mixAbs = runSim(loadScenario('single-guild', { ...mixOverrides, engine: 'abstract' }));
+  assert.ok(mixLua.summary.convergence.final.P >= 0.99, `Lua mixed v1/v2 final.P ${mixLua.summary.convergence.final.P}`);
+  assert.ok(mixAbs.summary.convergence.final.P >= 0.99, `Abstract mixed v1/v2 final.P ${mixAbs.summary.convergence.final.P}`);
+  assert.equal(mixAbs.summary.convergence.steadyDigestAgreement, 1);
+
+  // 2. Wire-v2 + GCS unicast frame sizes & dissectV2 match between LuaEngine and AbstractEngine on tiny-friends
+  assert.equal(typeof LuaEngine.dissectV2, 'function');
+  const tfSet = { players: 12, duration: 300, seed: 1 };
+  const tfLua = await runSimAsync(loadScenario('tiny-friends', { ...tfSet, engine: 'lua', luaRuntime: 'wasmoon', luaWorkers: 1 }));
+  const tfAbs = runSim(loadScenario('tiny-friends', { ...tfSet, engine: 'abstract' }));
+  const ftL = tfLua.summary.server.byFrameType, ftA = tfAbs.summary.server.byFrameType;
+  assert.ok(ftL.B.avgBytes < 62 && ftA.B.avgBytes < 62, `v2 unicast BEACON compact: lua=${ftL.B.avgBytes} abs=${ftA.B.avgBytes}`);
+  assert.ok(ftL.S.avgBytes < 55 && ftA.S.avgBytes < 55, `v2 GCS SUMMARY compact: lua=${ftL.S.avgBytes} abs=${ftA.S.avgBytes}`);
+  assert.ok(Math.abs(ftL.B.avgBytes - ftA.B.avgBytes) <= 4, `BEACON size parity: lua=${ftL.B.avgBytes} abs=${ftA.B.avgBytes}`);
+  assert.ok(Math.abs(ftL.S.avgBytes - ftA.S.avgBytes) <= 6, `GCS SUMMARY size parity: lua=${ftL.S.avgBytes} abs=${ftA.S.avgBytes}`);
+  assert.ok(Math.abs(ftL.V.avgBytes - ftA.V.avgBytes) <= 5, `v2T Vote size parity: lua=${ftL.V.avgBytes} abs=${ftA.V.avgBytes}`);
+});
+
+test('Slice 6: Lua commit memory estimators prevent multi-process WASM pagefile exhaustion', () => {
+  const { memEstimateMB } = require('./run');
+  const { LUA_WORKER_MB, defaultMemBudgetMB } = require('./lib/pool');
+  const { defaultMemEstimateMb } = require('../run-sims');
+  const sc3000 = loadScenario('entangled-realm', { engine: 'lua', 'adoption.rate': 0.15 });
+  const sc2000 = loadScenario('entangled-realm', { engine: 'lua', 'adoption.rate': 0.10 });
+  const est3000 = memEstimateMB(sc3000) + 24 * LUA_WORKER_MB;
+  const est2000 = memEstimateMB(sc2000) + 12 * LUA_WORKER_MB;
+  const budget = defaultMemBudgetMB();
+  assert.ok(budget <= 17500, `pool budget capped for OS commit safety (${budget} MB)`);
+  assert.ok(est3000 >= 15500 && est3000 * 2 > budget, `two 3000-VM Lua runs cannot co-schedule (${est3000} MB vs ${budget} MB)`);
+  assert.ok(est2000 * 2 > budget, `two 2000-VM Lua runs cannot co-schedule (${est2000} MB vs ${budget} MB)`);
+  assert.ok(defaultMemEstimateMb(500, false) >= 2700, 'tier=500 single commit >= 2.7 GB');
+  assert.ok(defaultMemEstimateMb(500, true, 5) >= 5500, 'tier=500 micro-group(5) commit >= 5.5 GB');
+});
+
+

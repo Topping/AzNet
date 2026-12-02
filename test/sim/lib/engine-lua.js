@@ -191,6 +191,12 @@ do
     return n
   end
   local v1Rej, v1RejByte = {}, {}
+  if __COHORT_V1_ONLY then
+    W.LocalFeatures = function() return 1 end
+    W.IsV2Dest = function() return false, nil end
+    if S.V1Digest then S.Digest = S.V1Digest end
+    if S.V1GuildDigest then S.GuildDigest = S.V1GuildDigest end
+  end
   if __COHORT_STRICT ~= nil then
     __cohortFilterPayload = function(payload)
       if type(payload) == "string" and payload:sub(1, 2) == "B\\t" and countTabs(payload) >= 8 then
@@ -232,6 +238,10 @@ do
   end
 
   W.ReceiveFrame = function(prefix, text, chan, sender)
+    if __COHORT_V1_ONLY and type(text) == "string" and #text > 0 then
+      local fb = string.byte(text, 1)
+      if fb >= 128 or fb < 9 then return end
+    end
     local prev = __rxChan
     __rxChan = chan
     origRecv(prefix, text, chan, sender)
@@ -355,15 +365,19 @@ end
 __ans = { 0, 0, 0 }   -- summaries answered, envelopes offered, certs offered
 do
   local S = A.Store
-  local orig = S.MissingForBloom
-  -- Same rule: shard arguments in, (out, peerHasKey, candidates, commonDigest) out.
-  S.MissingForBloom = function(...)
-    local r = table.pack(orig(...))
-    local out = r[1]
-    __ans[1] = __ans[1] + 1
-    for i = 1, #out do if out[i].kind == "K" then __ans[3] = __ans[3] + 1 else __ans[2] = __ans[2] + 1 end end
-    return table.unpack(r, 1, r.n)
+  local function wrapMissing(orig)
+    return function(...)
+      local r = table.pack(orig(...))
+      local out = r[1]
+      __ans[1] = __ans[1] + 1
+      if type(out) == "table" then
+        for i = 1, #out do if out[i].kind == "K" then __ans[3] = __ans[3] + 1 else __ans[2] = __ans[2] + 1 end end
+      end
+      return table.unpack(r, 1, r.n)
+    end
   end
+  S.MissingForBloom = wrapMissing(S.MissingForBloom)
+  if S.MissingForGcs then S.MissingForGcs = wrapMissing(S.MissingForGcs) end
 end
 function __stats()
   local w, s = A.Wire.stats, A.Store.stats
@@ -577,7 +591,7 @@ class LuaEngine {
     this.vms[i] = vm;
 
     const coh = w.versionCohort ? w.versionCohort[w.slot[i]] : null;
-    const cohVars = coh ? `; __COHORT_STRICT = ${!!coh.strict}; __COHORT_EXT_BEACON = ${!!coh.extBeacon}` : '';
+    const cohVars = coh ? `; __COHORT_STRICT = ${coh.strict !== undefined ? !!coh.strict : 'nil'}; __COHORT_EXT_BEACON = ${!!coh.extBeacon}; __COHORT_V1_ONLY = ${!!coh.v1Only}` : '';
     vm.exec(`__NAME = ${JSON.stringify('P' + i)}; __SURNAME = ${JSON.stringify('Realm' + w.realm[i])}; __RULESET = "${LuaEngine.rulesetOf(w.realm[i])}"; __REGION = ${LuaEngine.regionOf(w.realm[i])}${cohVars}`);
     if (this.compiled && h.execBytecode) {
       h.execBytecode(this.compiled.shim, '@sim/shim.lua');
@@ -608,6 +622,13 @@ class LuaEngine {
     if (P.burstBytes != null) set.push(`W.BURST_BYTES = ${P.burstBytes}`);
     if (P.maxEnvs != null) set.push(`AzNet.Store.MAX_ENVS = ${P.maxEnvs}`);
     if (P.ttlSeconds != null) set.push(`AzNet.Store.TTL_SECONDS = ${P.ttlSeconds}`);
+    if (P.azText != null) set.push(`AzNet.SetAzTextEnabled(${!!P.azText})`);
+    if (P.allowGuildV2Upgrade != null) set.push(`Y.ALLOW_GUILD_V2_UPGRADE = ${!!P.allowGuildV2Upgrade}`);
+    if (w.installedApps && w.installedApps[w.slot[i]]) {
+      for (const appId of w.installedApps[w.slot[i]]) {
+        set.push(`AzNet.OnReady(function() AzNet.RegisterApp({ id = ${JSON.stringify(appId)} }) end)`);
+      }
+    }
     if (set.length) vm.exec(`local Y, W = AzNet.Sync, AzNet.Wire\n${set.join('\n')}`);
     return vm;
   }
@@ -626,7 +647,10 @@ class LuaEngine {
     let item = this.idToItem.get(id);
     if (item === undefined) {
       // First time anyone stores this id: node i is the author, mid-publish.
-      item = this.m.newItem(kind, i, this.seeding ? -1 : this.t, { app: this.currentPublishApp || 'scrolls' });
+      item = this.m.newItem(kind, i, this.seeding ? -1 : this.t, {
+        app: this.currentPublishApp || 'scrolls',
+        scope: this.currentPublishScope || 'realm',
+      });
       this.idToItem.set(id, item);
       this.itemId[item] = id;
       this.lastPublished = item;
@@ -634,8 +658,159 @@ class LuaEngine {
     this.m.gain(i, item, this.t);
   }
 
+  // Dissect a Wire-v2 masked frame into logical entries { tag, cls, legacy } without Lua FFI.
+  static dissectV2(text) {
+    if (!text || text.length < 2) return null;
+    const b0 = text.charCodeAt(0) & 0xff;
+    let mask = 0, off = 0;
+    if (b0 >= 128) { mask = b0; off = 1; }
+    else if (b0 === 2) { if (text.length < 3) return null; mask = text.charCodeAt(1) & 0xff; off = 2; }
+    else return null;
+    const lim = text.length - off;
+    const raw = new Uint8Array(lim);
+    for (let j = 0; j < lim; j++) raw[j] = (text.charCodeAt(off + j) & 0xff) ^ mask;
+    let pos = 0, bit = 0;
+    const get = (nb) => {
+      let val = 0;
+      while (nb > 0) {
+        if (pos >= lim) return -1;
+        const avail = 8 - bit, take = avail > nb ? nb : avail;
+        const x = (raw[pos] >>> (avail - take)) & ((1 << take) - 1);
+        val = val * (1 << take) + x;
+        bit += take; nb -= take;
+        if (bit === 8) { bit = 0; pos++; }
+      }
+      return val;
+    };
+    const align = () => { if (bit > 0) { bit = 0; pos++; } };
+    const varint = () => {
+      align();
+      let val = 0, mul = 1;
+      for (let q = 0; q < 3; q++) {
+        if (pos >= lim) return -1;
+        const b = raw[pos++];
+        if (b < 128) return val + b * mul;
+        val += (b - 128) * mul; mul *= 128;
+      }
+      return -1;
+    };
+    const skipBytes = (cnt) => { align(); if (cnt < 0 || pos + cnt > lim) return false; pos += cnt; return true; };
+    const skipName = () => {
+      for (let q = 0; q < 97; q++) {
+        const s = get(5);
+        if (s < 0) return false;
+        if (s === 0) return true;
+        if (s === 29) { if (get(4) < 0) return false; }
+        else if (s === 30) { if (get(6) < 0) return false; }
+        else if (s === 31) { if (get(8) < 0) return false; }
+      }
+      return false;
+    };
+    const chunkClsOf = (sStart, sLen) => {
+      if (sLen < 1) return -1;
+      const s0 = raw[sStart], sk = s0 >>> 5;
+      if (sk <= 2) return sk;
+      if (s0 === ((7 << 5) | 2) && sLen >= 4) { // X_LEGACY inside chunk
+        let p = sStart + 1;
+        for (let q = 0; q < 3 && p < sStart + sLen; q++) { if (raw[p++] < 128) break; }
+        if (p + 2 < sStart + sLen && raw[p] === 69 && raw[p + 1] === 9) {
+          const kc = String.fromCharCode(raw[p + 2]);
+          return CLS[kc] !== undefined ? CLS[kc] : -1;
+        }
+      }
+      return -1;
+    };
+    const out = [];
+    while (pos < lim && out.length < 128) {
+      const k = get(3);
+      if (k < 0) break;
+      if (k <= 3) {
+        const I = get(2), v3 = get(1), T = get(2);
+        if (T < 0 || v3 === 1) break;
+        if (I === 3 && get(4) < 0) break;
+        if (T === 0) { if (get(21) < 0) break; }
+        else if (T === 2) { if (get(8) < 0) break; }
+        else if (T === 3) { if (get(10) < 0) break; }
+        if (get(2) < 0) break;
+        const acode = get(3);
+        if (acode < 0) break;
+        if (acode !== 6 && k >= 2 && get(1) < 0) break;
+        let bd = 0, tagsOn = 0, powEsc = 0, prOn = 1, tx = 0;
+        if (k === 0) { bd = get(2); tagsOn = get(1); if (tagsOn < 0) break; }
+        else if (k === 1) { prOn = get(1); if (prOn < 0) break; }
+        else if (k === 2 && get(2) < 0) break;
+        if (k <= 1) { powEsc = get(1); tx = get(1); if (tx < 0 || (tx === 1 && get(4) < 0)) break; }
+        if (acode === 7) {
+          const n = get(8); if (n <= 0) break;
+          let ok = true; for (let q = 0; q < n; q++) if (get(8) < 0) { ok = false; break; }
+          if (!ok) break;
+        }
+        if (k === 0) {
+          if (bd === 1) { if (get(8) < 0) break; }
+          else if (bd === 2) {
+            const n = get(8); if (n <= 0) break;
+            let ok = true; for (let q = 0; q < n; q++) if (get(8) < 0) { ok = false; break; }
+            if (!ok) break;
+          }
+        }
+        if (I === 0 && !skipName()) break;
+        if (!skipBytes((I <= 1 ? 24 : 0) + 32)) break;
+        if (k <= 1) { const pv = varint(); if (pv < 0 || (powEsc === 1 && !skipBytes(pv))) break; }
+        if (k === 0) {
+          if (tx === 1) { const cl = varint(); if (cl < 0 || !skipBytes(cl)) break; }
+          else { const tl = varint(); if (tl < 0 || !skipBytes(tl)) break; const bl = varint(); if (bl < 0 || !skipBytes(bl)) break; }
+          if (tagsOn === 1) { const gl = varint(); if (gl < 0 || !skipBytes(gl)) break; }
+        } else if (k === 1) {
+          if (!skipBytes(prOn === 1 ? 9 : 18)) break;
+          const bl = varint(); if (bl < 0 || !skipBytes(bl)) break;
+        } else if (!skipBytes(9)) break;
+        out.push({ tag: k === 0 ? TAG.P : k === 1 ? TAG.R : k === 2 ? TAG.V : TAG.D, cls: k <= 2 ? k : -1 });
+      } else if (k === 7) {
+        const subt = get(5);
+        if (subt < 0) break;
+        if (subt === 1) { // X_CHUNK_END
+          align();
+          if (pos + 3 > lim) break;
+          const h = (raw[pos] << 8) | raw[pos + 1], idx = ((h >>> 3) & 7) + 1;
+          const cls = idx === 1 ? chunkClsOf(pos + 2, lim - (pos + 2)) : -1;
+          pos = lim;
+          out.push({ tag: TAG.C, cls });
+        } else {
+          const bodyLen = varint();
+          if (bodyLen < 0 || pos + bodyLen > lim) break;
+          const bStart = pos; pos += bodyLen;
+          if (subt === 0) continue; // X_EXT modifier prefix
+          if (subt === 5) out.push({ tag: TAG.B, cls: -1 });
+          else if (subt === 6) out.push({ tag: TAG.S, cls: -1 });
+          else if (subt === 7) out.push({ tag: TAG.W, cls: -1 });
+          else if (subt === 4) { // X_CHUNK_LEN (CHUNKP)
+            if (bodyLen < 3) break;
+            const h = (raw[bStart] << 8) | raw[bStart + 1], idx = ((h >>> 3) & 7) + 1;
+            const cls = idx === 1 ? chunkClsOf(bStart + 2, bodyLen - 2) : -1;
+            out.push({ tag: TAG.C, cls });
+          } else if (subt === 2) { // X_LEGACY
+            let leg = '';
+            for (let q = bStart; q < bStart + bodyLen; q++) leg += String.fromCharCode(raw[q]);
+            out.push({ tag: LuaEngine.tagOf(leg), cls: -1, legacy: leg });
+          } else out.push({ tag: TAG.C, cls: -1 });
+        }
+      } else {
+        if (get(5) < 0) break;
+        const bodyLen = varint();
+        if (bodyLen < 0 || !skipBytes(bodyLen)) break;
+        out.push({ tag: TAG.C, cls: -1 });
+      }
+    }
+    return out;
+  }
+
   static tagOf(text) {
     const c = text.charCodeAt(0);
+    if (c >= 128 || c === 2) {
+      const ents = LuaEngine.dissectV2(text);
+      if (!ents || ents.length !== 1) return TAG.C;
+      return ents[0].tag;
+    }
     if (c === 69) { const k = text[2]; return TAG[k] !== undefined ? TAG[k] : TAG.P; }   // E
     return TAG[text[0]] !== undefined ? TAG[text[0]] : TAG.C;
   }
@@ -643,6 +818,16 @@ class LuaEngine {
   // Recognise frames that carry an envelope or a cert, for transmissions-per-item accounting.
   _noteTx(text, copies) {
     const c0 = text.charCodeAt(0), m = this.m;
+    if (c0 >= 128 || c0 === 2) {
+      const ents = LuaEngine.dissectV2(text);
+      if (!ents) return;
+      for (let k = 0; k < ents.length; k++) {
+        const e = ents[k];
+        if (e.legacy !== undefined) this._noteTx(e.legacy, copies);
+        else if (e.cls >= 0) m.itemTx(e.cls, copies);
+      }
+      return;
+    }
     if (c0 === 77 && text[1] === '\t') {            // M: packed <len>:<payload> parts (Wire.PACK)
       let pos = 1;
       while (pos < text.length && text[pos] === '\t') {
@@ -653,7 +838,11 @@ class LuaEngine {
       }
       return;
     }
-    if (c0 === 69) { const it = this.lineToItem.get(text); if (it !== undefined) m.itemTx(m.itemCls[it], copies); }
+    if (c0 === 69) {
+      const it = this.lineToItem.get(text);
+      if (it !== undefined) m.itemTx(m.itemCls[it], copies);
+      else { const kc = CLS[text[2]]; if (kc !== undefined) m.itemTx(kc, copies); }
+    }
     else if (c0 === 75) m.itemTx(3, copies);
     else if (c0 === 67) {
       const parts = text.split('\t');
@@ -746,8 +935,10 @@ class LuaEngine {
       this.lastPublished = -1;
       const publishes = it.kind === 'P' || it.seedPost.item >= 0;
       this.currentPublishApp = it.app || 'scrolls';
+      this.currentPublishScope = it.scope || 'realm';
       if (publishes) this._luaPublish(vm, it, it.kind === 'P' ? -1 : it.seedPost.item);
       this.currentPublishApp = null;
+      this.currentPublishScope = null;
       const item = this.lastPublished;
       vm.exec('__net(true)');
       if (publishes && item < 0) throw new Error(`preseed failed for ${it.kind} by P${author}`);
@@ -756,7 +947,12 @@ class LuaEngine {
       const lines = vm.exec(`return __lines(${JSON.stringify(this.itemId[item])})`).split('\0');
       this._rememberLine(item, lines[1]);
       const k = luaLit(lines[0]), e = luaLit(lines[1]);
-      for (const p of targets) if (p !== author) this._vm(p).exec(`__seed(${k}, ${e})`);
+      const sc = it.scope || 'realm';
+      for (const p of targets) {
+        if (p === author) continue;
+        if (sc === 'guild' && (w.guild[p] < 0 || w.guild[p] !== w.guild[author])) continue;
+        this._vm(p).exec(`__seed(${k}, ${e})`);
+      }
     }
     this.seeding = false;
   }
@@ -767,20 +963,22 @@ class LuaEngine {
   // of a multi-threaded run calls it for every publish to keep the stream in step.
   _publishCode(a, targetItem) {
     const app = JSON.stringify(a.app || 'scrolls');
+    const scOpt = a.scope && a.scope !== 'realm' ? `, scope = ${JSON.stringify(a.scope)}` : '';
     if (this.seeding) {
       if (a.kind === 'P') {
         const title = filler(this.textRng, a.titleLen), body = filler(this.textRng, a.bodyLen);
-        return `assert(AzNet.Store.CreateSigned("P", { app = ${app}, board = "tavern", title = ${JSON.stringify(title)}, body = ${JSON.stringify(body)} }))`;
+        return `assert(AzNet.Store.CreateSigned("P", { app = ${app}, board = "tavern", title = ${JSON.stringify(title)}, body = ${JSON.stringify(body)}${scOpt} }))`;
       }
       if (a.kind === 'R') {
         const root = JSON.stringify(this.itemId[targetItem]);
-        return `assert(AzNet.Store.CreateSigned("R", { app = ${app}, root = ${root}, parent = ${root}, body = ${JSON.stringify(filler(this.textRng, a.bodyLen))} }))`;
+        return `assert(AzNet.Store.CreateSigned("R", { app = ${app}, root = ${root}, parent = ${root}, body = ${JSON.stringify(filler(this.textRng, a.bodyLen))}${scOpt} }))`;
       }
-      return `assert(AzNet.Store.CreateSigned("V", { target = ${JSON.stringify(this.itemId[targetItem])}, val = ${a.val} }))`;
+      const vSc = a.scope && a.scope !== 'realm' ? `, scope = ${JSON.stringify(a.scope)}, app = ${app}` : '';
+      return `assert(AzNet.Store.CreateSigned("V", { target = ${JSON.stringify(this.itemId[targetItem])}, val = ${a.val}${vSc} }))`;
     }
     if (a.kind === 'P') {
       const title = filler(this.textRng, a.titleLen), body = filler(this.textRng, a.bodyLen);
-      const call = `AzNet.PublishPost({ app = ${app}, board = "tavern", title = ${JSON.stringify(title)}, body = ${JSON.stringify(body)} })`;
+      const call = `AzNet.PublishPost({ app = ${app}, board = "tavern", title = ${JSON.stringify(title)}, body = ${JSON.stringify(body)}${scOpt} })`;
       if (a.ext) {
         return `do local S = AzNet.Store; local ob = S.BuildBodyWire; S.BuildBodyWire = function(k, d) local w, err = ob(k, d); if w then return w .. "\\text1" end return w, err end; local ok, r1, r2 = pcall(function() return ${call} end); S.BuildBodyWire = ob; if not ok then error(r1) end end`;
       }
@@ -788,7 +986,10 @@ class LuaEngine {
     }
     if (a.kind === 'R') {
       const root = JSON.stringify(this.itemId[targetItem]);
-      return `AzNet.PublishReply({ app = ${app}, root = ${root}, parent = ${root}, body = ${JSON.stringify(filler(this.textRng, a.bodyLen))} })`;
+      return `AzNet.PublishReply({ app = ${app}, root = ${root}, parent = ${root}, body = ${JSON.stringify(filler(this.textRng, a.bodyLen))}${scOpt} })`;
+    }
+    if (a.scope && a.scope !== 'realm') {
+      return `AzNet.Vote(${JSON.stringify(this.itemId[targetItem])}, ${a.val}, { scope = ${JSON.stringify(a.scope)}, app = ${app} })`;
     }
     return `AzNet.Vote(${JSON.stringify(this.itemId[targetItem])}, ${a.val})`;
   }
@@ -797,8 +998,10 @@ class LuaEngine {
     this.t = t;
     this.lastPublished = -1;
     this.currentPublishApp = a.app || 'scrolls';
+    this.currentPublishScope = a.scope || 'realm';
     this._luaPublish(this.vms[actor], a, targetItem);
     this.currentPublishApp = null;
+    this.currentPublishScope = null;
     if (a.change) return targetItem;          // LWW vote slot replaced in place: no new item
     const item = this.lastPublished;
     if (item >= 0) {
@@ -809,6 +1012,14 @@ class LuaEngine {
       this.m.content(a.kind === 'V' ? 1 : (a.titleLen || 0) + a.bodyLen);
     }
     return item;
+  }
+
+  sendEphemeral(actor, app, scope, payload, opts, t) {
+    if (t !== undefined) this.t = t;
+    const vm = this.vms[actor];
+    if (!vm || !this.world.online[actor]) return false;
+    const keyPart = opts && opts.key ? `, { key = ${JSON.stringify(opts.key)} }` : '';
+    return !!vm.exec(`return (AzNet.SendEphemeral(${JSON.stringify(app || 'scrolls')}, ${JSON.stringify(scope || 'realm')}, ${JSON.stringify(payload || 'ping')}${keyPart}))`);
   }
 
   onLogin(i, cold, t) {

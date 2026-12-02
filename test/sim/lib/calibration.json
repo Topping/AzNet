@@ -1,24 +1,24 @@
 {
  "fittedFrom": {
-  "scenario": "launch-day",
-  "players": 1300,
+  "scenario": "single-guild",
+  "players": 60,
   "seed": 1
  },
  "sizes": {
-  "B": 76,
-  "S": 159,
-  "W": 21,
+  "B": 78,
+  "S": 160,
+  "W": 25,
   "K_base": 95,
   "V_base": 87,
-  "P_base": 87,
-  "P_ratio": 0.772,
-  "R_base": 105,
-  "R_ratio": 0.824,
+  "P_base": 90,
+  "P_ratio": 0.78,
+  "R_base": 110,
+  "R_ratio": 0.707,
   "chunkHeader": 10
  },
  "samples": {
-  "P": 14,
-  "R": 19,
-  "meanNameLen": 11.2
+  "P": 25,
+  "R": 37,
+  "meanNameLen": 9.8
  }
 }

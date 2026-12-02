@@ -32,7 +32,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 
 const LOAD_SIM = path.join(__dirname, 'load-sim.js');
 const DEFAULT_TIERS = [20, 80, 200, 500];
@@ -65,8 +65,23 @@ function workersForTier(tier, threadBudget) {
 }
 
 // Rough commit/peak memory per child (MB) before any child has reported a real figure.
-function defaultMemEstimateMb(tier, isGroup = false) {
-  return Math.round(isGroup ? (200 + tier * 2.6) : (180 + tier * 2.0));
+// Accounts for post-Slice-5 696 KB Lua bundle + WASM linear-memory commit (~1.35x RSS on single runs).
+function defaultMemEstimateMb(tier, isGroup = false, groupSize = 5) {
+  return Math.round(isGroup ? (300 + tier * (3.2 + 1.55 * groupSize)) : (280 + tier * 5.0));
+}
+
+function availableMemMb() {
+  const physMb = os.freemem() / 1048576;
+  if (process.platform !== 'win32') return physMb;
+  try {
+    const out = execFileSync('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-Command',
+      '(Get-CimInstance Win32_OperatingSystem).FreeVirtualMemory',
+    ], { encoding: 'utf8', timeout: 3000, windowsHide: true }).trim();
+    const kb = Number(out);
+    if (Number.isFinite(kb) && kb > 0) return Math.min(physMb, kb / 1024);
+  } catch (_) { /* fall back to physical free RAM */ }
+  return physMb;
 }
 
 function parseList(str, what) {
@@ -210,12 +225,12 @@ function runJob(job, opts) {
 async function runMatrix(opts, log = () => {}) {
   const cores = os.cpus().length;
   const concurrency = opts.concurrency || cores;
-  const memBudgetMb = opts.memBudgetMb || Math.floor((os.freemem() / 1048576) * 0.85);
-  const memEst = new Map(); // `${tier}:${g<k>|s}` -> MB (max of observed*1.1 and default)
+  const memBudgetMb = opts.memBudgetMb || Math.min(17500, Math.floor(availableMemMb() * 0.78));
+  const memEst = new Map(); // `${tier}:${g<k>|s}` -> MB (max of observed commit and default)
   const estJob = (job) => {
     const isGroup = !!job.microGroup;
     const key = `${job.tier}:${isGroup ? 'g' + job.microGroup.length : 's'}`;
-    return memEst.get(key) || defaultMemEstimateMb(job.tier, isGroup);
+    return memEst.get(key) || defaultMemEstimateMb(job.tier, isGroup, isGroup ? job.microGroup.length : undefined);
   };
 
   const rtIdx = opts.passthrough.findIndex(x => x === '--runtime' || x.startsWith('--runtime='));
@@ -306,8 +321,9 @@ async function runMatrix(opts, log = () => {}) {
             if (maxRss) {
               const isGroup = !!job.microGroup;
               const key = `${job.tier}:${isGroup ? 'g' + job.microGroup.length : 's'}`;
-              const floorEst = defaultMemEstimateMb(job.tier, isGroup);
-              memEst.set(key, Math.max(floorEst, memEst.get(key) || 0, Math.round(maxRss * 1.02)));
+              const floorEst = defaultMemEstimateMb(job.tier, isGroup, isGroup ? job.microGroup.length : undefined);
+              const commitEst = Math.round(maxRss * (isGroup ? 1.08 : 1.35));
+              memEst.set(key, Math.max(floorEst, memEst.get(key) || 0, commitEst));
             }
           }
           done.push(res);
@@ -918,7 +934,7 @@ async function main(argv) {
 }
 
 module.exports = {
-  PROFILES, MICRO_EVENTS, MICRO_HORIZON_SEC, workersForTier, microWarnings, significance, runMatrix, summarize, microSummary, scalingSummary, checkBudgets, regressionBudgets,
+  PROFILES, MICRO_EVENTS, MICRO_HORIZON_SEC, workersForTier, defaultMemEstimateMb, microWarnings, significance, runMatrix, summarize, microSummary, scalingSummary, checkBudgets, regressionBudgets,
   renderTable, renderAll, renderFooter, renderCheck, parseArgs, parseList, COLUMNS,
 };
 

@@ -159,10 +159,11 @@ function avgSummaries(list) {
 }
 
 // Rough memory & work estimate for admission control and LPT scheduling in the worker pool.
+// Lua VMs commit ~4.6 MB each (WASM linear memory + 696 KB post-Slice-5 bundle); pool.js adds per-worker-thread commit.
 function memEstimateMB(sc) {
   const adopters = sc.players * sc.adoption.rate;
   const lua = sc.engine === 'lua' || (sc.engine === 'auto' && adopters <= sc.luaMaxAdopters);
-  return Math.round(lua ? 200 + adopters * 1.85 : 120 + adopters * 0.06);
+  return Math.round(lua ? 250 + adopters * 4.6 : 120 + adopters * 0.06);
 }
 function taskMeta(sc) {
   const adopters = Math.max(2, Math.min(sc.players, Math.round(sc.players * sc.adoption.rate)));
@@ -193,7 +194,7 @@ async function runSweep(args) {
       tasks.push({
         scenario: args.scenario, set: { ...args.set, ...over, seed: sc.seed }, addonDir: args.addonDir, ci,
         label: dims.map((d, i) => `${d.key}=${combo[i]}`).join(' ') + (seeds > 1 ? ` seed=${sc.seed}` : ''),
-        ...meta, heapMB: meta.memMB > 3500 ? Math.round(meta.memMB * 1.4) : undefined,
+        ...meta, heapMB: !meta.isLua && meta.memMB > 3500 ? Math.round(meta.memMB * 1.4) : undefined,
       });
     }
   });

@@ -122,7 +122,7 @@ function buildCalibrateTasks(scenario, set, seeds, addonDir, si = 0) {
         scenario, set: { ...set, seed: base.seed + k, engine }, addonDir, engine, si,
         isLua, adopters, estWork: (isLua ? 25 : 1) * adopters * base.duration,
         label: `${base.name} seed=${base.seed + k} ${engine}`,
-        memMB: isLua ? Math.round(250 + adopters * 1.0) : Math.round(120 + adopters * 0.06),
+        memMB: isLua ? Math.round(250 + adopters * 4.6) : Math.round(120 + adopters * 0.06),
       });
     }
   }
@@ -188,7 +188,11 @@ async function calibrate(args) {
   const base = loadScenario(args.scenario, args.set);
   if (args.fit) {
     if (!args.quiet) process.stderr.write('  fitting frame sizes from one Lua run ...');
-    const l = await runSimAsync(loadScenario(args.scenario, { ...args.set, engine: 'lua' }), { addonDir: args.addonDir });
+    const fitSet = { ...args.set, engine: 'lua' };
+    if (fitSet.versionMix === undefined && !base.versionMix) {
+      fitSet.versionMix = { cohorts: [{ id: 'v1', share: 1, v1Only: true }] };
+    }
+    const l = await runSimAsync(loadScenario(args.scenario, fitSet), { addonDir: args.addonDir });
     fs.writeFileSync(CAL_FILE, JSON.stringify({ fittedFrom: { scenario: base.name, players: base.players, seed: base.seed }, ...fitSizes(l) }, null, 1) + '\n');
     if (!args.quiet) process.stderr.write(` saved ${path.relative(process.cwd(), CAL_FILE)}\n`);
   }

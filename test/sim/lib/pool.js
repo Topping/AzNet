@@ -5,9 +5,32 @@
 
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 
 const RUN_JS = path.join(__dirname, '..', 'run.js');
+const LUA_WORKER_MB = 115;
+const DEFAULT_MAX_COMMIT_MB = 17500;
+
+let cachedAvailMB = null;
+function availableMemMB() {
+  if (cachedAvailMB !== null) return cachedAvailMB;
+  const physMB = os.freemem() / 1048576;
+  if (process.platform !== 'win32') { cachedAvailMB = physMB; return cachedAvailMB; }
+  try {
+    const out = execFileSync('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-Command',
+      '(Get-CimInstance Win32_OperatingSystem).FreeVirtualMemory',
+    ], { encoding: 'utf8', timeout: 3000, windowsHide: true }).trim();
+    const kb = Number(out);
+    if (Number.isFinite(kb) && kb > 0) { cachedAvailMB = Math.min(physMB, kb / 1024); return cachedAvailMB; }
+  } catch (_) { /* fall back to physical free RAM */ }
+  cachedAvailMB = physMB;
+  return cachedAvailMB;
+}
+
+function defaultMemBudgetMB() {
+  return Math.min(DEFAULT_MAX_COMMIT_MB, Math.floor(availableMemMB() * 0.78));
+}
 
 function overridesToArgv(set) {
   const out = [];
@@ -17,11 +40,15 @@ function overridesToArgv(set) {
   return out;
 }
 
-// Default concurrency: use all logical cores and keep estimated memory within 85% of free RAM.
+// Default concurrency: use all logical cores and keep estimated commit within safe budget.
 function autoJobs(nTasks, memPerJobMB = 1200) {
   const byCpu = Math.max(1, os.cpus().length);
-  const byMem = Math.max(1, Math.floor(os.freemem() * 0.85 / (memPerJobMB * 1048576)));
+  const byMem = Math.max(1, Math.floor(defaultMemBudgetMB() / memPerJobMB));
   return Math.max(1, Math.min(nTasks, byCpu, byMem));
+}
+
+function isLuaTask(task) {
+  return task.isLua != null ? Boolean(task.isLua) : Boolean(task.set && task.set.engine === 'lua');
 }
 
 // tasks: [{ scenario, set, addonDir, label, heapMB, isLua, adopters, estWork }].
@@ -30,7 +57,7 @@ function autoJobs(nTasks, memPerJobMB = 1200) {
 function runMany(tasks, opts = {}) {
   const defMem = opts.memPerJobMB || 1200;
   const totalCores = Math.max(1, opts.jobs || Number(process.env.AZNET_SIM_CORES) || os.cpus().length);
-  const memBudget = opts.memBudgetMB || os.freemem() * 0.85 / 1048576;
+  const memBudget = opts.memBudgetMB || defaultMemBudgetMB();
   const t0 = Date.now();
   const results = new Array(tasks.length);
   if (!tasks.length) {
@@ -39,26 +66,37 @@ function runMany(tasks, opts = {}) {
   const waiting = tasks.map((_, i) => i).sort((a, b) => (tasks[b].estWork || 0) - (tasks[a].estWork || 0));
   let running = 0, done = 0, memInUse = 0, threadsInUse = 0, peakParallel = 0;
 
-  const chooseThreads = (task, mem, freeCores) => {
-    const isLua = task.isLua != null ? task.isLua : (task.set && task.set.engine === 'lua');
-    if (!isLua) return 1;
+  const minTaskMem = (t) => (t.memMB || defMem) + (isLuaTask(t) ? LUA_WORKER_MB : 0);
+
+  const chooseThreads = (task, baseMem, freeCores) => {
+    if (!isLuaTask(task)) return 1;
+    if (task.set && task.set.luaWorkers != null) return Math.max(1, Math.min(freeCores, Number(task.set.luaWorkers)));
     const adopters = task.adopters || 200;
-    const maxUseful = Math.max(1, Math.min(totalCores, Math.floor(adopters / 48)));
+    const maxByMem = running === 0
+      ? totalCores
+      : Math.max(1, Math.floor((memBudget - memInUse - baseMem) / LUA_WORKER_MB));
+    const maxUseful = Math.max(1, Math.min(totalCores, maxByMem, Math.floor(adopters / 48)));
     if (maxUseful <= 1 || freeCores <= 1) return 1;
     const myWork = task.estWork || 1;
-    let remLuaWork = myWork, remAbs = 0, projMem = memInUse + mem;
+    let remLuaWork = myWork, remAbs = 0, projMem = memInUse + baseMem + LUA_WORKER_MB;
     for (const wi of waiting) {
       const wt = tasks[wi];
-      const wm = wt.memMB || defMem;
+      const wm = minTaskMem(wt);
       if (projMem + wm > memBudget) continue;
       projMem += wm;
-      const wLua = wt.isLua != null ? wt.isLua : (wt.set && wt.set.engine === 'lua');
-      if (wLua) remLuaWork += (wt.estWork || 1);
+      if (isLuaTask(wt)) remLuaWork += (wt.estWork || 1);
       else remAbs++;
     }
     const luaCores = Math.max(1, freeCores - Math.min(remAbs, Math.max(0, freeCores - 1)));
     const target = Math.max(1, Math.round(luaCores * (myWork / remLuaWork)));
-    return Math.max(1, Math.min(maxUseful, freeCores, target));
+    let chosen = Math.max(1, Math.min(maxUseful, freeCores, target));
+    const cap = Math.min(maxUseful, freeCores);
+    if (chosen < cap) {
+      const memAfter = memInUse + baseMem + chosen * LUA_WORKER_MB;
+      const anotherFits = waiting.some(wi => memAfter + minTaskMem(tasks[wi]) <= memBudget);
+      if (!anotherFits) chosen = cap;
+    }
+    return chosen;
   };
 
   return new Promise((resolve) => {
@@ -66,28 +104,29 @@ function runMany(tasks, opts = {}) {
       for (;;) {
         const freeCores = Math.max(0, totalCores - threadsInUse);
         if (!waiting.length || (running > 0 && freeCores < 1)) return;
-        const pos = waiting.findIndex(i => running === 0 || memInUse + (tasks[i].memMB || defMem) <= memBudget);
+        const pos = waiting.findIndex(i => running === 0 || memInUse + minTaskMem(tasks[i]) <= memBudget);
         if (pos < 0) return;
         const idx = waiting.splice(pos, 1)[0], task = tasks[idx];
-        const mem = task.memMB || defMem;
-        const needThreads = Math.max(1, chooseThreads(task, mem, Math.max(1, freeCores)));
-        memInUse += mem;
+        const baseMem = task.memMB || defMem;
+        const isLua = isLuaTask(task);
+        const needThreads = Math.max(1, chooseThreads(task, baseMem, Math.max(1, freeCores)));
+        const reservedMem = baseMem + (isLua ? needThreads * LUA_WORKER_MB : 0);
+        memInUse += reservedMem;
         threadsInUse += needThreads;
         const argv = [...process.execArgv];
         if (task.heapMB) argv.push(`--max-old-space-size=${task.heapMB}`);
         argv.push(RUN_JS, '--scenario', task.scenario, '--json', '--quiet', ...overridesToArgv(task.set), ...(task.extraArgs || []));
         if (task.addonDir) argv.push('--addon-dir', task.addonDir);
         const childEnv = { ...process.env, AZNET_SIM_CORES: String(needThreads) };
-        const isLua = task.isLua != null ? task.isLua : (task.set && task.set.engine === 'lua');
         if (isLua && !(task.set && task.set.luaWorkers != null)) childEnv.AZNET_LUA_WORKERS = String(needThreads);
-        const child = spawn(process.execPath, argv, { stdio: ['ignore', 'pipe', 'pipe'], env: childEnv });
+        const child = spawn(process.execPath, argv, { stdio: ['ignore', 'pipe', 'pipe'], env: childEnv, windowsHide: true });
         let out = '', err = '';
         child.stdout.on('data', (d) => { out += d; });
         child.stderr.on('data', (d) => { err += d; });
         running++;
         if (running > peakParallel) peakParallel = running;
         child.on('close', (code) => {
-          running--; done++; memInUse -= mem; threadsInUse -= needThreads;
+          running--; done++; memInUse -= reservedMem; threadsInUse -= needThreads;
           try { results[idx] = { task, summary: JSON.parse(out) }; }
           catch (_) {
             const lines = (err || out || `exit ${code}`).trim().split(/\r?\n/).filter(Boolean);
@@ -112,4 +151,4 @@ function poolLine(p) {
   return `${p.tasks} run(s) on ${p.jobs} worker process(es): ${p.wallSec}s wall, ${p.cpuSec}s CPU, ${p.avgCoresBusy} of ${p.logicalCores} logical cores busy on average`;
 }
 
-module.exports = { runMany, autoJobs, overridesToArgv, poolLine };
+module.exports = { runMany, autoJobs, overridesToArgv, poolLine, LUA_WORKER_MB, defaultMemBudgetMB };

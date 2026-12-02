@@ -339,7 +339,11 @@ class PartLuaEngine extends LuaEngine {
         this.created = [];
         vm.exec('__net(false)');
         this.lastPublished = -1;
+        this.currentPublishApp = it.app || 'scrolls';
+        this.currentPublishScope = it.scope || 'realm';
         if (publishes) this._luaPublish(vm, it, target);
+        this.currentPublishApp = null;
+        this.currentPublishScope = null;
         item = this.lastPublished;
         vm.exec('__net(true)');
         const created = this.created;
@@ -358,8 +362,10 @@ class PartLuaEngine extends LuaEngine {
       it.item = item;
       this._rememberLine(item, eline);
       const k = luaLit(kline), e = luaLit(eline);
+      const sc = it.scope || 'realm';
       for (const p of targets) {
         if (p === author) continue;
+        if (sc === 'guild' && (w.guild[p] < 0 || w.guild[p] !== w.guild[author])) continue;
         this._activate();
         if (this.vms[p]) this.vms[p].exec(`__seed(${k}, ${e})`);
       }
@@ -619,7 +625,14 @@ async function runSimParallel(sc, opts = {}) {
         if (publishes && r.item < 0) throw new Error(`lua-par: preseed failed for ${it.kind} by P${author}`);
         if (r.item < 0) continue;
         it.item = r.item;
-        for (const p of targets) if (p !== author) replayAct();
+        const scItem = it.scope || 'realm';
+        if (metrics.items[r.item]) metrics.items[r.item].scope = scItem;
+        for (const p of targets) {
+          if (p !== author) {
+            if (scItem === 'guild' && (world.guild[p] < 0 || world.guild[p] !== world.guild[author])) continue;
+            replayAct();
+          }
+        }
       }
     },
     login: (i, cold, t) => { metrics.onLogin(i, cold, t); if (trace) trace.onSession(i, 1, t); replayAct(); },
@@ -635,7 +648,11 @@ async function runSimParallel(sc, opts = {}) {
     publish: (a, actor, target, t) => {
       const r = replayAct();
       let item = target;
-      if (!a.change) { if (!r) throw new Error('lua-par: publish outcome missing'); item = r.item; }
+      if (!a.change) {
+        if (!r) throw new Error('lua-par: publish outcome missing');
+        item = r.item;
+        if (item >= 0 && metrics.items[item] && a.scope) metrics.items[item].scope = a.scope;
+      }
       if (trace && item >= 0) trace.onPublish(actor, item, t);
       return item;
     },

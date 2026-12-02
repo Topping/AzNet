@@ -49,30 +49,49 @@ function steps(out, quick) {
     ...meta,
   });
   return [unit, simTests,
-    { name: 'calibration gate', id: 'calibration', args: [SIM, '--calibrate-all', '--out', o('calibration')], kind: 'calibration', cores: Math.min(cores, scale(16)), memMB: 7500, jobFlag: '--jobs', priority: 2 },
-    ladder('ladder-lua', 'ladder 1-15% (Lua)', 'entangled-realm', '0.01,0.05,0.1,0.15', 3, ['--set', 'engine=lua'], { cores, memMB: 16000, jobFlag: '--jobs', priority: 3 }),
+    { name: 'calibration gate', id: 'calibration', args: [SIM, '--calibrate-all', '--out', o('calibration')], kind: 'calibration', cores: Math.min(cores, scale(16)), memMB: 11500, jobFlag: '--jobs', priority: 2 },
+    ladder('ladder-lua', 'ladder 1-15% (Lua)', 'entangled-realm', '0.01,0.05,0.1,0.15', 3, ['--set', 'engine=lua'], { cores, memMB: 17000, jobFlag: '--jobs', priority: 3 }),
     ladder('ladder-abstract', 'ladder 20-100%', 'entangled-realm', '0.2,0.5,1', 3, [], { cores: scale(6), memMB: 4500, jobFlag: '--jobs', priority: 1 }),
     ladder('degree-low', '5 friends online', 'entangled-realm-low', '0.05,0.15,0.5,1', 2, [], { cores: scale(4), memMB: 2000, jobFlag: '--jobs', priority: 1 }),
     ladder('degree-high', '25 friends online', 'entangled-realm-high', '0.05,0.15,0.5,1', 2, [], { cores: scale(6), memMB: 5500, jobFlag: '--jobs', priority: 1 }),
-    { name: 'standard profile', id: 'standard', args: [SIM, '--profile', 'standard', '--check', TARGETS, '--out', o('standard')], kind: 'budget', cores: Math.min(cores, scale(8)), memMB: 3800, jobFlag: '--jobs', priority: 1 },
+    { name: 'standard profile', id: 'standard', args: [SIM, '--profile', 'standard', '--check', TARGETS, '--out', o('standard')], kind: 'budget', cores: Math.min(cores, scale(8)), memMB: 5500, jobFlag: '--jobs', priority: 1 },
     { name: 'exploratory (Step 0)', id: 'exploratory', args: [SIM, '--profile', 'exploratory', '--out', o('exploratory')], kind: 'info', cores: Math.min(cores, scale(8)), memMB: 6000, jobFlag: '--jobs', priority: 1 },
     // The guard is generated from the full profile (10 seeds, micro-scenarios); checking it with fewer seeds
     // moves the tier means by a few percent and fails rows that did not regress, so use the same profile.
-    { name: 'load-sim guard', id: 'loadsim-guard', args: ['test/run-sims.js', '--profile', 'full', '--check', GUARD], kind: 'budget', cores, memMB: 16000, jobFlag: '--concurrency', priority: 4 },
+    { name: 'load-sim guard', id: 'loadsim-guard', args: ['test/run-sims.js', '--profile', 'full', '--check', GUARD], kind: 'budget', cores, memMB: 17000, jobFlag: '--concurrency', priority: 4 },
   ];
+}
+
+function availableMemMB() {
+  const physMB = os.freemem() / 1048576;
+  if (process.platform !== 'win32') return physMB;
+  try {
+    const out = execSync('powershell.exe -NoProfile -NonInteractive -Command "(Get-CimInstance Win32_OperatingSystem).FreeVirtualMemory"', { encoding: 'utf8', timeout: 3000, windowsHide: true }).trim();
+    const kb = Number(out);
+    if (Number.isFinite(kb) && kb > 0) return Math.min(physMB, kb / 1024);
+  } catch (_) { /* fall back to physical free RAM */ }
+  return physMB;
 }
 
 function run(step, out, grantedCores) {
   return new Promise((resolve) => {
     const t0 = Date.now();
-    const log = fs.createWriteStream(path.join(out, step.id + '.log'));
+    const logPath = path.join(out, step.id + '.log');
     let text = '';
+    let settled = false;
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      try { fs.writeFileSync(logPath, text); } catch (e) { text += `\n[gate log write error: ${e.message}]\n`; }
+      resolve({ ...step, code: code == null ? 1 : code, sec: (Date.now() - t0) / 1000, text });
+    };
     const argv = step.jobFlag && grantedCores ? [...step.args, step.jobFlag, String(grantedCores)] : step.args;
-    const child = spawn(process.execPath, argv, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
-    const take = (d) => { log.write(d); text += d.toString(); };
+    const child = spawn(process.execPath, argv, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const take = (d) => { text += d.toString(); };
     child.stdout.on('data', take);
     child.stderr.on('data', take);
-    child.on('close', (code) => { log.end(); resolve({ ...step, code, sec: (Date.now() - t0) / 1000, text }); });
+    child.on('error', (err) => { text += `\n[spawn error: ${err.message}]\n`; finish(1); });
+    child.on('close', finish);
   });
 }
 
@@ -151,7 +170,7 @@ async function main() {
   const mode = args.quick ? 'quick' : 'full';
   const t0 = Date.now();
   const cores = os.cpus().length;
-  const memBudgetMB = Math.floor((os.freemem() / 1048576) * 0.85);
+  const memBudgetMB = Math.min(18000, Math.floor(availableMemMB() * 0.80));
   const all = steps(args.out, args.quick);
   const results = new Array(all.length);
   if (args.quick) {
