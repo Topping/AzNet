@@ -8,8 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const harness = require('./harness-env');
-const { luaStr } = harness;
-const AZNET_FILES = ['Base.lua', 'Crypto.lua', 'Store.lua', 'Wire.lua', 'Sync.lua'];
+const { luaStr, AZNET_FILES } = harness;
 
 let testRt;
 const openWorlds = [];

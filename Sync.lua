@@ -980,7 +980,27 @@ local function enqueueBeacon(chatType, target, priority, dedupKey, peerHint, pre
         or (peerName ~= nil and state.peerUsesV1Digest and state.peerUsesV1Digest[peerName] == true)
     local v1Line = useV1Dig and Y.MakeBeacon(true, Wire.LocalFeatures())
         or (prebuiltV1 or Y.MakeBeacon(false, Wire.LocalFeatures()))
-    return Wire.Enqueue(v1Line, chatType, target, priority, dedupKey)
+    return Wire.Enqueue(v1Line, chatType, target, priority, dedupKey, nil, dedupKey and { replaceInPlace = true } or nil)
+end
+
+function Y.OnFeaturesChanged()
+    if not ready then return end
+    local mNow = A.MonoTime()
+    state.peerSentFeat = {}
+    for peerName in pairs(A.RealmDB().peers) do
+        local fb = state.friendBeacon[peerName]
+        if not fb then
+            state.friendBeacon[peerName] = { miss = 0, featDirty = true }
+        elseif (fb.miss or 0) == 0 then
+            fb.featDirty = true
+            fb.idleDg = nil
+            fb.at = nil
+            fb.nextAt = 0
+        end
+    end
+    if state.nextGuildBeacon then state.nextGuildBeacon = min(state.nextGuildBeacon, mNow + 0.5) end
+    if state.nextGroupBeacon then state.nextGroupBeacon = min(state.nextGroupBeacon, mNow + 0.5) end
+    if state.nextFriendsBeacon then state.nextFriendsBeacon = min(state.nextFriendsBeacon, mNow + 0.5) end
 end
 
 local function isCharFriend(peerName)
@@ -1811,6 +1831,7 @@ local function friendBeaconDue(name, myDigest, mNow, isActive)
     local now = A.Now()
     if p and p.offlineUntil and p.offlineUntil > now then return false end
     local fb = state.friendBeacon[name]
+    if fb and fb.featDirty then return true end
     if p and p.digest == myDigest and (p.lastSeen or 0) >= state.loginWallAt then
         if not isActive then return false end
         local step = (fb and fb.idleDg == myDigest) and (fb.idleStep or 0) or 0
@@ -1833,6 +1854,7 @@ local function noteFriendBeacon(name, mNow, myDigest, isActive)
         fb = { miss = 0 }
         state.friendBeacon[name] = fb
     end
+    fb.featDirty = nil
     if isIdleMatch then
         if fb.idleDg == myDigest then
             fb.idleStep = min(4, (fb.idleStep or 0) + 1)
@@ -2450,12 +2472,17 @@ local function handleV2Control(ent, chan, sender, arrivedAt)
         local learnedFeat = (b.feat and b.feat > 1 and Wire.HasFeat(b.feat, Wire.FEAT_LEGACY)) and b.feat or nil
         if chan == "GUILD" then
             state.guildPeerFeat[sender] = learnedFeat or state.guildPeerFeat[sender] or (Wire.FEAT_LEGACY + Wire.FEAT_V2)
+            if learnedFeat and Wire.GetPeerFeatures(sender) ~= Wire.FEAT_LEGACY then
+                Wire.SetPeerFeatures(sender, learnedFeat)
+            end
         elseif chan == "WHISPER" or chan == "BNET" then
             if learnedFeat then
                 Wire.SetPeerFeatures(sender, learnedFeat)
             elseif Wire.GetPeerFeatures(sender) == Wire.FEAT_LEGACY then
                 Wire.SetPeerFeatures(sender, Wire.FEAT_LEGACY + Wire.FEAT_V2)
             end
+        elseif isGroupChan(chan) and learnedFeat and Wire.GetPeerFeatures(sender) ~= Wire.FEAT_LEGACY then
+            Wire.SetPeerFeatures(sender, learnedFeat)
         end
         rememberPeerParts(state.peerParts, "peerPartsCount", sender, b.digest, b.parts)
         local peerBuckets = (b.count > 0 and b.bSum and b.bCnt) and { sums = b.bSum, cnts = b.bCnt } or nil
@@ -2644,7 +2671,12 @@ local function handlePayload(line, chan, sender, arrivedAt)
             state.peerIsV1[sender] = nil
             if chan == "GUILD" then
                 state.guildPeerFeat[sender] = verN
+                if Wire.GetPeerFeatures(sender) ~= Wire.FEAT_LEGACY then
+                    Wire.SetPeerFeatures(sender, verN)
+                end
             elseif chan == "WHISPER" or chan == "BNET" then
+                Wire.SetPeerFeatures(sender, verN)
+            elseif isGroupChan(chan) and Wire.GetPeerFeatures(sender) ~= Wire.FEAT_LEGACY then
                 Wire.SetPeerFeatures(sender, verN)
             end
         end
@@ -4104,13 +4136,592 @@ function A.Stats()
 end
 
 -------------------------------------------------------------------------------
+--  Forever 1.60.1 Platform Probe (`AzNet.RunPlatformProbe` & `/aznet probe`)
+-------------------------------------------------------------------------------
+do
+    local byte, char, rep = string.byte, string.char, string.rep
+    local probeState = {
+        seq = 0,
+        active = false,
+        inCall = false,
+        quiet = false,
+        startedMono = -999,
+        startedClk = 0,
+        clkFn = nil,
+        slots = {},
+        bnetSlot = nil,
+        lastReport = nil,
+        onLoopback = nil,
+    }
+
+    local function selectClock()
+        if type(debugprofilestop) == "function" then
+            local ok0, v0 = pcall(debugprofilestop)
+            local ok1, v1 = pcall(debugprofilestop)
+            if ok0 and ok1 and type(v0) == "number" and type(v1) == "number" and v1 == v1 and (v1 > v0 or v1 > 0) then
+                return function()
+                    local ok, v = pcall(debugprofilestop)
+                    return (ok and type(v) == "number") and v or 0
+                end, "debugprofilestop"
+            end
+        end
+        if type(os) == "table" and type(os.clock) == "function" then
+            local okC, vc = pcall(os.clock)
+            if okC and type(vc) == "number" then
+                return function()
+                    local ok, v = pcall(os.clock)
+                    return (ok and type(v) == "number") and (v * 1000) or 0
+                end, "os.clock"
+            end
+        end
+        return function() return A.MonoTime() * 1000 end, "GetTime"
+    end
+
+    local function handleProbeLoopback(prefix, text, chan)
+        if prefix ~= A.PREFIX or not probeState.active then return false end
+        local mNow = A.MonoTime()
+        if mNow - (probeState.startedMono or -999) > 15.0 then
+            probeState.active = false
+            return false
+        end
+        local repObj = probeState.lastReport
+        if not repObj then return false end
+
+        if chan == "BNET" and probeState.bnetSlot and not probeState.bnetSlot.received then
+            local bs = probeState.bnetSlot
+            bs.received = true
+            bs.exact = (text == bs.frame)
+            if repObj.bnet then
+                repObj.bnet.loopbackReceived = true
+                repObj.bnet.loopbackExact = bs.exact
+            end
+            if not (repObj.loopback and repObj.loopback.pending) then
+                probeState.active = false
+            end
+            return true
+        end
+
+        if chan ~= "WHISPER" then return false end
+        local matched = nil
+        for i = 1, #probeState.slots do
+            local sl = probeState.slots[i]
+            if not sl.received and sl.sentOk and text == sl.frame then
+                matched = sl
+                break
+            end
+        end
+        if not matched then
+            for i = 1, #probeState.slots do
+                local sl = probeState.slots[i]
+                if not sl.received and sl.sentOk then
+                    matched = sl
+                    break
+                end
+            end
+        end
+        if not matched then return false end
+
+        matched.received = true
+        matched.receivedLen = #text
+        matched.exact = (text == matched.frame)
+        local unm = Wire.Unmask(text)
+        matched.rawExact = (unm == matched.raw)
+
+        local lb = repObj.loopback
+        if lb then
+            local recvN, exactN, pendN = 0, 0, 0
+            for i = 1, #probeState.slots do
+                local sl = probeState.slots[i]
+                if sl.sentOk then
+                    if sl.received then
+                        recvN = recvN + 1
+                        if sl.exact and sl.rawExact then exactN = exactN + 1 end
+                    else
+                        pendN = pendN + 1
+                    end
+                end
+            end
+            lb.recvCount = recvN
+            lb.exactCount = exactN
+            lb.pending = (pendN > 0)
+            lb.allExact = (lb.sentCount > 0 and exactN == lb.sentCount and pendN == 0)
+            local nowClk = probeState.clkFn and probeState.clkFn() or (mNow * 1000)
+            lb.lastLatencyMs = max(0, nowClk - (probeState.startedClk or nowClk))
+            if pendN == 0 and (not probeState.bnetSlot or probeState.bnetSlot.received) then
+                probeState.active = false
+            end
+            if pendN == 0 and not probeState.inCall then
+                if not probeState.quiet then
+                    A.Print(format("probe loopback: %s (%d/%d frames byte-exact, %.2f ms)",
+                        lb.allExact and "PASS" or "FAIL", exactN, lb.sentCount, lb.lastLatencyMs or 0))
+                end
+                if type(probeState.onLoopback) == "function" then
+                    pcall(probeState.onLoopback, repObj)
+                end
+            end
+        end
+        return true
+    end
+
+    if Wire.SetProbeReceiver then
+        Wire.SetProbeReceiver(handleProbeLoopback)
+    end
+
+    local function buildHigh128()
+        local t = {}
+        for v = 128, 255 do t[#t + 1] = char(v) end
+        return concat(t)
+    end
+
+    local function buildBNetProbeFrame(sz, token)
+        sz = max(16, floor(sz))
+        local hdr = "AZPB:" .. token .. ":|Hitem:1|h[P]|h|\000\001\t\n\128\200\254"
+        if sz <= (Wire.MAX_FRAME or 250) then
+            local targetRaw = max(8, sz - 1)
+            local bodyCap = max(1, targetRaw - 3)
+            local body = sub(hdr .. rep("B\195\169|", bodyCap), 1, bodyCap)
+            local ctl = Wire.EncodeControl(Wire.X.GREASE, body)
+            while #ctl > targetRaw and #body > 1 do
+                body = sub(body, 1, #body - 1)
+                ctl = Wire.EncodeControl(Wire.X.GREASE, body)
+            end
+            local masked = Wire.Mask(ctl)
+            if masked then return masked end
+        end
+        local safeHdr = "\003AZPBN:" .. token .. ":|cffff8000|\t\n\128\254\255:"
+        if #safeHdr >= sz then return sub(safeHdr, 1, sz) end
+        return safeHdr .. rep("\201|", floor((sz - #safeHdr) / 2)) .. rep("Z", (sz - #safeHdr) % 2)
+    end
+
+    function A.GetLastProbeReport()
+        return probeState.lastReport
+    end
+
+    function A.RunPlatformProbe(opts)
+        if not ready then return nil, "not_ready" end
+        if opts ~= nil and (A.IsSecret(opts) or type(opts) ~= "table") then
+            return nil, "options table required"
+        end
+        local clk, clkSrc = selectClock()
+        local tStart = clk()
+        local mNow = A.MonoTime()
+        local nowWall = A.Now()
+        local quiet = (opts and opts.quiet == true) or false
+        probeState.seq = (probeState.seq + 1) % 100000
+        local tok = tostring(probeState.seq)
+
+        -- 1. Framing & byte-escape synchronous self-checks (0x00, 0x01, |, high bytes, 248B escape, 249B nomask)
+        local hi128 = buildHigh128()
+        local nastyRaw = "\000\001|\t\n\r~\127|Hitem:19019|h[Thunderfury]|h|cffff8000\192\128\254\255" .. sub(hi128, 1, 64)
+        local nastyMasked = Wire.Mask(nastyRaw)
+        local nastyExact = (type(nastyMasked) == "string"
+            and #nastyMasked == #nastyRaw + 1
+            and byte(nastyMasked, 1) >= 128
+            and not find(nastyMasked, "\000", 1, true)
+            and Wire.Unmask(nastyMasked) == nastyRaw)
+        local r248 = hi128 .. "\000\001|\t\n\r~" .. rep("x", 248 - 128 - 7)
+        local f248 = Wire.Mask(r248)
+        local esc248Ok = (type(f248) == "string"
+            and #f248 == 250
+            and byte(f248, 1) == Wire.FRAME_ESC
+            and not find(f248, "\000", 1, true)
+            and Wire.Unmask(f248) == r248)
+        local f249, why249 = Wire.Mask(hi128 .. rep("y", 249 - 128))
+        local nomask249Ok = (f249 == nil and why249 == "nomask")
+        local framingOk = nastyExact and esc248Ok and nomask249Ok
+
+        -- 2. AzText + AzTextModel_o2m synchronous round-trip, fallback, & bomb-cap checks + micro-bench
+        local azInfo = {
+            ok = false, modelId = 5, modelLoadMs = 0,
+            englishExact = false, utf8PipeExact = false, highByteExact = false,
+            controlFallbackOk = false, incompressibleFallbackOk = false, bombRejectedOk = false,
+            ratio = 1,
+        }
+        local azEncMs, azDecMs = 0, 0
+        if A.AzText and type(A.AzText.EnsureLoaded) == "function" then
+            local tl0 = clk()
+            local M5 = A.AzText.EnsureLoaded(5)
+            azInfo.modelLoadMs = max(0, clk() - tl0)
+            if M5 then
+                local rawTitle = "LFG Scarlet Monastery Cathedral need tank and healer"
+                local rawBody = "Looking for group in Stormwind for dungeon run! Whisper for invite, selling enchant materials and portal after raid."
+                local pkTitle, pkBody = A.PackText(rawTitle), A.PackText(rawBody)
+                local te0 = clk()
+                local cEng
+                for _ = 1, 3 do cEng = A.AzText.Encode(M5, { 1, pkTitle, 2, pkBody }) end
+                azEncMs = max(0, clk() - te0) / 3
+                local dEng
+                if cEng and not find(cEng, "\000", 1, true) then
+                    local td0 = clk()
+                    for _ = 1, 3 do dEng = A.AzText.Decode(M5, cEng, { 1, 2 }, { 400, 1400 }, 1400) end
+                    azDecMs = max(0, clk() - td0) / 3
+                    azInfo.ratio = #cEng / max(1, #rawTitle + #rawBody)
+                end
+                azInfo.englishExact = (type(dEng) == "table" and dEng[1] == pkTitle and dEng[2] == pkBody and #cEng < (#pkTitle + #pkBody))
+
+                local utfRaw = "WTS |cffff8000|Hitem:19019:0:0:0|h[Thunderfury]|h|r | pipe ~ \195\132\195\150\195\156\195\159 caf\195\169 \208\191\209\128\208\184\208\178\208\181\209\130"
+                local utfPack = A.PackText(A.SanitizeText(utfRaw, 500, true)) .. "|rawpipe~/~~"
+                local cUtf = A.AzText.Encode(M5, { 3, utfPack })
+                local dUtf = cUtf and A.AzText.Decode(M5, cUtf, { 3 }, { 1400 }, 1400) or nil
+                azInfo.utf8PipeExact = (type(dUtf) == "table" and dUtf[1] == utfPack)
+
+                local all2to255 = {}
+                for b = 2, 255 do all2to255[#all2to255 + 1] = char(b) end
+                local hiStr = concat(all2to255)
+                local cHi = A.AzText.Encode(M5, { 3, hiStr })
+                local dHi = (cHi and not find(cHi, "\000", 1, true)) and A.AzText.Decode(M5, cHi, { 3 }, { 1400 }, 1400) or nil
+                azInfo.highByteExact = (type(dHi) == "table" and dHi[1] == hiStr)
+
+                local cNul = A.AzText.Encode(M5, { 3, "bad\000byte" })
+                local cOne = A.AzText.Encode(M5, { 3, "bad\001byte" })
+                local id = Store.EnsureIdentity()
+                local pubRaw = A.B64Decode(id.pub)
+                local fakeE16, fakeS = rep("e", 16), rep("s", 16)
+                local savedW, savedA = Wire.FEAT_AZTEXT, A.FEAT_AZTEXT
+                local okFb, ctrlCoded, ctrlRound, incCoded, incNoExpand = pcall(function()
+                    Wire.FEAT_AZTEXT, A.FEAT_AZTEXT = true, true
+                    local itCtrl = {
+                        kind = "P", scope = "realm", app = "scrolls", board = "tavern",
+                        author = id.author, ts = nowWall, pow = "A", pub = pubRaw, e16 = fakeE16, s = fakeS,
+                        title = "Ctrl", body = "has\001byte|ok", tags = "",
+                    }
+                    local bCtrl, _, _, wCoded = Wire.EncodeItem(itCtrl, { now = nowWall, text = { id = 5, M = M5 } }, Wire.NewFrameState())
+                    local decCtrl = bCtrl and Wire.DecodeFrame(Wire.Mask(bCtrl), { now = nowWall }) or nil
+                    local cRound = (decCtrl and decCtrl[1] and decCtrl[1].it and decCtrl[1].it.body == "has\001byte|ok") or false
+
+                    local incIt = {
+                        kind = "P", scope = "realm", app = "scrolls", board = "tavern",
+                        author = id.author, ts = nowWall, pow = "A", pub = pubRaw, e16 = fakeE16, s = fakeS,
+                        title = "\250\251\252", body = "\240\241\242\243\244\245", tags = "",
+                    }
+                    local bLit = Wire.EncodeItem(incIt, { now = nowWall, text = nil }, Wire.NewFrameState())
+                    local bTry, _, _, iCoded = Wire.EncodeItem(incIt, { now = nowWall, text = { id = 5, M = M5 } }, Wire.NewFrameState())
+                    return wCoded, cRound, iCoded, (bLit ~= nil and bTry ~= nil and #bTry <= #bLit)
+                end)
+                Wire.FEAT_AZTEXT, A.FEAT_AZTEXT = savedW, savedA
+                azInfo.controlFallbackOk = (cNul == nil and cOne == nil and okFb and ctrlCoded == false and ctrlRound == true)
+                azInfo.incompressibleFallbackOk = (okFb and incCoded == false and incNoExpand == true)
+
+                local cBomb = A.AzText.Encode(M5, { 3, rep("the ", 365) }) -- 1460 B (> TEXT_CAP = 1400)
+                local dBomb, bombErr = nil, nil
+                if cBomb then dBomb, bombErr = A.AzText.Decode(M5, cBomb, { 3 }, { 3000 }) end
+                azInfo.bombRejectedOk = (cBomb ~= nil and dBomb == nil and bombErr == "decode cap")
+
+                azInfo.ok = azInfo.englishExact and azInfo.utf8PipeExact and azInfo.highByteExact
+                    and azInfo.controlFallbackOk and azInfo.incompressibleFallbackOk and azInfo.bombRejectedOk
+            end
+        end
+
+        -- 3. Lua 5.1 `unpack(t, i, i+199)` boundary & C-`bit` signed/unsigned 32-bit verification
+        local uFn = unpack or table.unpack
+        local unpack200Ok = false
+        if type(uFn) == "function" then
+            local arr = {}
+            for i = 1, 1400 do arr[i] = (i - 1) % 256 end
+            local parts = {}
+            local okU = pcall(function()
+                for i = 1, 1400, 200 do
+                    parts[#parts + 1] = char(uFn(arr, i, min(1400, i + 199)))
+                end
+            end)
+            local s1400 = okU and concat(parts) or ""
+            local midOk, midStr = pcall(function() return char(uFn(arr, 201, 400)) end)
+            if #s1400 == 1400 and midOk and type(midStr) == "string" and #midStr == 200 then
+                unpack200Ok = (byte(s1400, 1) == 0 and byte(s1400, 200) == 199
+                    and byte(s1400, 201) == 200 and byte(s1400, 256) == 255
+                    and byte(s1400, 1400) == (1399 % 256) and sub(s1400, 201, 400) == midStr)
+            end
+        end
+
+        local bitTbl = rawget(_G, "bit")
+        local bit32Tbl = rawget(_G, "bit32")
+        local bitAvail = (type(bitTbl) == "table" and type(bitTbl.bxor) == "function" and type(bitTbl.rshift) == "function" and type(bitTbl.band) == "function")
+        local bitSigned32, bitRshiftLogical, bitVectorsOk = nil, nil, true
+        if bitAvail then
+            local okB, s32, rLog, vecOk = pcall(function()
+                local top = bitTbl.lshift and bitTbl.lshift(1, 31) or bitTbl.bxor(2147483648, 0)
+                local signed = (top < 0)
+                local rs1 = bitTbl.rshift(top, 31)
+                local rsNeg = bitTbl.rshift(-1, 1)
+                local logical = (rs1 == 1 and rsNeg == 2147483647)
+                local x1 = bitTbl.bxor(0xDEADBEEF, 0x12345678) % 4294967296
+                local a1 = bitTbl.band(0xFFFFFFFF, 0x800000FF) % 4294967296
+                return signed, logical, (x1 == 3432638615 and a1 == 2147483903 and logical)
+            end)
+            if okB then
+                bitSigned32, bitRshiftLogical, bitVectorsOk = s32, rLog, vecOk
+            else
+                bitVectorsOk = false
+            end
+        end
+        local tSha0 = clk()
+        local shaHex = Crypto.SHA256Hex("abc")
+        local sha256Ms = max(0, clk() - tSha0)
+        local sha256Ok = (shaHex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        local luaInfo = {
+            ok = unpack200Ok and bitVectorsOk and sha256Ok,
+            version = type(_VERSION) == "string" and _VERSION or "unknown",
+            unpack200Ok = unpack200Ok,
+            hasGlobalUnpack = (type(rawget(_G, "unpack")) == "function"),
+            hasTableUnpack = (type(table) == "table" and type(table.unpack) == "function"),
+            bitAvailable = bitAvail,
+            bit32Available = (type(bit32Tbl) == "table"),
+            bitSigned32 = bitSigned32,
+            bitRshiftLogical = bitRshiftLogical,
+            bitVectorsOk = bitVectorsOk,
+            sha256Ok = sha256Ok,
+        }
+
+        -- 4. GCS & Wire-v2 single-frame micro-benchmarks (< 5 ms total)
+        local gcsHks = probeState.gcsHks
+        if not gcsHks then
+            gcsHks = {}
+            local s1, s2 = 0x12345678, 0x9E3779B9
+            for i = 1, 64 do
+                local b = {}
+                for j = 1, 9 do
+                    s1 = (s1 * 1103515245 + 12345 + i * 97 + j) % 2147483648
+                    s2 = (s2 * 1664525 + 1013904223 + j) % 4294967296
+                    b[j] = (floor(s1 / 65536) + floor(s2 / 16777216)) % 256
+                end
+                gcsHks[i] = char(b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9])
+            end
+            probeState.gcsHks = gcsHks
+        end
+        local tg0 = clk()
+        local gBits, gDec
+        for _ = 1, 3 do
+            gBits = Store.GcsBuild(gcsHks, 6, 0x4242)
+            gDec = gBits and Store.GcsDecode(gBits, 64, 6, 0x4242) or nil
+        end
+        local gcsBuildMs = max(0, clk() - tg0) / 3
+        local tq0 = clk()
+        local gHits = 0
+        if gDec then
+            for i = 1, 64 do if Store.GcsHas(gDec, gcsHks[i]) then gHits = gHits + 1 end end
+        end
+        local gcsQueryUs = (max(0, clk() - tq0) * 1000) / 64
+
+        local id = Store.EnsureIdentity()
+        local sampleWire = Store.BuildBodyWire("P", { app = "scrolls", board = "tavern", title = "ProbeTitle", body = "Probe v2 pack/unpack micro-benchmark body" })
+        local sampleSig = A.B64Encode(rep("e", 16) .. rep("s", 16))
+        local sampleIt = Wire.FromV1({
+            kind = "P", scope = "realm", author = id.author, kid = id.kid, pub = id.pub,
+            ts = nowWall, pow = "A", sig = sampleSig, wire = sampleWire,
+        })
+        local tw0 = clk()
+        local wFrames
+        for _ = 1, 5 do
+            wFrames = sampleIt and Wire.Pack({ { it = sampleIt, t = 0, now = nowWall } }, { now = nowWall, sender = id.author }, {}) or nil
+        end
+        local wirePackMs = max(0, clk() - tw0) / 5
+        local tu0 = clk()
+        local wDec
+        if wFrames and wFrames[1] then
+            for _ = 1, 5 do wDec = Wire.DecodeFrame(wFrames[1], { now = nowWall, sender = id.author }) end
+        end
+        local wireUnpackMs = max(0, clk() - tu0) / 5
+        local benchOk = (gHits == 64 and wDec ~= nil and wDec[1] ~= nil and wDec[1].t == "item")
+
+        -- 5. Loopback `SendAddonMessage("WHISPER", self)` pass-through probe (sync or async arrival)
+        local me = A.PlayerFullName()
+        local canSendAddon = (C_ChatInfo ~= nil and type(C_ChatInfo.SendAddonMessage) == "function")
+        local lbRaw1 = "\127AZP1:" .. tok .. ":\000\001|\t\n\r~|Hitem:19019|h[TF]|h|cffff8000\192\128\254" .. sub(hi128, 1, 96)
+        local lbFrame1 = Wire.Mask(lbRaw1)
+        local lbPad2Len = max(1, 248 - 128 - (14 + #tok))
+        local lbRaw2 = "\127AZP2:" .. tok .. ":\000\001|\t\n\r|" .. hi128 .. rep("p", lbPad2Len)
+        lbRaw2 = sub(lbRaw2, 1, 248)
+        local lbFrame2 = Wire.Mask(lbRaw2)
+
+        local report = {
+            ok = framingOk and azInfo.ok and luaInfo.ok and benchOk,
+            at = nowWall,
+            monoAt = mNow,
+            clockSource = clkSrc,
+            totalMs = 0,
+            azTextEnabled = A.IsAzTextEnabled(),
+            localFeatures = Wire.LocalFeatures(),
+            framing = {
+                ok = framingOk,
+                nastyExact = nastyExact,
+                esc248Ok = esc248Ok,
+                nomask249Ok = nomask249Ok,
+            },
+            azText = azInfo,
+            lua = luaInfo,
+            bench = {
+                ok = benchOk,
+                sha256Ms = sha256Ms,
+                azTextEncodeMs = azEncMs,
+                azTextDecodeMs = azDecMs,
+                gcsBuildMs = gcsBuildMs,
+                gcsQueryUs = gcsQueryUs,
+                wirePackMs = wirePackMs,
+                wireUnpackMs = wireUnpackMs,
+            },
+            loopback = {
+                supported = canSendAddon,
+                target = me,
+                sentCount = 0,
+                recvCount = 0,
+                exactCount = 0,
+                allExact = false,
+                pending = false,
+                sendResults = {},
+                lastLatencyMs = nil,
+            },
+            bnet = {
+                available = false,
+                api = "none",
+                status = "unavailable",
+                targetId = nil,
+                returnType = nil,
+                returnCode = nil,
+                maxSafeBytes = nil,
+                sizeResults = nil,
+                loopbackReceived = false,
+                loopbackExact = nil,
+            },
+        }
+
+        probeState.slots = {}
+        probeState.bnetSlot = nil
+        probeState.startedMono = mNow
+        probeState.startedClk = clk()
+        probeState.clkFn = clk
+        probeState.quiet = quiet
+        probeState.onLoopback = opts and opts.onLoopback or nil
+        probeState.lastReport = report
+        probeState.inCall = true
+
+        local okIo, ioErr = pcall(function()
+            if opts == nil or opts.loopback ~= false then
+                if canSendAddon and lbFrame1 and lbFrame2 then
+                    probeState.slots[1] = { frame = lbFrame1, raw = lbRaw1, sentOk = true, received = false }
+                    probeState.slots[2] = { frame = lbFrame2, raw = lbRaw2, sentOk = true, received = false }
+                    probeState.active = true
+                    local sentN = 0
+                    for idxS = 1, 2 do
+                        local sl = probeState.slots[idxS]
+                        local okS, resS = pcall(C_ChatInfo.SendAddonMessage, A.PREFIX, sl.frame, "WHISPER", me)
+                        report.loopback.sendResults[idxS] = okS and resS or ("err:" .. tostring(resS))
+                        local accepted = okS and (resS == nil or resS == true or resS == 0)
+                        sl.sentOk = accepted
+                        if accepted then sentN = sentN + 1 end
+                    end
+                    report.loopback.sentCount = sentN
+                    local pendN = 0
+                    for idxS = 1, 2 do
+                        local sl = probeState.slots[idxS]
+                        if sl.sentOk and not sl.received then pendN = pendN + 1 end
+                    end
+                    report.loopback.pending = (pendN > 0)
+                    report.loopback.allExact = (sentN > 0 and report.loopback.exactCount == sentN and pendN == 0)
+                    if sentN == 0 then probeState.active = false end
+                end
+            end
+
+            -- 6. `C_BattleNet.SendGameData` / `BNSendGameData` availability, return-code & payload size check
+            local hasModernBN = (C_BattleNet ~= nil and type(C_BattleNet.SendGameData) == "function")
+            local hasLegacyBN = (type(BNSendGameData) == "function")
+            local bnFn = hasModernBN and C_BattleNet.SendGameData or (hasLegacyBN and BNSendGameData or nil)
+            report.bnet.available = (bnFn ~= nil)
+            report.bnet.api = hasModernBN and "C_BattleNet.SendGameData" or (hasLegacyBN and "BNSendGameData" or "none")
+            if bnFn then
+                local targetId = opts and A.Num(opts.bnetTarget) or nil
+                if not targetId and not (opts and opts.probeBNet == false) then
+                    for _, gId in pairs(Y.ScanBNetFriends()) do
+                        if type(gId) == "number" and gId > 0 then targetId = gId; break end
+                    end
+                end
+                if opts and opts.probeBNet == false and not targetId then
+                    report.bnet.status = "skipped"
+                elseif not targetId then
+                    report.bnet.status = "no_bnet_peer"
+                else
+                    report.bnet.targetId = targetId
+                    local sizes = (opts and type(opts.bnetSizes) == "table" and #opts.bnetSizes > 0) and opts.bnetSizes or { 250 }
+                    local sRes, maxSafe = {}, 0
+                    for i = 1, min(8, #sizes) do
+                        local sz = A.Num(sizes[i]) and max(16, floor(sizes[i])) or 250
+                        local bf = buildBNetProbeFrame(sz, tok .. "_" .. tostring(i))
+                        if i == 1 then
+                            probeState.bnetSlot = { frame = bf, received = false }
+                            probeState.active = true
+                        end
+                        local okB, resB = pcall(bnFn, targetId, A.PREFIX, bf)
+                        local rType = okB and type(resB) or "error"
+                        local pass = okB and (resB == true or resB == 0)
+                        sRes[#sRes + 1] = { bytes = #bf, ok = pass, returnType = rType, returnCode = okB and resB or tostring(resB) }
+                        if i == 1 then
+                            report.bnet.returnType = rType
+                            report.bnet.returnCode = okB and resB or tostring(resB)
+                            if not pass then probeState.bnetSlot = nil end
+                        end
+                        if pass then
+                            if #bf > maxSafe then maxSafe = #bf end
+                        else
+                            if not okB then
+                                report.bnet.status = "error"
+                            elseif resB == 3 or resB == 8 then
+                                report.bnet.status = "throttled"
+                            else
+                                report.bnet.status = "rejected"
+                            end
+                            break
+                        end
+                    end
+                    report.bnet.sizeResults = sRes
+                    report.bnet.maxSafeBytes = maxSafe
+                    if report.bnet.status == "unavailable" then
+                        report.bnet.status = (maxSafe > 0) and "ok" or "rejected"
+                    end
+                end
+            end
+        end)
+        probeState.inCall = false
+        if not okIo then
+            probeState.active = false
+            error(ioErr)
+        end
+        if not report.loopback.pending and (not probeState.bnetSlot or probeState.bnetSlot.received or report.bnet.status ~= "ok") then
+            probeState.active = false
+        end
+        report.totalMs = max(0, clk() - tStart)
+        if report.loopback.sentCount > 0 and not report.loopback.pending and type(probeState.onLoopback) == "function" then
+            pcall(probeState.onLoopback, report)
+        end
+
+        if not quiet then
+            local lbStatus = (not report.loopback.supported and "no_api")
+                or (report.loopback.allExact and format("PASS(%d/%d)", report.loopback.exactCount, report.loopback.sentCount))
+                or (report.loopback.pending and format("WAIT(%d/%d)", report.loopback.recvCount, report.loopback.sentCount))
+                or format("FAIL(%d/%d)", report.loopback.exactCount, report.loopback.sentCount)
+            A.Print(format("probe %s (%.2fms, %s) · frame=%s · aztext=%s(ratio=%.2f, on=%s) · loopback=%s",
+                report.ok and "PASS" or "FAIL", report.totalMs, report.clockSource,
+                report.framing.ok and "ok" or "FAIL",
+                report.azText.ok and "ok" or "FAIL", report.azText.ratio or 0, tostring(report.azTextEnabled),
+                lbStatus))
+            A.Print(format("probe bnet=%s(%s, ret=%s:%s, max=%sB) · lua=%s(unpack200=%s, bit=%s/%s) · bench az=%.2f/%.2fms gcs=%.2fms wire=%.2f/%.2fms",
+                report.bnet.status, report.bnet.api, tostring(report.bnet.returnType), tostring(report.bnet.returnCode), tostring(report.bnet.maxSafeBytes or "-"),
+                report.lua.version, tostring(report.lua.unpack200Ok),
+                tostring(report.lua.bitAvailable), report.lua.bitSigned32 == nil and "-" or (report.lua.bitSigned32 and "s32" or "u32"),
+                report.bench.azTextEncodeMs, report.bench.azTextDecodeMs, report.bench.gcsBuildMs,
+                report.bench.wirePackMs, report.bench.wireUnpackMs))
+        end
+
+        return report
+    end
+end
+
+-------------------------------------------------------------------------------
 --  Frame Driver & Slash Commands
 -------------------------------------------------------------------------------
 _G["SLASH_AZNET1"] = "/aznet"
 SlashCmdList = SlashCmdList or {}
 SlashCmdList.AZNET = function(msg)
     msg = string.lower(string.gsub(msg or "", "^%s*(.-)%s*$", "%1"))
-    if (msg == "sync" or msg == "gc" or msg == "off" or msg == "on") and not ready then
+    if (msg == "sync" or msg == "gc" or msg == "off" or msg == "on" or msg == "probe") and not ready then
         A.Print("AzNet is not ready yet (waiting for PLAYER_LOGIN).")
         return
     end
@@ -4120,6 +4731,8 @@ SlashCmdList.AZNET = function(msg)
     elseif msg == "gc" then
         Store.GarbageCollect()
         A.Print("storage garbage collection complete.")
+    elseif msg == "probe" then
+        A.RunPlatformProbe()
     elseif msg == "peers" then
         local peers = Y.Peers()
         if #peers == 0 then A.Print("no mesh peers discovered yet.") return end

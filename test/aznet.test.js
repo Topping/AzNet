@@ -6,8 +6,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 
 const harness = require('./harness-env');
-const { luaStr } = harness;
-const AZNET_FILES = ['Base.lua', 'Crypto.lua', 'Store.lua', 'Wire.lua', 'Sync.lua'];
+const { luaStr, AZNET_FILES } = harness;
 
 let testRt;
 const openBuses = [];
@@ -1703,4 +1702,151 @@ test('25. Slice 3 Mixed v1 <-> v2 peer interoperability and deterministic malfor
   end)()`);
   assert.deepEqual(fuzzRes, { acceptedDelta: 0, fails: 0 });
 });
+
+test('26. Slice 5 AzText + AzTextModel_o2m round-trip, zero globals, Tx=0 fallback, 0x00/0x01/high-byte safety, & <=1400B bomb cap', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: 'G1' });
+  const r = alice.json(`(function()
+    local A, C, S, W, T = AzNet, AzNet.Crypto, AzNet.Store, AzNet.Wire, AzNet.AzText
+    local noGlobals = (rawget(_G, "AzText") == nil and rawget(_G, "AzTextModels") == nil)
+    local defOff = (A.FEAT_AZTEXT == false and W.FEAT_AZTEXT == false and not A.IsAzTextEnabled() and W.LocalFeatures() == 11)
+    local M5 = assert(T.EnsureLoaded(5))
+    local engT = A.PackText("LFG Scarlet Monastery Cathedral need tank and healer")
+    local engB = A.PackText("Looking for group in Stormwind for dungeon run! Whisper for invite, selling enchant mats and portal after raid.")
+    local cEng = assert(T.Encode(M5, { 1, engT, 2, engB }))
+    local dEng = assert(T.Decode(M5, cEng, { 1, 2 }, { 400, 1400 }))
+    local long1300 = string.rep(A.PackText("Looking for group in Orgrimmar and Stormwind for raid! "), 75):sub(1, 1300)
+    local d1300 = assert(T.Decode(M5, assert(T.Encode(M5, { 3, long1300 })), { 3 }, { 1400 }))
+    local utfPack = A.PackText(A.SanitizeText("WTS |cffff8000|Hitem:19019:0:0:0|h[Thunderfury]|h|r | pipe ~ \\195\\169 \\208\\191\\209\\128\\208\\184\\228\\189\\160\\240\\159\\152\\128", 500, true)) .. "|rawpipe~/~~"
+    local dUtf = assert(T.Decode(M5, assert(T.Encode(M5, { 3, utfPack })), { 3 }, { 1400 }))
+    local hi = {}; for b = 2, 255 do hi[#hi + 1] = string.char(b) end; hi = table.concat(hi)
+    local cHi = assert(T.Encode(M5, { 3, hi }))
+    local dHi = assert(T.Decode(M5, cHi, { 3 }, { 1400 }))
+    local ctrlNil = (T.Encode(M5, { 3, "a\\0b" }) == nil and T.Encode(M5, { 3, "a\\1b" }) == nil and T.Decode(M5, "abc\\0def", { 3 }, { 100 }) == nil)
+    local bombRaw = string.rep(A.PackText("Looking for group in Stormwind for raid! "), 90):sub(1, 1500)
+    local bomb1C = assert(T.Encode(M5, { 3, bombRaw }))
+    local bomb1Dec, bomb1Err = T.Decode(M5, bomb1C, { 3 }, { 5000 })
+    local bombP = assert(T.Encode(M5, { 1, "bomb", 2, bombRaw }))
+    local bombPDec, bombPErr = T.Decode(M5, bombP, { 1, 2 }, { 400, 1400 })
+    assert(A.SetAzTextEnabled(true))
+    local id, now = S.EnsureIdentity(), A.Now()
+    local function mkIt(t, b)
+      local w = "scrolls\\ttavern\\t" .. t .. "\\t" .. b .. "\\t"
+      return assert(W.FromV1({ kind = "P", scope = "realm", author = id.author, kid = id.kid, pub = id.pub, ts = now, pow = "A", sig = C.Sign(id.priv, id.pub, S.EnvSignString("P", id.author, id.kid, now, "A", w)), wire = w })), w
+    end
+    local itInc = mkIt("\\250\\251\\252", "\\240\\241\\242\\243\\244\\245\\246\\247")
+    local bIncLit = assert(W.EncodeItem(itInc, { now = now }, W.NewFrameState()))
+    local bIncAz, _, _, incCoded = assert(W.EncodeItem(itInc, { now = now, text = { id = 5, M = M5 } }, W.NewFrameState()))
+    local itOne, wOne = mkIt("Has0x01", "ctrl\\1byte|pipe\\200\\255")
+    local bOne, _, _, oneCoded = assert(W.EncodeItem(itOne, { now = now, text = { id = 5, M = M5 } }, W.NewFrameState()))
+    local fOne = assert(W.Mask(bOne))
+    local decOne = assert(W.DecodeFrame(fOne, { now = now }))[1].it
+    local bValid, _, _, vCoded = assert(W.EncodeItem(mkIt(engT, engB), { now = now, text = { id = 5, M = M5 } }, W.NewFrameState()))
+    local pHdr = bValid:sub(1, #bValid - (#cEng + ((#cEng < 128) and 1 or 2)))
+    local bVint = (#bombP < 128) and string.char(#bombP) or string.char(128 + (#bombP % 128), math.floor(#bombP / 128))
+    local bombEnts, bombFrameErr = W.DecodeRaw(pHdr .. bVint .. bombP, { now = now })
+    assert(A.SetAzTextEnabled(false))
+    local offEnts, offErr = W.DecodeRaw(bValid, { now = now }) -- Tx=1 rejected when FEAT_AZTEXT is false
+    return {
+      noGlobals = noGlobals, defOff = defOff, modelId = M5.id,
+      engOk = (dEng[1] == engT and dEng[2] == engB and not cEng:find("\\0", 1, true) and #cEng < (#engT + #engB) * 0.65),
+      long1300Ok = (d1300[1] == long1300 and #long1300 == 1300), utfOk = (dUtf[1] == utfPack),
+      hiOk = (dHi[1] == hi and not cHi:find("\\0", 1, true)), ctrlNil = ctrlNil,
+      bombOk = (#bomb1C < 950 and #bombP < 950 and bomb1Dec == nil and bomb1Err == "decode cap" and bombPDec == nil and bombPErr == "decode cap"),
+      incFallback = (incCoded == false and #bIncAz == #bIncLit),
+      oneFallback = (oneCoded == false and not fOne:find("\\0", 1, true) and W.ToV1(decOne).wire == wOne),
+      wireBombRej = (vCoded == true and #bombEnts == 0 and bombFrameErr == "textdecode" and #offEnts == 0 and offErr == "texttable"),
+    }
+  end)()`);
+  assert.deepEqual(r, {
+    noGlobals: true, defOff: true, modelId: 5, engOk: true, long1300Ok: true, utfOk: true,
+    hiOk: true, ctrlNil: true, bombOk: true, incFallback: true, oneFallback: true, wireBombRej: true,
+  });
+});
+
+test('27. Slice 5 End-to-end FEAT_AZTEXT negotiation (off default, mixed Tx=0 fallback, Tx=1 compression + v2->v1 bridge)', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: null });
+  const bob = bus.addNode('Bob', { guild: 'RelayG' });
+  const carolV1 = bus.addNode('Carol', { guild: 'RelayG' });
+  for (const [me, fr] of [[alice, 'Bob Forever'], [bob, 'Alice Forever']]) {
+    me.exec(`C_FriendList = { GetNumFriends = function() return 1 end, GetFriendInfoByIndex = function() return { name = ${JSON.stringify(fr)}, connected = true, mobile = false } end, GetFriendInfo = function() return { name = ${JSON.stringify(fr)}, connected = true, mobile = false } end }`);
+  }
+  carolV1.exec('AzNet.Sync.MakeBeacon = function() local S, W = AzNet.Store, AzNet.Wire; local id = S.EnsureIdentity(); local dg, c = S.V1Digest(); return table.concat({"B","1"..AzNet.ScopeTag(),W.B64ToWire(id.kid),W.HexToWire(dg),tostring(c),"A",W.B64ToWire(id.pub),W.Esc(S.EncodeBuckets())},"\\t") end');
+
+  const prose = 'Looking for group in Stormwind and Ironforge for Scarlet Monastery dungeon run! Need tank and healer, whisper for invite | [Thunderfury] — café.';
+  const longProse = prose + ' ' + prose;
+  alice.exec('AzNet.SyncNow()'); bob.exec('AzNet.SyncNow()'); bus.tickAll(12, 0.4);
+  const mOff = bus.wireLog.length;
+  const pOff = alice.json(`assert(AzNet.PublishPost({ app = "scrolls", board = "lfg", title = "Default Flag Off Run", body = ${JSON.stringify(longProse)} }))`);
+  bus.tickAll(8, 0.4);
+  const offFrames = bus.wireLog.slice(mOff).filter(f => f.from === 'Alice Forever' && f.target === 'Bob Forever');
+  const offBytes = offFrames.reduce((s, f) => s + f.text.length, 0);
+  assert.equal(bob.json(`AzNet.GetPost(${luaStr(pOff.id)}) ~= nil`), true);
+
+  alice.exec('assert(AzNet.SetAzTextEnabled(true)); AzNet.SyncNow()'); bob.exec('AzNet.SyncNow()'); bus.tickAll(10, 0.4);
+  assert.equal(alice.json('select(2, AzNet.Wire.IsV2Dest("WHISPER", "Bob Forever")).text'), null);
+  const mMix = bus.wireLog.length;
+  const pMix = alice.json(`assert(AzNet.PublishPost({ app = "scrolls", board = "lfg", title = "Mixed Peer Fallback", body = ${JSON.stringify(prose)} }))`);
+  bus.tickAll(8, 0.4);
+  const mixFrame = bus.wireLog.slice(mMix).find(x => x.from === 'Alice Forever' && x.target === 'Bob Forever').text;
+  assert.deepEqual(bob.json(`(function() local e = AzNet.Wire.DecodeFrame(${luaStr(mixFrame)}, { now = AzNet.Now(), sender = "Alice Forever" }); return { tc = e[1].it.textCoded, got = AzNet.GetPost(${luaStr(pMix.id)}) ~= nil } end)()`), { tc: false, got: true });
+
+  bob.exec('assert(AzNet.SetAzTextEnabled(true)); AzNet.SyncNow()'); alice.exec('AzNet.SyncNow()'); bus.tickAll(12, 0.4);
+  assert.equal(alice.json('select(2, AzNet.Wire.IsV2Dest("WHISPER", "Bob Forever")).text'), 5);
+  const mOn = bus.wireLog.length;
+  const pOn = alice.json(`assert(AzNet.PublishPost({ app = "scrolls", board = "lfg", title = "AzText Enabled Run", body = ${JSON.stringify(longProse)} }))`);
+  const rOn = alice.json(`assert(AzNet.PublishReply({ app = "scrolls", root = ${luaStr(pOn.id)}, body = ${JSON.stringify(prose)} }))`);
+  for (let i = 0; i < 40; i++) {
+    if (i % 10 === 2) { alice.exec('AzNet.SyncNow()'); bob.exec('AzNet.SyncNow()'); carolV1.exec('AzNet.SyncNow()'); }
+    bus.tickAll(4, 0.5);
+    if (carolV1.json(`AzNet.GetReply(${luaStr(rOn.id)}) ~= nil`)) break;
+  }
+  const onFrames = bus.wireLog.slice(mOn).filter(f => f.from === 'Alice Forever' && f.target === 'Bob Forever');
+  assert.equal(bob.json(`AzNet.Wire.DecodeFrame(${luaStr(onFrames[0].text)}, { now = AzNet.Now(), sender = "Alice Forever" })[1].it.textCoded`), true);
+  assert.ok(onFrames[0].text.length < offBytes * 0.72 && offFrames.length === 2, `Tx=1 fits 2-chunk post (${offBytes}B) into 1 frame (${onFrames[0].text.length}B)`);
+  assert.deepEqual(carolV1.json(`(function() local p, r = AzNet.GetPost(${luaStr(pOn.id)}), AzNet.GetReply(${luaStr(rOn.id)}); return { pBody = p and p.body, rBody = r and r.body, dig = AzNet.Store.Digest(), rej = AzNet.Store.stats.rejectedSig } end)()`),
+    { pBody: pOn.body, rBody: rOn.body, dig: alice.json('AzNet.Store.Digest()'), rej: 0 });
+});
+
+test('28. Slice 5 /aznet probe & AzNet.RunPlatformProbe() sync/async loopback, BNet return codes, & Lua 5.1 bit/unpack checks', () => {
+  const bus = createMeshBus();
+  const alice = bus.addNode('Alice', { guild: 'G1' });
+  const syncProbe = alice.json(`(function()
+    local syncCb = false
+    BNSendGameData = function() return true end; SlashCmdList.AZNET("probe")
+    local r = AzNet.GetLastProbeReport()
+    local warm = AzNet.RunPlatformProbe({ quiet = true, onLoopback = function() syncCb = true end }); BNSendGameData = nil
+    return { ok = r.ok, azStillOff = not AzNet.IsAzTextEnabled(), subOk = (r.framing.ok and r.azText.ok and r.lua.ok and r.bench.ok and r.bench.sha256Ms >= 0),
+      lb = { r.loopback.sentCount, r.loopback.recvCount, r.loopback.allExact, r.loopback.pending }, bnet = r.bnet.status, fast = (warm.totalMs >= 0 and warm.totalMs < 20), syncCb = syncCb, logOk = (#__mock.log >= 2) }
+  end)()`);
+  assert.deepEqual(syncProbe, { ok: true, azStillOff: true, subOk: true, lb: [2, 2, true, false], bnet: 'no_bnet_peer', fast: true, syncCb: true, logOk: true });
+
+  const asyncAndBNet = alice.json(`(function()
+    local q, origSend = {}, C_ChatInfo.SendAddonMessage
+    C_ChatInfo.SendAddonMessage = function(p, t, c) q[#q + 1] = { p = p, t = t, c = c }; return 0 end
+    rawset(_G, "bit", {
+      lshift = function(x, n) local v = (x * (2 ^ n)) % 4294967296; return v >= 2147483648 and (v - 4294967296) or v end,
+      rshift = function(x, n) return math.floor((x % 4294967296) / (2 ^ n)) end,
+      bxor = function(a, b) a, b = a % 4294967296, b % 4294967296; local r, p = 0, 1; for _ = 1, 32 do local x, y = a % 2, b % 2; if x ~= y then r = r + p end; a, b, p = (a - x) / 2, (b - y) / 2, p * 2 end; return r >= 2147483648 and (r - 4294967296) or r end,
+      band = function(a, b) a, b = a % 4294967296, b % 4294967296; local r, p = 0, 1; for _ = 1, 32 do local x, y = a % 2, b % 2; if x == 1 and y == 1 then r = r + p end; a, b, p = (a - x) / 2, (b - y) / 2, p * 2 end; return r >= 2147483648 and (r - 4294967296) or r end,
+    })
+    C_BattleNet = { SendGameData = function(_, _, tx) return (#tx <= 250) and 0 or 3 end }
+    local cbCalled = false
+    local r = AzNet.RunPlatformProbe({ quiet = true, bnetTarget = 777, bnetSizes = { 250, 560 }, onLoopback = function() cbCalled = true end })
+    local initPend = r.loopback.pending
+    for i = 1, #q do __fire("CHAT_MSG_ADDON", q[i].p, q[i].t, q[i].c, "Alice Forever") end
+    q = {}
+    local rBad = AzNet.RunPlatformProbe({ quiet = true, probeBNet = false })
+    __fire("CHAT_MSG_ADDON", q[1].p, q[1].t:sub(1, -2) .. "!", q[1].c, "Alice Forever")
+    __fire("CHAT_MSG_ADDON", q[2].p, q[2].t, q[2].c, "Alice Forever")
+    C_ChatInfo.SendAddonMessage = origSend; rawset(_G, "bit", nil); C_BattleNet = nil
+    return { initPend = initPend, cbCalled = cbCalled, finalExact = r.loopback.allExact, corruptDetected = (rBad.loopback.allExact == false and rBad.loopback.exactCount == 1),
+      bit = { r.lua.bitSigned32, r.lua.bitRshiftLogical, r.lua.bitVectorsOk }, bn = { r.bnet.status, r.bnet.maxSafeBytes, r.bnet.returnType, r.bnet.returnCode } }
+  end)()`);
+  assert.deepEqual(asyncAndBNet, {
+    initPend: true, cbCalled: true, finalExact: true, corruptDetected: true, bit: [true, true, true], bn: ['throttled', 250, 'number', 0],
+  });
+});
+
 

@@ -10,6 +10,8 @@
 
 Base.lua
 Crypto.lua
+AzText.lua
+AzTextModel_o2m.lua
 Store.lua
 Wire.lua
 Sync.lua

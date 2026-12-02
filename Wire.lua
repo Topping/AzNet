@@ -310,6 +310,35 @@ do
     A.FEAT_LEGACY, A.FEAT_V2, A.FEAT_GCS, A.FEAT_AZTEXT = 1, 2, 8, false
     W.FORCE_V2 = false
     W.TextModels = {}
+    if A.AzText and type(A.AzText.Models) == "table" then
+        for tid, m in pairs(A.AzText.Models) do
+            W.TextModels[tid] = m
+        end
+    end
+
+    local function azTextEnabled()
+        return W.FEAT_AZTEXT == true or A.FEAT_AZTEXT == true
+    end
+    function W.IsAzTextEnabled()
+        return azTextEnabled()
+    end
+    function W.SetAzTextEnabled(enabled)
+        if A.IsSecret(enabled) or type(enabled) ~= "boolean" then return nil, "boolean required" end
+        local prev = azTextEnabled()
+        W.FEAT_AZTEXT = enabled
+        A.FEAT_AZTEXT = enabled
+        if enabled and A.AzText and type(A.AzText.Models) == "table" then
+            for tid, m in pairs(A.AzText.Models) do
+                if W.TextModels[tid] == nil then W.TextModels[tid] = m end
+            end
+        end
+        if prev ~= enabled and A.Sync and type(A.Sync.OnFeaturesChanged) == "function" then
+            A.Sync.OnFeaturesChanged()
+        end
+        return true
+    end
+    A.IsAzTextEnabled = W.IsAzTextEnabled
+    A.SetAzTextEnabled = W.SetAzTextEnabled
 
     local APPIDX, BOARDIDX, RULEIDX = {}, {}, {}
     for i, val in ipairs(W.APPS) do APPIDX[val] = i end
@@ -364,7 +393,7 @@ do
     end
     function W.LocalFeatures()
         local w = W.FEAT_LEGACY + W.FEAT_V2 + W.FEAT_GCS
-        if W.FEAT_AZTEXT then
+        if azTextEnabled() then
             for t = 4, 15 do
                 if W.TextModels[t] ~= nil then w = w + POW2[t] end
             end
@@ -376,7 +405,7 @@ do
         local mf = type(myFeat) == "number" and myFeat or W.LocalFeatures()
         local function both(b) return W.HasFeat(pf, b) and W.HasFeat(mf, b) end
         local r = { v2 = both(W.FEAT.V2), v3 = false, gcs = both(W.FEAT.GCS), bigbn = false, text = nil }
-        if r.v2 and W.FEAT_AZTEXT then
+        if r.v2 and azTextEnabled() then
             for t = 15, 4, -1 do
                 if both(POW2[t]) then r.text = t; break end
             end
@@ -453,6 +482,9 @@ do
     end
     function W.SetV2ControlEncoder(fn)
         v2.ctlEncoder = type(fn) == "function" and fn or nil
+    end
+    function W.SetProbeReceiver(fn)
+        v2.probeReceiver = type(fn) == "function" and fn or nil
     end
     function W.ClearPeerFeatures()
         v2.peerFeat = {}
@@ -760,17 +792,17 @@ do
         local maxCap = min(W.TEXT_CAP or 1400, (A.LIMITS and A.LIMITS.MAX_BODY_WIRE_INGEST) or 1400, 1400)
         local titleCap = min(W.TITLE_CAP or 400, maxCap)
         local scopeTailLen = (scName ~= "realm") and (3 + #scName) or 0
-        local coded, tab = nil, (W.FEAT_AZTEXT and ctx.text) or nil
-        if (it.kind == "P" or it.kind == "R") and tab and type(tab.id) == "number" and tab.id >= 0 and tab.id <= 15 and tab.id % 1 == 0 then
+        local coded, tab = nil, (azTextEnabled() and ctx.text) or nil
+        if (it.kind == "P" or it.kind == "R") and tab and type(tab.id) == "number" and tab.id >= 4 and tab.id <= 15 and tab.id % 1 == 0 then
             local lit, c
             if it.kind == "P" then
                 if type(it.title) ~= "string" or type(it.body) ~= "string" then return nil, "text" end
                 lit = vlen(#it.title) + #it.title + vlen(#it.body) + #it.body
-                c = textEncode(tab, { 1, it.title, 2, it.body }, "P" .. it.title .. "\0" .. it.body)
+                c = textEncode(tab, { 1, it.title, 2, it.body }, "P" .. tostring(#it.title) .. ":" .. it.title .. ":" .. it.body)
             else
                 if type(it.body) ~= "string" then return nil, "text" end
                 lit = vlen(#it.body) + #it.body
-                c = textEncode(tab, { 3, it.body }, "R" .. it.body)
+                c = textEncode(tab, { 3, it.body }, "R" .. tostring(#it.body) .. ":" .. it.body)
             end
             local maxF = (it.kind == "P") and max(#it.title, #it.body) or #it.body
             if c and #c > 0 and #c <= maxCap and not find(c, NUL, 1, true) and vlen(#c) + #c + 1 < lit and maxF <= W.TEXT_RATIO * #c + 32 then
@@ -1008,7 +1040,8 @@ do
         local maxCap = min(W.TEXT_CAP or 1400, (A.LIMITS and A.LIMITS.MAX_BODY_WIRE_INGEST) or 1400, 1400)
         local titleCap = min(W.TITLE_CAP or 400, maxCap)
         local function decodeText(markers, caps)
-            local M = W.FEAT_AZTEXT and W.TextModels[tid] or nil
+            if not tid or tid < 4 or tid > 15 then error("texttable", 0) end
+            local M = azTextEnabled() and W.TextModels[tid] or nil
             if not (M and A.AzText and type(A.AzText.Decode) == "function") then error("texttable", 0) end
             local cLen = brVarint(r)
             if cLen == 0 or cLen > maxCap then error("textcap", 0) end
@@ -1016,7 +1049,7 @@ do
             if find(s, NUL, 1, true) then error("textnul", 0) end
             local cc = {}
             for i = 1, #caps do cc[i] = min(caps[i], W.TEXT_RATIO * #s + 32) end
-            local res = A.AzText.Decode(M, s, markers, cc)
+            local res = A.AzText.Decode(M, s, markers, cc, maxCap)
             if not res then error("textdecode", 0) end
             return res
         end
@@ -2135,7 +2168,8 @@ end
 function W.FrameCount(payload, chatType, target)
     if type(payload) ~= "string" or payload == "" then return 0 end
     local limit = (chatType == "BNET") and W.MAX_BNET_FRAME or W.MAX_FRAME
-    if W.IsV2Dest(chatType, target) then
+    local useV2, v2Choice = W.IsV2Dest(chatType, target)
+    if useV2 then
         local v2Lim = min(limit, W.MAX_FRAME or 250, 250)
         local rawMax = min(W.MAX_RAW or 249, v2Lim - 1)
         local slice = max(8, min(W.V2_SLICE or 246, v2Lim - 4))
@@ -2143,7 +2177,10 @@ function W.FrameCount(payload, chatType, target)
         if sub(payload, 1, 2) == "E\t" then
             local it = W.FromV1(payload)
             if it then
-                local b = W.EncodeItem(it, { now = A.Now(), sender = (chatType ~= "BNET") and A.PlayerFullName() or nil }, W.NewFrameState())
+                local useAz = (W.FEAT_AZTEXT == true or A.FEAT_AZTEXT == true)
+                local txt = (useAz and v2Choice and v2Choice.text and W.TextModels[v2Choice.text])
+                    and { id = v2Choice.text, M = W.TextModels[v2Choice.text] } or nil
+                local b = W.EncodeItem(it, { now = A.Now(), sender = (chatType ~= "BNET") and A.PlayerFullName() or nil, text = txt }, W.NewFrameState())
                 if b then byteLen = #b end
             end
         end
@@ -3262,7 +3299,7 @@ function W.Flush(now)
                     choice = v2Choice,
                     chatType = head.chatType,
                     target = head.target,
-                    text = (W.FEAT_AZTEXT and v2Choice and v2Choice.text and W.TextModels[v2Choice.text])
+                    text = ((W.FEAT_AZTEXT == true or A.FEAT_AZTEXT == true) and v2Choice and v2Choice.text and W.TextModels[v2Choice.text])
                         and { id = v2Choice.text, M = W.TextModels[v2Choice.text] } or nil,
                 }
                 if head.idx == 1 and not head.v2Ready then
@@ -3791,7 +3828,11 @@ function W.ReceiveFrame(prefix, text, chan, sender)
     if #text == 0 or #text > maxAllowed then return end
 
     local fullSender = A.NormalizeAuthor(sender)
-    if not fullSender or fullSender == A.PlayerFullName() then return end
+    if not fullSender then return end
+    if fullSender == A.PlayerFullName() then
+        if v2.probeReceiver then v2.probeReceiver(prefix, text, chan, fullSender) end
+        return
+    end
 
     -- Per-sender inbound flood rate limiter (2,500 B / 10 s leaky bucket)
     local mNow = A.MonoTime()

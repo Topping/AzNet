@@ -427,7 +427,7 @@ class LuaEngine {
     };
     this.chanB = new Map(); this.fromB = new Map();
     this.addonDir = opts.addonDir || REPO_ROOT;
-    this.sources = ['Base.lua', 'Crypto.lua', 'Store.lua', 'Wire.lua', 'Sync.lua'].map(f => ({
+    this.sources = ['Base.lua', 'Crypto.lua', 'AzText.lua', 'AzTextModel_o2m.lua', 'Store.lua', 'Wire.lua', 'Sync.lua'].map(f => ({
       file: f, name: '@AzNet/' + f, code: fs.readFileSync(path.join(this.addonDir, f), 'utf8'),
     }));
     this.scLines = '__SC_LINE = ' + summaryCallers(this.sources.find(x => x.file === 'Sync.lua').code);

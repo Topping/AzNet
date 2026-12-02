@@ -15,7 +15,7 @@ const TRANSIT_DIR = process.env.AZNET_TRANSIT_DIR
   ? path.resolve(process.env.AZNET_TRANSIT_DIR)
   : path.resolve('f:/blizzard/World of Warcraft/_forever_/Interface/AddOns/Transit');
 
-const AZNET_FILES = ['Base.lua', 'Crypto.lua', 'Store.lua', 'Wire.lua', 'Sync.lua'];
+const AZNET_FILES = ['Base.lua', 'Crypto.lua', 'AzText.lua', 'AzTextModel_o2m.lua', 'Store.lua', 'Wire.lua', 'Sync.lua'];
 
 function hasWasmoon() {
   try { require.resolve('wasmoon'); return true; } catch (_) { return false; }
