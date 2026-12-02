@@ -73,14 +73,14 @@
         "guildBytes1to255": true,
         "bnetBytes1to255": true,
         "nulSafe": false,
-        "invalidUtf8": null,
+        "invalidUtf8": true,
         "verified": {
           "guildBytes1to255": true,
           "bnetBytes1to255": true,
           "nulSafe": true,
-          "invalidUtf8": false
+          "invalidUtf8": true
         },
-        "note": "Checked on Forever 1.60.1 (Wire.lua:7-9, test/aznet.test.js:65): GUILD and Battle.net carry every byte 1-255 unchanged; only NUL (0x00) is unsafe. Arbitrary invalid UTF-8 sequences outside Wire.Esc have not been probed."
+        "note": "Checked on Forever 1.60.1 (Wire.lua:7-9, test/aznet.test.js:65, and live /aznet probe on 2026-12-02): GUILD, WHISPER, and Battle.net carry every byte 1-255 unchanged including arbitrary invalid UTF-8 sequences, pipes, links, and 250 B masked/0x02-escaped Wire-v2 frames (2/2 loopback frames byte-exact in 231.53 ms); only NUL (0x00) is unsafe."
       },
       "bnet": {
         "maxFrameBytes": 250,
@@ -89,10 +89,10 @@
           8
         ],
         "verified": {
-          "maxFrameBytes": false,
+          "maxFrameBytes": true,
           "throttleCodes": false
         },
-        "note": "C_BattleNet.SendGameData / BNSendGameData max frame size and numeric throttle result codes (3/8) are not yet verified in-game on Forever 1.60.1."
+        "note": "Live /aznet probe on Forever 1.60.1 (2026-12-02) confirmed C_BattleNet.SendGameData returns numeric 0 (success) up to 250 B frames; numeric throttle result codes (3/8) under burst load remain unverified."
       }
     },
     "retail": {

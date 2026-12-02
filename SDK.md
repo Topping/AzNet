@@ -122,6 +122,8 @@ end)
 | `AzNet.API_VERSION` | `number` | `1` | Public Lua SDK contract version integer. |
 | `AzNet.VERSION` | `number` | `1` | On-wire protocol and `AzNetDB.version` schema integer. |
 | `AzNet.PREFIX` | `string` | `"AzNet1"` | WoW addon message prefix registered with `RegisterAddonMessagePrefix`. |
+| `AzNet.VALID_SCOPES` | `table` | `{ realm, guild, group, friends }` | Allowed delivery scopes for persistent items and ephemeral messages (`"realm"` default). |
+| `AzNet.ON_EPHEMERAL` | `string` | `"ephemeral"` | Event name emitted for incoming `E0` ephemeral messages (`AzNet.OnEphemeral`). |
 | `AzNet.LIMITS` | `table` | *(46 keys)* | Contractual read-only table of all protocol, store, and wire bounds (Section 6.1). |
 | `AzNet.failures` | `table` | `{ [label] = err }` | Diagnostic map recording non-fatal errors from `Quiet`, `OnReady`, and event listeners (Section 8.1). |
 
@@ -136,6 +138,9 @@ end)
 | `AzNet.SetEnabled(enabled)` | `(boolean) -> true \| (nil, err)`. Returns `"not_ready"` pre-login or `"invalid config value"` if non-boolean. |
 | `AzNet.SetWhisperSync(enabled)` | `(boolean) -> true \| (nil, err)`. Toggles Character Friend `WHISPER` sync (`AzNetDB.cfg.whisperSync`). |
 | `AzNet.SetFriendBridge(enabled)` | `(boolean) -> true \| (nil, err)`. Toggles Battle.net `BNET` bridge sync (`AzNetDB.cfg.friendBridge`). |
+| `AzNet.IsAzTextEnabled()` | `() -> boolean`. Returns whether Wire-v2 `AzText` text compression is enabled (`true` by default). |
+| `AzNet.SetAzTextEnabled(enabled)` | `(boolean) -> boolean`. Instant runtime kill switch for `AzText` compression (falls back to literal Wire-v2 framing). |
+| `AzNet.RunPlatformProbe(opts)` | `(table?) -> Report \| (nil, err)`. Runs the Forever `1.60.1` framing, `AzText`, Lua 5.1, BNet, and self-whisper loopback diagnostic (`/aznet probe`). |
 
 ### 4.3 Multi-App Registration & `appHandle` Methods
 
@@ -173,13 +178,18 @@ end)
   * `title`: single-line sanitized text (`<= 120` B).
   * `body`: multi-line sanitized text (`<= 900` B, `<= 12` newlines, `<= 2` consecutive newlines). Requires `title ~= "" or body ~= ""`.
   * `tags`: up to `5` tags, each `SanitizeSlug(t, 20)` (`<= 20` B).
+  * `scope`: optional delivery scope (`"realm"` default, `"guild"`, `"group"`, or `"friends"`). Enforces hard transport and sync boundaries (e.g. `"guild"` never relays outside `GUILD`, `"group"` stays on `PARTY`/`RAID`/`INSTANCE_CHAT`, `"friends"` is 1-hop direct friends only).
   * Packed `bodyWire` must be `<= 1350` B (`MAX_BODY_WIRE_AUTHOR`). Mints 6-bit PoW, signs, ingests locally, queues `PRI_HIGH` broadcast, flushes `Wire`, and returns a cloned `PostView`.
 * **`AzNet.PublishReply(opts) -> CommentView | (nil, err)`**  
-  Checks `IsReady()`, `type(opts) == "table"`, explicit `opts.app`, `opts.root` (required `^[%w_%-]+$`, `<= 24` B), and optional `opts.parent` (defaults to `opts.root`; if provided, must be non-empty `^[%w_%-]+$` `<= 24` B). Validates non-empty sanitized `body` (`<= 500` B) and `bodyWire <= 1350` B before PoW + signing. Returns a decorated cloned **`CommentView`** (`depth = nil`) via `GetReply`, **not** a raw envelope table.
+  Checks `IsReady()`, `type(opts) == "table"`, explicit `opts.app`, `opts.root` (required `^[%w_%-]+$`, `<= 24` B), optional `opts.scope` (inherits root scope when omitted), and optional `opts.parent` (defaults to `opts.root`; if provided, must be non-empty `^[%w_%-]+$` `<= 24` B). Validates non-empty sanitized `body` (`<= 500` B) and `bodyWire <= 1350` B before PoW + signing. Returns a decorated cloned **`CommentView`** (`depth = nil`) via `GetReply`, **not** a raw envelope table.
 * **`AzNet.Vote(targetId, val) -> Score | (nil, err)`**  
-  Checks `IsReady()` and `targetId` (`^[%w_%-]+$`, `<= 24` B). Strictly requires `type(val) == "number" and (val == -1 or val == 0 or val == 1)`, returning **`(nil, "invalid_vote")`** before PoW/signing on any other value (never coerces invalid values to `0`). Advances monotonic per-`(target, author, kid)` timestamp, broadcasts `PRI_HIGH`, flushes, and returns `Score`.
+  Checks `IsReady()` and `targetId` (`^[%w_%-]+$`, `<= 24` B). Strictly requires `type(val) == "number" and (val == -1 or val == 0 or val == 1)`, returning **`(nil, "invalid_vote")`** before PoW/signing on any other value (never coerces invalid values to `0`). Advances monotonic per-`(target, author, kid)` timestamp, debounces rapid flips (`1.5 s` with in-place unsent replacement), broadcasts `PRI_HIGH`, and returns `Score`.
 * **`AzNet.Delete(targetId) -> true | (nil, err)`**  
   Checks `IsReady()` and `targetId`. If `targetId` exists locally with a different `(author, kid)`, returns `(nil, "only the author can delete this post")`. Signs and broadcasts a `D` tombstone keyed per `(target, author, kid)`, flushes, and returns `true`.
+* **`AzNet.SendEphemeral(app, scope, payload, opts) -> true | (nil, err)`**  
+  Sends an unstored, best-effort `E0` ephemeral message (`scope` in `"guild"` / `"group"` / `"friends"` / `"realm"`) with `1.0 s` outbound coalescing and zero `SavedVariables`, digest, anti-entropy, or GC footprint. Also available scoped on `appHandle.SendEphemeral(scope, payload, opts)`.
+* **`AzNet.OnEphemeral(fn, opts) -> unsubFn | (nil, err)`**  
+  Subscribes to incoming `E0` ephemeral messages (`opts.app` filters by app; also available as `appHandle.OnEphemeral(fn)`).
 
 ### 4.5 Querying Posts, Replies, Threads, Scores & Boards
 

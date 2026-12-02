@@ -163,9 +163,8 @@ flowchart LR
     Echo --> Send["SendAddonMessage / SendGameData (AzNet1)"]
 ```
 
-* **Binary-Safe Field Escaping (`Wire.Esc`) & Text Compression (`PackText`):** `Wire.Esc` flips bit 7 (`b XOR 0x80`) and escapes only NUL, `\1`, and TAB (`3/256` overhead on random bytes), shrinking signatures, keys, digests, and Bloom filters by ~25% vs Base64. `Base.PackText` compresses 49 common tokens via `~<code>` while escaping `~`, `\n`, `\t`, and `|` (lossy `|` -> `/` normalization via `~/`), stripping `%z`, and **without** escaping `\`.
-* **Optional `W` Pull Addressee:** Pull requests use `W \t id1,id2,... [\t addressee]`, omitting `addressee` on `WHISPER`/`BNET` and appending `addressee` on `GUILD` so only the addressed peer responds while duplicate guild requests cancel (`W<id>`).
-* **Multi-Item Frame Packing (`M` Frames):** Small single-frame votes, replies, and beacons queued for the same destination automatically pack into a single `M\t<len>:<payload>...` message (`<= 250 B`), conserving the binding `0.19 msg/s` message bucket.
+* **Wire-v2 Mask Framing, `AzText` Range Coding & Dual-Stack v1 Fallback:** Wire-v2 frames use a 1-byte high-bit XOR mask (`0x80..0xFF`, `1..249 B` raw -> `2..250 B` wire, or `0x02` 2-byte escape for `1..248 B` raw -> `3..250 B` wire; zero `NUL` bytes, `<= 250 B` ceiling) carrying self-delimiting multi-item bundles, `CHUNK+` tail packing, canonical `v2T` envelopes, binary beacons, and `GCS` summaries (`~33 B` typical vs `160 B` v1 Bloom). `AzText` ([AzText.lua](AzText.lua) + [AzTextModel_o2m.lua](AzTextModel_o2m.lua)) applies static PPM-lite order-2 range coding (`~0.37` ratio on English text, `0.15 ms` live Forever decode, with instant `SetAzTextEnabled(false)` kill switch and `PackText` literal fallback). Peers negotiate `FEAT_V2`, `FEAT_GCS`, and `AzText` via the beacon feature word and automatically fall back to v1 `Wire.Esc` + Bloom whenever a v1-only peer is present.
+* **Per-App Scoping, Ephemeral `E0` & Fair Scheduling:** Items support explicit delivery scopes (`realm`, `guild`, `group`, `friends`) enforced across publish, relay, and anti-entropy, plus unstored `E0` ephemeral messages (`SendEphemeral` / `OnEphemeral`) with zero store/GC cost. Outbound DRR attributes `V`/`D` traffic to target apps, and `Store.GarbageCollect` enforces author-first max-min fairness with `70%` installed-app floor protection and `TRUST_DIRECT` retention priority.
 * **Frame-Time Verification Budget & Lockdown Deferral:** Inbound bursts exceeding `2.0 ms` in a render frame or arriving during `AzNet.InLockdown()` defer into `deferredIn` (capped at `DEFERRED_IN_MAX = 64`, dropping excess) and drain smoothly across subsequent non-combat frames.
 
 ---
@@ -181,10 +180,10 @@ $$\text{Hot}(p) = \frac{S_{\text{eff}}(p) + 1 + \beta_{\text{verified}} + \beta_
 
 ---
 
-## 7. Verified Scale & Launch Gate (`viability-859b35f`)
+## 7. Verified Scale, Live Forever Probe & Launch Gate
 
-Verified via the dual-engine launch gate (`npm run gate`, **130/130** abstract-vs-Lua calibration checks within tolerance; full report in [test/baselines/viability-859b35f.md](test/baselines/viability-859b35f.md) and [docs/phase3-status.md](docs/phase3-status.md)) on a 20,000-character entangled realm (~9,937 AzNet clients online at 100% adoption):
+Verified via the 10-step dual-engine launch gate (`npm run gate`, **130/130** abstract-vs-Lua calibration checks and **852/852** standard realm budget checks; full report in [docs/phase4-step2plus-status.md](docs/phase4-step2plus-status.md)) on a 20,000-character entangled realm (~9,811 AzNet clients online at 100% adoption) and live `/aznet probe` on WoW Forever `1.60.1`:
 
-* **Zero client-rule violations:** `0` throttle hits (`H1`), `0` offline whispers (`H2`), `0` encounter-lockdown sends (`H3`), peak 1s `717 B <= 800 B` incl. `40 B/msg` (`H7`).
-* **Polite flat bandwidth:** `35.1 B/s` mean TX (`R4 <= 50`), `85 B/s` p99 TX (`R3 <= 200`), `0.23/s` p99 whispers (`R5 <= 0.25`), `0.20/s` p99 non-whisper (`R1 <= 0.25`), `5/min` p99 whisper targets (`R6 <= 6`), adoption-scaling exponent `0.04 <= 0.15` (`S8`), and `< 1` idle frame per client per 5 minutes (`S7 = 0.72`).
-* **Full convergence & cross-guild reach:** `100.0%` settled post/reply/vote convergence (`H5 >= 99%`), `100.0%` shared settled digest (`H6`), and `98.2–100.0%` connected cross-guild reach (`C1 >= 90%`) from 1% to 100% adoption.
+* **Zero client-rule violations:** `0` throttle hits (`H1`), `0` offline whispers (`H2`), `0` encounter-lockdown sends (`H3`), peak 1s `716 B <= 800 B` incl. `40 B/msg` (`H7`).
+* **Polite flat bandwidth (Wire-v2 + `AzText` + `GCS`):** `26.2 B/s` mean TX (`R4 <= 50`, down from `35.1 B/s` in v1), `69 B/s` p99 TX (`R3 <= 200`), adoption-scaling exponents `S8 = -0.03`, `S8b = -0.03`, `S8c = -0.07` (all `<= 0.15`), and `-21.8%` to `-49.2%` TX reduction across multi-app / scoped workloads.
+* **Full convergence & live Forever `1.60.1` verification:** `100.0%` settled post/reply/vote convergence (`H5 >= 99%`), `100.0%` shared settled digest (`H6`), `100%` byte-exact live server loopback of masked high-byte/invalid-UTF-8 and `250 B` `0x02`-escaped frames (`231.5 ms`), `C_BattleNet.SendGameData` `250 B` verified (`ret=0`), and Lua 5.1 live timings (`AzText` `0.53 / 0.15 ms`, `GCS` `0.26 ms`, `Wire` `0.03 / 0.02 ms`).

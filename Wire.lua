@@ -870,7 +870,7 @@ do
 
         if pow ~= nil then bwVarint(w, pow) end
         if powLit ~= nil then
-            if #powLit == 0 or #powLit > 16 or find(powLit, "[\0\t\n\r]", 1) then return nil, "pow" end
+            if #powLit == 0 or #powLit > 16 or find(powLit, NUL, 1, true) or find(powLit, "[\t\n\r]", 1) then return nil, "pow" end
             bwVarint(w, #powLit)
             bwRaw(w, powLit)
         end
@@ -880,7 +880,9 @@ do
             if type(it.title) ~= "string" or type(it.body) ~= "string" or type(tgs) ~= "string" then return nil, "text" end
             local wireLen = #appVal + 1 + #it.board + 1 + #it.title + 1 + #it.body + 1 + #tgs + scopeTailLen
             if #it.title > titleCap or (#it.title + #it.body) > maxCap or wireLen > maxCap
-                or find(it.title, "[\0\t]", 1) or find(it.body, "[\0\t]", 1) or find(tgs, "[\0\t]", 1) then
+                or find(it.title, NUL, 1, true) or find(it.title, "\t", 1, true)
+                or find(it.body, NUL, 1, true) or find(it.body, "\t", 1, true)
+                or find(tgs, NUL, 1, true) or find(tgs, "\t", 1, true) then
                 return nil, "textcap"
             end
             if coded then
@@ -896,7 +898,7 @@ do
         elseif it.kind == "R" then
             if type(it.body) ~= "string" then return nil, "text" end
             local wireLen = #appVal + 1 + 12 + 1 + 12 + 1 + #it.body + scopeTailLen
-            if #it.body > maxCap or wireLen > maxCap or find(it.body, "[\0\t]", 1) then return nil, "textcap" end
+            if #it.body > maxCap or wireLen > maxCap or find(it.body, NUL, 1, true) or find(it.body, "\t", 1, true) then return nil, "textcap" end
             bwRaw(w, it.root)
             if it.parent ~= it.root then bwRaw(w, it.parent) end
             if coded then bwVarint(w, #coded); bwRaw(w, coded) else bwVarint(w, #it.body); bwRaw(w, it.body) end
@@ -1031,7 +1033,7 @@ do
                 local n = brVarint(r)
                 if n == 0 or n > 16 then error("pow", 0) end
                 it.pow = brRaw(r, n)
-                if find(it.pow, "[\0\t\n\r]", 1) then error("pow", 0) end
+                if find(it.pow, NUL, 1, true) or find(it.pow, "[\t\n\r]", 1) then error("pow", 0) end
             else
                 it.pow = A.EncodeInt(brVarint(r))
             end
@@ -1077,7 +1079,10 @@ do
                 it.tags = ""
             end
             local wireLen = #it.app + 1 + #it.board + 1 + #it.title + 1 + #it.body + 1 + #it.tags + scopeTailLen
-            if wireLen > maxCap or find(it.title, "[\0\t]", 1) or find(it.body, "[\0\t]", 1) or find(it.tags, "[\0\t]", 1) then
+            if wireLen > maxCap
+                or find(it.title, NUL, 1, true) or find(it.title, "\t", 1, true)
+                or find(it.body, NUL, 1, true) or find(it.body, "\t", 1, true)
+                or find(it.tags, NUL, 1, true) or find(it.tags, "\t", 1, true) then
                 error("textcap", 0)
             end
             it.textCoded = tx
@@ -1094,7 +1099,7 @@ do
                 it.body = brRaw(r, bLen)
             end
             local wireLen = #it.app + 1 + 12 + 1 + 12 + 1 + #it.body + scopeTailLen
-            if wireLen > maxCap or find(it.body, "[\0\t]", 1) then error("textcap", 0) end
+            if wireLen > maxCap or find(it.body, NUL, 1, true) or find(it.body, "\t", 1, true) then error("textcap", 0) end
             it.textCoded = tx
         elseif it.kind == "V" or it.kind == "D" then
             it.target = brRaw(r, 9)

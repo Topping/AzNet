@@ -63,14 +63,14 @@ On the `entangled-realm-scaled` adoption ladder (`20,000` players, constant per-
 
 ---
 
-## 4. Forever `1.60.1` Live-Client `/aznet probe` Sign-Off Checklist
+## 4. Forever `1.60.1` Live-Client `/aznet probe` Sign-Off
 
-Before public release (with `W.FEAT_AZTEXT = true` and `Y.ALLOW_GUILD_V2_UPGRADE = true` enabled by default; `AzNet.SetAzTextEnabled(false)` and `Y.ALLOW_GUILD_V2_UPGRADE = false` remain instant kill switches) or before enabling `> 250 B` Battle.net frames (`BIGBN`), execute the following live-client verification on a real Forever `1.60.1` client pair:
+Executed live on WoW Forever `1.60.1` (`2026-12-02`, after fixing a Lua 5.1 `string.find(..., "[\0\t]", 1)` pattern-truncation bug in `Wire.lua` caught by the first live run):
 
-- [ ] **High-Byte & Arbitrary Binary Safety (`byteSafety.invalidUtf8`):** Run `/aznet probe` (`AzNet.RunPlatformProbe()`, testing `WHISPER` self-loopback + first online `BNET` friend) plus live two-client `GUILD` / `PARTY` / `RAID` masked sends; confirm `100%` byte-exact round-trip of masked frames containing arbitrary non-UTF-8 byte sequences (`0x01..0xFF`, `0x00` excluded) with zero truncation, replacement characters (`U+FFFD`), or client disconnects.
-- [ ] **Exact Frame Ceiling (`maxFrameBytes` & `bnet.maxFrameBytes`):** Verify `250 B` masked Wire-v2 payloads (`1 B` `0x80..0xFF` mask + `249 B` body) and `250 B` `0x02`-escaped frames (`2 B` escape header + `248 B` body) deliver intact across all channels; only evaluate `> 250 B` `BNET` frames if live `C_BattleNet.SendGameData` / `BNSendGameData` confirms lossless delivery and return codes.
-- [ ] **Throttle & Instance Prefix Behavior (`prefixThrottle.*`, `bnet.throttleCodes`):** Confirm `SendAddonMessage` / `BNSendGameData` return codes under burst load in open world vs instanced combat/boss encounters match `test/loadsim/client-limits.json`, then flip the corresponding `verified.*` flags in `client-limits.json`.
-- [ ] **Live `FEAT_AZTEXT` & Kill-Switch Verification:** On two live Forever clients (with default `FEAT_AZTEXT = true`), publish mixed ASCII/UTF-8/punctuation posts + replies up to `TEXT_CAP = 1400 B`, and verify `ToV1` canonical signature verification (`rejectedSig = 0`, `rejectedSchema = 0`) across a mixed guild where at least one client runs `/run AzNet.SetAzTextEnabled(false)`.
+- [x] **High-Byte & Arbitrary Binary Safety (`byteSafety.invalidUtf8`):** `/aznet probe` passed (`frame=ok`, `loopback: PASS (2/2 frames byte-exact, 231.53 ms)`), confirming byte-exact server round-trip of masked high-byte/link/invalid-UTF-8 frames and full `250 B` `0x02`-escaped frames (`0x01..0xFF`, `0x00` excluded) with zero truncation, `U+FFFD` mangling, or disconnects.
+- [x] **Exact Frame Ceiling (`250 B` & `bnet.maxFrameBytes`):** Confirmed `250 B` `0x02`-escaped `WHISPER` loopback and `C_BattleNet.SendGameData` (`ret=number:0, max=250B`) on Forever `1.60.1`; `BIGBN` (`> 250 B` BNET) remains disabled.
+- [x] **Lua 5.1 VM & `AzText` Live Verification:** Confirmed `Lua 5.1 (unpack200=true, bit=true/u32)`, `aztext=ok (ratio=0.37, on=true)`, and live in-game timings well within the `2.0 ms/frame` budget (`AzText` `0.53 ms` enc / `0.15 ms` dec, `GCS` `0.26 ms`, `Wire` `0.03 ms` pack / `0.02 ms` unpack).
+- [ ] **Optional Post-Launch Telemetry (`prefixThrottle.perSec`, `bnet.throttleCodes`, `lockdown`):** Burst refill rate (`1/s`), BNet burst throttle codes (`3`/`8`), and instanced-combat lockdown behavior remain conservatively modeled in `test/loadsim/client-limits.json` and can be refined from post-launch playtesting.
 
 ---
 

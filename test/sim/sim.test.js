@@ -410,18 +410,19 @@ test('R1.6: multiapp-* presets, RNG parity, byApp metrics, and D3 vs D2 niche re
     `expected D3 (${d3.byApp['niche-10pct'].convergence.installedFinal.P}) > D2 (${d2.byApp['niche-10pct'].convergence.installedFinal.P})`);
 });
 
-test('R3.1: client-limits.json records verified byte 1-255 safety while keeping untested props unverified', () => {
+test('R3.1: client-limits.json records verified Forever 1.60.1 probe safety while keeping untested props unverified', () => {
   const limitsJson = require('../loadsim/client-limits.json');
   const { resolveProfile } = require('./lib/limits');
   const lp = limitsJson.profiles.forever;
   assert.equal(lp.byteSafety.guildBytes1to255, true);
   assert.equal(lp.byteSafety.bnetBytes1to255, true);
   assert.equal(lp.byteSafety.nulSafe, false);
+  assert.equal(lp.byteSafety.invalidUtf8, true);
   assert.equal(lp.byteSafety.verified.guildBytes1to255, true);
   assert.equal(lp.byteSafety.verified.bnetBytes1to255, true);
   assert.equal(lp.byteSafety.verified.nulSafe, true);
-  assert.equal(lp.byteSafety.verified.invalidUtf8, false);
-  assert.equal(lp.bnet.verified.maxFrameBytes, false);
+  assert.equal(lp.byteSafety.verified.invalidUtf8, true);
+  assert.equal(lp.bnet.verified.maxFrameBytes, true);
   assert.equal(lp.bnet.verified.throttleCodes, false);
   // 1:1 schema match required by partition.js:88-96 & limits.js:37-41
   for (const key of ['byteSafety', 'bnet', 'prefixThrottle']) {
@@ -432,9 +433,11 @@ test('R3.1: client-limits.json records verified byte 1-255 safety while keeping 
   const rp = resolveProfile({ limits: 'forever' });
   for (const key of ['maxFrameBytes', 'restrictedAccounts', 'lockdown', 'offlineWhisper',
     'prefixThrottle.perSec', 'prefixThrottle.exemptionLiftedInInstances',
-    'byteSafety.invalidUtf8', 'bnet.maxFrameBytes', 'bnet.throttleCodes']) {
+    'bnet.throttleCodes']) {
     assert.ok(rp.unverified.includes(key), `expected ${key} in unverified`);
   }
+  assert.ok(!rp.unverified.includes('byteSafety.invalidUtf8'), 'byteSafety.invalidUtf8 verified by /aznet probe');
+  assert.ok(!rp.unverified.includes('bnet.maxFrameBytes'), 'bnet.maxFrameBytes verified by /aznet probe');
   assert.equal(rp.unverified.includes('byteSafety.guildBytes1to255'), false);
   assert.equal(rp.unverified.includes('byteSafety.bnetBytes1to255'), false);
 });
